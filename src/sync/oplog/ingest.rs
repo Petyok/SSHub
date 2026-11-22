@@ -307,6 +307,43 @@ pub(crate) fn team_cap_hit(conn: &Connection, device: &str) -> Result<Option<&'s
 /// still judges validity, `op_at` still handles a duplicate or a fork at seq 1.
 fn genesis_signer(conn: &Connection, op: &Op, kind: DomainKind) -> Result<Option<Vec<u8>>> {
     use sshub_sync_proto::team::TeamOp;
+    // The self-add of a restored owner or admin device (Q8): a ShareMemberAdd that names exactly the signer
+    // and nothing else, signed by a device the roster lists as active. The authority decides whether it is valid.
+    if let (
+        OpBody::Team(TeamOp::ShareMemberAdd {
+            members,
+            rotate,
+            pending_rewrap,
+            history_links,
+            grants,
+            ..
+        }),
+        DomainKind::Share,
+    ) = (&op.body, kind)
+    {
+        let [m] = members.as_slice() else {
+            return Ok(None);
+        };
+        if m.device.device_id() != op.device_id
+            || rotate.is_some()
+            || !pending_rewrap.is_empty()
+            || !history_links.is_empty()
+            || !grants.is_empty()
+        {
+            return Ok(None);
+        }
+        let listed: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = ?1",
+                [crate::team::domain::SHARE_ROSTER_DEVICES],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let in_roster = listed
+            .and_then(|b| serde_json::from_slice::<Vec<(String, String, String)>>(&b).ok())
+            .is_some_and(|l| l.iter().any(|(d, _, _)| *d == op.device_id));
+        return Ok(in_roster.then(|| m.device.ed25519_pub.to_vec()));
+    }
     let dev = match (&op.body, kind) {
         (OpBody::Team(TeamOp::TeamCreate { owner, .. }), DomainKind::Roster) => &owner.device,
         (OpBody::Team(TeamOp::ShareCreate { creator, .. }), DomainKind::Share) => &creator.device,

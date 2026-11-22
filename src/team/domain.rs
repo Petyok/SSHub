@@ -186,6 +186,7 @@ pub fn open_share(
     let Some((genesis, creator)) = roster_share_create(roster, share)? else {
         bail!("the roster has no applied space {}", share.hex());
     };
+    let roster_json = roster.with_conn(share_roster_devices_json)?;
     let store = open(paths, team, share, DomainKind::Share)?;
     store.with_conn(|c| {
         for (k, v) in [
@@ -197,9 +198,96 @@ pub fn open_share(
                 rusqlite::params![k, v],
             )?;
         }
+        put_roster_devices(c, &roster_json)?;
         Ok(())
     })?;
     Ok(store)
+}
+
+/// `sync_meta` key of a space database: the roster's ACTIVE devices, JSON `[[device, member, role]]` sorted by
+/// device (state `active`, not held, not cut, not the relay, not a recovery key). A non-op input of the
+/// authority function like `share_creator`: it lets a device the roster already lists as an owner or admin
+/// of a member who is a share admin add itself to the space (design 4.3, solo-owner recovery). Missing: the
+/// rule never fires.
+pub const SHARE_ROSTER_DEVICES: &str = "share_roster_devices";
+
+/// The value of [`SHARE_ROSTER_DEVICES`] for the roster on `roster_conn`.
+pub(crate) fn share_roster_devices_json(roster_conn: &rusqlite::Connection) -> Result<String> {
+    let mut st = roster_conn.prepare(
+        "SELECT device_id, member_id, role FROM team_members
+         WHERE state = 'active' AND role <> 'relay' AND is_recovery = 0 ORDER BY device_id, from_seq",
+    )?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let list: Vec<(String, String, String)> = rows
+        .into_iter()
+        .map(|(d, m, r)| (d, m.iter().map(|b| format!("{b:02x}")).collect(), r))
+        .collect();
+    Ok(serde_json::to_string(&list)?)
+}
+
+fn put_roster_devices(c: &rusqlite::Connection, json: &str) -> Result<()> {
+    let have: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            [SHARE_ROSTER_DEVICES],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if have.as_deref() != Some(json.as_bytes()) {
+        c.execute(
+            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![SHARE_ROSTER_DEVICES, json.as_bytes()],
+        )?;
+    }
+    Ok(())
+}
+
+/// THE writer of [`SHARE_ROSTER_DEVICES`]: called after a roster settles (`team_settle`, so on a client and on
+/// the Hub alike) with the roster's connection; it writes the current value into EVERY `share-*.db` that lies
+/// beside the roster file. An in-memory roster has no siblings: nothing to do.
+pub(crate) fn publish_roster_devices(roster_conn: &rusqlite::Connection) -> Result<()> {
+    let file: Option<String> = roster_conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(dir) = file
+        .filter(|f| !f.is_empty())
+        .and_then(|f| std::path::Path::new(&f).parent().map(|p| p.to_path_buf()))
+    else {
+        return Ok(());
+    };
+    let json = share_roster_devices_json(roster_conn)?;
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(()),
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_share = name
+            .strip_prefix("share-")
+            .and_then(|n| n.strip_suffix(".db"))
+            .is_some_and(|h| DomainId::parse(h).is_ok());
+        if !is_share {
+            continue;
+        }
+        let c = rusqlite::Connection::open(entry.path())
+            .with_context(|| format!("opening {}", entry.path().display()))?;
+        c.busy_timeout(std::time::Duration::from_secs(30))?;
+        put_roster_devices(&c, &json)?;
+    }
+    Ok(())
 }
 
 fn team_key_entry(team: &TeamId) -> String {
