@@ -116,6 +116,10 @@ fn op_profile() -> TeamArgon2 {
 pub struct RecoveryUse {
     pub new_device: DeviceId,
     pub new_phrase: Option<Vec<String>>,
+    /// Why the restored device could not rejoin its member's spaces yet (the roster half is committed and the
+    /// phrase is burned either way): `None` when it did, or when there was nothing to rejoin. The
+    /// rejoin is not retried automatically; the caller shows the text.
+    pub rejoin: Option<String>,
 }
 
 /// What `use_phrase_with` does beyond adding the new device.
@@ -182,7 +186,7 @@ pub fn use_phrase_with(
     phrase: &[String],
     opts: &UseOpts,
 ) -> Result<RecoveryUse> {
-    let (used, rec) = use_phrase_local(paths, store, team, member, phrase, opts)?;
+    let (mut used, rec) = use_phrase_local(paths, store, team, member, phrase, opts)?;
     publish_use(paths, team, &rec)?;
     // A restored owner or admin device (no other admin existed) re-enters its member's spaces by itself (Q8); a
     // held writer waits for a space admin (`roster::space_device_add`).
@@ -196,7 +200,10 @@ pub fn use_phrase_with(
             )
     });
     if restored {
-        rejoin_spaces(paths, store, team, &used.new_device)?;
+        // the use itself succeeded (roster half committed, phrase burned): a failed rejoin is reported, not raised
+        used.rejoin = rejoin_spaces(paths, store, team, &used.new_device)
+            .err()
+            .map(|e| format!("{e:#}"));
     }
     Ok(used)
 }
@@ -393,6 +400,7 @@ pub(crate) fn use_phrase_local(
         RecoveryUse {
             new_device: new.public().device_id(),
             new_phrase,
+            rejoin: None,
         },
         rec,
     ))
