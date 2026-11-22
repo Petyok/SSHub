@@ -899,6 +899,51 @@ pub fn remove_device(
     )
 }
 
+/// The roster's ACTIVE owner and admin devices as the share authority's local input (`sync_meta
+/// share_roster_devices`, JSON `[[device, member_hex16, role]]`): only a restored owner or admin device can add
+/// itself to a space (Q8). Written into a share database by whoever holds both databases (this device after a
+/// recovery, the engine and the Hub after a roster settle).
+pub fn write_share_roster_devices(roster: &LauncherStore, share: &LauncherStore) -> Result<()> {
+    let rows: Vec<(String, String, String)> = members(roster)?
+        .into_iter()
+        .filter(|m| m.state == MemberState::Active && matches!(m.role, Role::Owner | Role::Admin))
+        .map(|m| (m.device, m.member.hex(), m.role.as_str().to_string()))
+        .collect();
+    let json = serde_json::to_string(&rows)?;
+    share.with_conn(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('share_roster_devices', ?1)",
+            [json.as_bytes()],
+        )?;
+        Ok(())
+    })
+}
+
+/// True when `device` may open a round on this space to add ITSELF (Q8): it is an active owner or admin device in
+/// the roster, not yet in the space log, and its member is an active admin of the space through another device.
+/// The Hub admits such a device for the space (read and push) and accepts exactly its one self-signed
+/// `ShareMemberAdd`; nothing else.
+pub fn share_self_add_eligible(
+    roster: &LauncherStore,
+    share: &LauncherStore,
+    device: &DeviceId,
+) -> Result<bool> {
+    let Some(row) = members(roster)?
+        .into_iter()
+        .find(|m| m.device == *device && m.state == MemberState::Active)
+    else {
+        return Ok(false);
+    };
+    if !matches!(row.role, Role::Owner | Role::Admin) {
+        return Ok(false);
+    }
+    let rows = space_members(share)?;
+    Ok(!rows.iter().any(|r| r.device == *device)
+        && rows.iter().any(|r| {
+            r.member == row.member && r.state == MemberState::Active && r.role == Role::Admin
+        }))
+}
+
 /// `team space add-device <device>`: a space admin adds a device of a member to every space that member is in.
 /// A device joins a space only through a `ShareMemberAdd` in that space's own log (the log is self-contained), so
 /// a device added to the roster alone (a recovery-added device, whose role is held at writer) has no spaces until

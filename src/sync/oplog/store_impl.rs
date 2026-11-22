@@ -220,6 +220,7 @@ fn append_many_on(
     let public = id.public();
     // a device cut by a recovery may sign ONE kind of op: the `RecoveryReject` that voids that cut
     let mut veto_only = false;
+    let mut cut_dev = false;
     let device = if domain.is_none() {
         register(
             &tx,
@@ -246,11 +247,24 @@ fn append_many_on(
             params![device],
             |r| r.get(0),
         )?;
+        // a restored owner or admin device the roster lists may add ITSELF to the space (Q8)
+        let listed: bool = tx
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = 'share_roster_devices'",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .and_then(|v| String::from_utf8(v).ok())
+            .is_some_and(|t| {
+                crate::team::authority::model::parse_roster_devices(Some(&t)).contains_key(&device)
+            });
         ensure!(
-            empty || active || cut,
+            empty || active || cut || listed,
             "this device is not an active member of this team space"
         );
         veto_only = !(empty || active);
+        cut_dev = cut;
         device
     };
     let head: Option<(i64, Vec<u8>)> = tx
@@ -282,8 +296,13 @@ fn append_many_on(
         ensure!(
             !veto_only
                 || matches!(
-                    body,
+                    &body,
                     OpBody::Team(sshub_sync_proto::team::TeamOp::RecoveryReject { .. })
+                ) && cut_dev
+                || matches!(
+                    &body,
+                    OpBody::Team(sshub_sync_proto::team::TeamOp::ShareMemberAdd { members, .. })
+                        if members.len() == 1 && members[0].device.device_id() == device
                 ),
             "this device is not an active member of this team space"
         );

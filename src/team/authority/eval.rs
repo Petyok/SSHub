@@ -235,6 +235,49 @@ impl<'a> Ev<'a> {
         Ok(())
     }
 
+    /// Q8: a device that is not in this share log signs ONE `ShareMemberAdd` naming only itself. Valid only when the
+    /// roster lists it as an ACTIVE owner or admin device of member M (a restored device: a held recovery device is a
+    /// writer and never listed so), M is an active admin of this share through another device, and the added role is
+    /// that share admin role. `basis` names that other device's grant; the new grant is strictly junior to it.
+    fn self_add(
+        &self,
+        r: &Rec,
+        members: &[ShareMember],
+        rotate: bool,
+        basis: &GrantRef,
+    ) -> Res<()> {
+        let op = &r.op;
+        if rotate {
+            return void("creds-later");
+        }
+        let [m] = members else {
+            return void("not-member");
+        };
+        let did = m.device.device_id();
+        let listed = self.ctx.roster_devices.get(&op.device_id);
+        let ok_roster = did == op.device_id
+            && listed
+                .is_some_and(|(lm, lr)| *lm == m.member && matches!(lr, Role::Owner | Role::Admin));
+        if !ok_roster || m.role != Role::Admin || self.m.member_role(&m.member) != Some(Role::Admin)
+        {
+            return void("not-member");
+        }
+        if !self.ctx.has(&basis.op) {
+            return held(basis.op);
+        }
+        let Some(g) = self.m.grants.get(&(basis.op, basis.device.clone())) else {
+            return void("bad-basis");
+        };
+        if basis.device == op.device_id
+            || g.member != m.member
+            || g.role != Role::Admin
+            || !self.m.active(&basis.device)
+        {
+            return void("bad-basis");
+        }
+        self.device_unique(r, &did, g.chain + 2, &m.member)
+    }
+
     fn invite_ok(
         &self,
         r: &Rec,
@@ -811,6 +854,14 @@ impl<'a> Ev<'a> {
                 basis,
                 ..
             } => {
+                if self.share()
+                    && self
+                        .m
+                        .dev(&op.device_id)
+                        .is_none_or(|d| d.added_op == r.hash)
+                {
+                    return self.self_add(r, members, rotate.is_some(), basis);
+                }
                 let (_, g) = self.admin(r, basis)?;
                 if rotate.is_some()
                     || !history_links.is_empty()

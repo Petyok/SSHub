@@ -518,6 +518,14 @@
 
   {"name": "admin_cutting_original_and_recovery_devices_together_is_void", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}, {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}}, {"cut": ["a1", "owner"], "only": ["owner", "o2"], "as": "c"}], "expect": [{"label": "c", "state": "void", "reason": "cut-owner"}], "roster": {"owner": "active", "o2": "held"}},
 
+  {"name": "restored_owner_device_adds_itself_to_the_share", "setup": "share", "permute": "all", "steps": [{"roster_devices": {"o2": ["owner", "owner"]}}, {"op": "selfadd", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "applied"}], "roles": {"o2": "admin", "owner": "admin"}, "roster": {"o2": "active"}},
+
+  {"name": "held_writer_device_cannot_add_itself_to_a_share", "setup": "share", "steps": [{"roster_devices": {"o2": ["owner", "writer"]}}, {"op": "selfadd", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "void", "reason": "not-member"}], "roster": {"o2": "absent"}},
+
+  {"name": "device_the_roster_does_not_list_cannot_add_itself_to_a_share", "setup": "share", "steps": [{"op": "selfadd", "by": "mallory", "body": {"ShareMemberAdd": {"members": [["mallory", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "void", "reason": "not-member"}], "roster": {"mallory": "absent"}},
+
+  {"name": "self_add_naming_another_member_or_role_is_void", "setup": "share", "steps": [{"roster_devices": {"o2": ["owner", "owner"]}}, {"op": "other", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "o2"]], "basis": {"op": "genesis", "device": "owner"}}}}, {"op": "w", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "writer", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "other", "state": "void", "reason": "not-member"}, {"label": "w", "state": "void", "reason": "not-member"}], "roster": {"o2": "absent"}},
+
   {"name": "hubkey_with_a_missing_prev_is_held", "setup": "small",
    "steps": [{"op": "hk", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "missing", "relay": "hub2"}}}],
    "expect": [{"label": "hk", "state": "pending", "reason": "team-held"}], "held": 1, "hub_generation": 1},

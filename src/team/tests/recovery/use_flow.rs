@@ -91,6 +91,11 @@ struct World {
 
 /// Machine A: the owner with a second admin, a saved phrase.
 fn world(da: &std::path::Path) -> World {
+    world_with(da, true)
+}
+
+/// `with_admin`: a second admin (bea, a space admin on her own machine); without, the owner is alone.
+fn world_with(da: &std::path::Path, with_admin: bool) -> World {
     let pa = paths(da);
     let sa = MemoryPasswordStore::default();
     let owner = DeviceIdentity::generate();
@@ -136,49 +141,54 @@ fn world(da: &std::path::Path) -> World {
     let bkey = domain::team_dir(&pbea, &team).join("device.key");
     std::fs::create_dir_all(bkey.parent().unwrap()).unwrap();
     std::fs::write(&bkey, adm.to_encrypted("pw")).unwrap();
-    let basis = roster_a
-        .with_conn(|c| roster::my_grant(c, &id.public().device_id()))
-        .unwrap();
-    roster::append(
-        &roster_a,
-        &id,
-        OpBody::Team(TeamOp::MemberAdd {
-            member: ids::member_id(&team, &adm.public().ed25519_pub),
-            device: adm.public(),
-            name: "bea".to_string(),
-            role: Role::Admin,
-            invite: None,
-            spaces: Vec::new(),
-            basis,
-        }),
-    )
-    .unwrap();
-    // the space, with bea as a space admin
-    let share = roster::space_create(&pa, &sa, &team, "main", CredsMode::None).unwrap();
-    let sdb = domain::open_share(&pa, &team, &share, &roster_a).unwrap();
-    let share_basis = crate::team::invite::signer_basis(&sdb, &id.public().device_id()).unwrap();
-    roster::append(
-        &sdb,
-        &id,
-        OpBody::Team(TeamOp::ShareMemberAdd {
-            share,
-            members: vec![ShareMember {
+    if with_admin {
+        let basis = roster_a
+            .with_conn(|c| roster::my_grant(c, &id.public().device_id()))
+            .unwrap();
+        roster::append(
+            &roster_a,
+            &id,
+            OpBody::Team(TeamOp::MemberAdd {
                 member: ids::member_id(&team, &adm.public().ed25519_pub),
                 device: adm.public(),
                 name: "bea".to_string(),
                 role: Role::Admin,
                 invite: None,
-            }],
-            history: HistoryMode::Full,
-            baseline: sdb.sync_state_hash().unwrap(),
-            rotate: None,
-            pending_rewrap: Vec::new(),
-            history_links: Vec::new(),
-            grants: Vec::new(),
-            basis: share_basis,
-        }),
-    )
-    .unwrap();
+                spaces: Vec::new(),
+                basis,
+            }),
+        )
+        .unwrap();
+    }
+    // the space, with bea as a space admin
+    let share = roster::space_create(&pa, &sa, &team, "main", CredsMode::None).unwrap();
+    let sdb = domain::open_share(&pa, &team, &share, &roster_a).unwrap();
+    if with_admin {
+        let share_basis =
+            crate::team::invite::signer_basis(&sdb, &id.public().device_id()).unwrap();
+        roster::append(
+            &sdb,
+            &id,
+            OpBody::Team(TeamOp::ShareMemberAdd {
+                share,
+                members: vec![ShareMember {
+                    member: ids::member_id(&team, &adm.public().ed25519_pub),
+                    device: adm.public(),
+                    name: "bea".to_string(),
+                    role: Role::Admin,
+                    invite: None,
+                }],
+                history: HistoryMode::Full,
+                baseline: sdb.sync_state_hash().unwrap(),
+                rotate: None,
+                pending_rewrap: Vec::new(),
+                history_links: Vec::new(),
+                grants: Vec::new(),
+                basis: share_basis,
+            }),
+        )
+        .unwrap();
+    }
     let phrase = generate_phrase();
     register(&pa, &sa, &team, &phrase).unwrap();
     World {
@@ -432,4 +442,78 @@ fn an_admin_cuts_the_owners_recovery_added_device_alone() {
         },
     );
     assert!(refused.is_err());
+}
+
+/// Solo owner (no other admin) loses his only device: after the recovery the restored owner device adds itself to
+/// the space (Q8) and, after one sync, holds the space and its host.
+#[test]
+fn solo_owner_recovery_rejoins_the_space_by_itself() {
+    if low_memory() {
+        eprintln!("skipped: MemAvailable is below 2 GiB");
+        return;
+    }
+    use crate::team::recovery::self_add_spaces;
+    use sshub_sync_proto::oplog::HostFields;
+    let dir = tempfile::tempdir().unwrap();
+    let w = world_with(&dir.path().join("a"), false);
+    // a host in the space, published by the owner's (lost) device
+    let id_a = domain::identity(&w.pa, &w.sa, &w.team).unwrap();
+    let share_a = domain::open(&w.pa, &w.team, &w.share, DomainKind::Share).unwrap();
+    let host_uid = ids::creator_uid(&id_a.public().device_id(), 2).unwrap();
+    roster::append(
+        &share_a,
+        &id_a,
+        OpBody::HostUpsert {
+            host_uid,
+            fields: HostFields {
+                name: Some("keep1".into()),
+                address: Some("keep1.example".into()),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+
+    // machine T: the phrase and the roster; the old device is cut, the owner role is restored at once
+    let (pt, st) = machine(&dir.path().join("t"), &w.team, &w.roster_a);
+    let (used, _rec) = use_phrase_local(
+        &pt,
+        &st,
+        &w.team,
+        &w.member,
+        &w.phrase,
+        &UseOpts {
+            cut: vec![w.old.clone()],
+            new_phrase: None,
+        },
+    )
+    .unwrap();
+    let roster_t = domain::open(&pt, &w.team, &w.team, DomainKind::Roster).unwrap();
+    let row = roster::members(&roster_t)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.device == used.new_device)
+        .unwrap();
+    assert_eq!((row.role, row.state), (Role::Owner, MemberState::Active));
+
+    // the first round reads the space (what the Hub's admit exception allows), then T signs its own add
+    let share_t = domain::open_share(&pt, &w.team, &w.share, &roster_t).unwrap();
+    pull(&share_t, &share_a);
+    let new = domain::identity(&pt, &st, &w.team).unwrap();
+    assert!(self_add_spaces(&pt, &new, &w.team, &used.new_device).unwrap());
+    let in_space = |db: &LauncherStore| {
+        roster::space_members(db).unwrap().into_iter().any(|r| {
+            r.device == used.new_device && r.role == Role::Admin && r.state == MemberState::Active
+        })
+    };
+    assert!(
+        in_space(&share_t),
+        "the restored device is a space admin on its own machine"
+    );
+    assert!(
+        share_t.get_host_by_name("keep1").unwrap().is_some(),
+        "and holds the host"
+    );
+    // delivery to the Hub (admit exception, ingest of the unknown-author self-add) is lanes H and P; the e2e 103f
+    // covers it end to end
 }
