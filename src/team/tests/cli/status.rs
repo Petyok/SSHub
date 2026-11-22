@@ -896,7 +896,7 @@ fn status_says_a_recovery_phrase_is_not_on_the_hub_until_a_round_pushes_it() {
     assert!(notes(&paths).is_empty());
     // saved after the last good round: said, until a good round runs after it
     set_recovery_pending(&paths, &TEAM, Some(NOW)).unwrap();
-    assert_eq!(notes(&paths), [text.clone()]);
+    assert_eq!(notes(&paths), std::slice::from_ref(&text));
     // a round that completed well AFTER the registration has pushed it
     set_recovery_pending(&paths, &TEAM, Some(NOW - 100)).unwrap();
     assert!(notes(&paths).is_empty());
