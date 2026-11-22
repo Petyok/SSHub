@@ -747,8 +747,15 @@ fn guided_migration_moves_host_group_tunnel_identity_and_audit() {
     let secrets = std::sync::Arc::new(super::MemoryPasswordStore::default());
     {
         use crate::credentials::{host_key, identity_key, PasswordStore};
-        secrets.set(&host_key(web), "host-pw").unwrap();
-        secrets.set(&identity_key(identity.id), "key-pass").unwrap();
+        secrets
+            .set(
+                &host_key(crate::credentials::PersonalHostId::from_row(web)),
+                "host-pw",
+            )
+            .unwrap();
+        secrets
+            .set(&identity_key(identity.personal_id()), "key-pass")
+            .unwrap();
     }
     app.password_store = std::sync::Arc::new(super::SharedStore(secrets.clone()));
     app.open_profile_secrets = |paths| {
@@ -827,20 +834,28 @@ fn guided_migration_moves_host_group_tunnel_identity_and_audit() {
         let dest_secrets = (app.open_profile_secrets)(&app.transfer_dest_paths("work").unwrap());
         assert_eq!(
             dest_secrets
-                .get(&host_key(dest_host.id))
+                .get(&host_key(dest_host.personal_id()))
                 .unwrap()
                 .as_deref(),
             Some("host-pw")
         );
         assert_eq!(
             dest_secrets
-                .get(&identity_key(dest_identity.id))
+                .get(&identity_key(dest_identity.personal_id()))
                 .unwrap()
                 .as_deref(),
             Some("key-pass")
         );
-        assert_eq!(secrets.get(&host_key(web)).unwrap(), None);
-        assert_eq!(secrets.get(&identity_key(identity.id)).unwrap(), None);
+        assert_eq!(
+            secrets
+                .get(&host_key(crate::credentials::PersonalHostId::from_row(web)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            secrets.get(&identity_key(identity.personal_id())).unwrap(),
+            None
+        );
     }
     assert_eq!(dest.list_tunnels().unwrap().len(), 1);
     assert_eq!(dest.list_auth_events_for_host("web").unwrap().len(), 1);
@@ -989,7 +1004,12 @@ fn guided_move_with_a_locked_destination_keeps_the_host_and_warns_in_a_popup() {
     let secrets = std::sync::Arc::new(super::MemoryPasswordStore::default());
     {
         use crate::credentials::{host_key, PasswordStore};
-        secrets.set(&host_key(web), "host-pw").unwrap();
+        secrets
+            .set(
+                &host_key(crate::credentials::PersonalHostId::from_row(web)),
+                "host-pw",
+            )
+            .unwrap();
     }
     app.password_store = std::sync::Arc::new(super::SharedStore(secrets.clone()));
     // A destination store that refuses every write.
@@ -1031,7 +1051,10 @@ fn guided_move_with_a_locked_destination_keeps_the_host_and_warns_in_a_popup() {
     assert!(dest.get_host_by_name("web").unwrap().is_none());
     use crate::credentials::{host_key, PasswordStore};
     assert_eq!(
-        secrets.get(&host_key(web)).unwrap().as_deref(),
+        secrets
+            .get(&host_key(crate::credentials::PersonalHostId::from_row(web)))
+            .unwrap()
+            .as_deref(),
         Some("host-pw")
     );
 }
@@ -1228,7 +1251,12 @@ fn pulling_a_host_in_move_mode_carries_its_secret_into_the_active_profile() {
     .unwrap();
     let other_paths = app.transfer_dest_paths("work").unwrap();
     let other_secrets = (app.open_profile_secrets)(&other_paths);
-    other_secrets.set(&host_key(p1), "pulled-pw").unwrap();
+    other_secrets
+        .set(
+            &host_key(crate::credentials::PersonalHostId::from_row(p1)),
+            "pulled-pw",
+        )
+        .unwrap();
     let active_secrets = std::sync::Arc::new(super::MemoryPasswordStore::default());
     app.password_store = std::sync::Arc::new(super::SharedStore(active_secrets.clone()));
 
@@ -1247,12 +1275,20 @@ fn pulling_a_host_in_move_mode_carries_its_secret_into_the_active_profile() {
     let landed = active.get_host_by_name("p1").unwrap().expect("pulled host");
     assert!(landed.has_password);
     assert_eq!(
-        active_secrets.get(&host_key(landed.id)).unwrap().as_deref(),
+        active_secrets
+            .get(&host_key(landed.personal_id()))
+            .unwrap()
+            .as_deref(),
         Some("pulled-pw")
     );
     // Moved: gone from `work`, and so is its secret there.
     assert!(work.get_host_by_name("p1").unwrap().is_none());
-    assert_eq!(other_secrets.get(&host_key(p1)).unwrap(), None);
+    assert_eq!(
+        other_secrets
+            .get(&host_key(crate::credentials::PersonalHostId::from_row(p1)))
+            .unwrap(),
+        None
+    );
 }
 
 /// Regression: with four or more hosts queued the strip needs five rows; on an

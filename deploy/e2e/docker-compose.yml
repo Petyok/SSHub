@@ -1,6 +1,6 @@
 name: sshub-hostsync-e2e
 
-# Host-sync e2e stack: three attended peers, a hub mirror, and a mail catcher.
+# Host-sync e2e stack: three attended peers, a hub mirror, and a mail catcher. The team profile adds the Team Hub and four team peers.
 # Everything lives on one internal network with no published host ports.
 # Run through deploy/e2e/run.sh; do not run it on a laptop (builds happen on gpu-serv).
 
@@ -114,9 +114,81 @@ services:
     mem_limit: 6g
     networks: [e2e]
 
+  # ---- Team Hub (#81) stack, profile `team` (run.sh enables it when the scenario filter selects 1xx or is empty).
+  # The Hub is the real image of deploy/team-hub (lane H) built with the e2e profile; one unix account, one sshd on 2222.
+  # Its volume IS the Hub's profile root (plan 3.10): scenarios snapshot and restore it with lib-team.sh.
+  team-hub:
+    profiles: [team]
+    build:
+      context: ../..
+      dockerfile: deploy/team-hub/Dockerfile
+      args:
+        CARGO_PROFILE: e2e
+        CARGO_FEATURES: e2e-hooks,team-test-forger
+    image: sshub-hostsync-e2e-teamhub:local
+    pull_policy: never
+    hostname: team-hub
+    networks: [e2e]
+    volumes:
+      - teamhub:/home/hub/.local/share/sshub
+
+  # A second Hub for the scenarios that move or restore the Hub (107c, 107d, 108): same image, its own volume, its own address.
+  team-hub2:
+    profiles: [team]
+    image: sshub-hostsync-e2e-teamhub:local
+    pull_policy: never
+    hostname: team-hub2
+    networks: [e2e]
+    volumes:
+      - teamhub2:/home/hub/.local/share/sshub
+    depends_on: [team-hub]
+
+  # Team members: the peer image with the op forger (team-test-forger), one image for the four of them. They are
+  # ordinary peers otherwise (sshd on 2222, mesh keys among themselves) so a shared host can point at another team peer.
+  team-a:
+    <<: *peer
+    profiles: [team]
+    build:
+      context: ../..
+      dockerfile: deploy/e2e/Dockerfile
+      args:
+        CARGO_FEATURES: e2e-hooks,team-test-forger
+    image: sshub-hostsync-e2e-teampeer:local
+    hostname: team-a
+    environment: &team-env
+      PEERS: "team-a team-b team-c team-d"
+      HOPS: ""
+      PEER_NAME: team-a
+  team-b:
+    <<: *peer
+    profiles: [team]
+    image: sshub-hostsync-e2e-teampeer:local
+    hostname: team-b
+    environment:
+      <<: *team-env
+      PEER_NAME: team-b
+  team-c:
+    <<: *peer
+    profiles: [team]
+    image: sshub-hostsync-e2e-teampeer:local
+    hostname: team-c
+    environment:
+      <<: *team-env
+      PEER_NAME: team-c
+  team-d:
+    <<: *peer
+    profiles: [team]
+    image: sshub-hostsync-e2e-teampeer:local
+    hostname: team-d
+    environment:
+      <<: *team-env
+      PEER_NAME: team-d
+
 networks:
   e2e:
     internal: true
 
 volumes:
   mesh:
+  teamhub:
+  teamhub2:

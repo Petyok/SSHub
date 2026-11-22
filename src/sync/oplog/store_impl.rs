@@ -152,6 +152,37 @@ impl LauncherStore {
     pub fn sync_append_local_at(&self, id: &DeviceIdentity, body: OpBody, now: i64) -> Result<Op> {
         self.with_conn(|conn| append_local_on(conn, id, body, now))
     }
+
+    /// One local op whose body depends on its own seq (a host uid derives from the seq of the op
+    /// that creates it): the seq is assigned inside the transaction and handed to `build`.
+    pub fn sync_append_local_with(
+        &self,
+        id: &DeviceIdentity,
+        build: impl FnOnce(u64) -> Result<OpBody>,
+    ) -> Result<Op> {
+        let mut build = Some(build);
+        let mut ops = self.with_conn(|conn| {
+            append_many_on(
+                conn,
+                id,
+                1,
+                &mut |seqs, _| (build.take().expect("called once"))(seqs[0]),
+                now_ts(),
+            )
+        })?;
+        Ok(ops.remove(0))
+    }
+
+    /// `n` local ops in ONE transaction and, in a team domain, ONE settle. `build(seqs, i)` gets the
+    /// seqs of all `n` ops and the index of the op it builds.
+    pub fn sync_append_local_batch_with(
+        &self,
+        id: &DeviceIdentity,
+        n: usize,
+        mut build: impl FnMut(&[u64], usize) -> Result<OpBody>,
+    ) -> Result<Vec<Op>> {
+        self.with_conn(|conn| append_many_on(conn, id, n, &mut build, now_ts()))
+    }
 }
 
 /// Chain, sign and apply a local change on `conn` (the body of
@@ -162,72 +193,167 @@ pub(crate) fn append_local_on(
     body: OpBody,
     now: i64,
 ) -> Result<Op> {
-    validate_body(&body).map_err(|e| anyhow!("invalid op: {e}"))?;
-    {
-        {
-            let tx = tx(conn)?;
-            let public = id.public();
-            let device = register(
-                &tx,
-                &public,
-                "this device",
-                DeviceRole::Holder,
-                Attendance::Attended,
-                DeviceKind::Terminal,
-                VerifiedBy::Sas,
-                now,
-            )?;
-            let head: Option<(i64, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT seq, op_hash FROM sync_chain_heads WHERE device_id = ?1",
-                    params![device],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (seq, prev_hash) = match head {
-                Some((s, h)) => (
-                    s as u64 + 1,
-                    <[u8; 32]>::try_from(h).map_err(|_| anyhow!("stored hash"))?,
+    let mut body = Some(body);
+    let mut ops = append_many_on(
+        conn,
+        id,
+        1,
+        &mut |_, _| Ok(body.take().expect("called once")),
+        now,
+    )?;
+    Ok(ops.remove(0))
+}
+
+/// The append of both kinds of database. Personal ring: register the device, force `Approved`, settle
+/// per op. Team domain (3.3): the signer must be an active member or relay (or write the genesis of an
+/// empty log), the gate refuses a body before signing, every op is stored `pending / team-unsettled`
+/// and ONE `team_settle` ends the transaction (a reader's op is stored Void, the chain stays whole).
+fn append_many_on(
+    conn: &Connection,
+    id: &DeviceIdentity,
+    n: usize,
+    build: &mut dyn FnMut(&[u64], usize) -> Result<OpBody>,
+    now: i64,
+) -> Result<Vec<Op>> {
+    let tx = tx(conn)?;
+    let (kind, domain) = crate::sync::domain_gate::kind_of(&tx)?;
+    let public = id.public();
+    // a device cut by a recovery may sign ONE kind of op: the `RecoveryReject` that voids that cut
+    let mut veto_only = false;
+    let device = if domain.is_none() {
+        register(
+            &tx,
+            &public,
+            "this device",
+            DeviceRole::Holder,
+            Attendance::Attended,
+            DeviceKind::Terminal,
+            VerifiedBy::Sas,
+            now,
+        )?
+    } else {
+        let device = public.device_id();
+        let empty: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sync_ops)", [], |r| {
+            r.get(0)
+        })?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_members WHERE device_id = ?1 AND state = 'active')",
+            params![device],
+            |r| r.get(0),
+        )?;
+        let cut: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_members WHERE device_id = ?1 AND state = 'cut')",
+            params![device],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            empty || active || cut,
+            "this device is not an active member of this team space"
+        );
+        veto_only = !(empty || active);
+        device
+    };
+    let head: Option<(i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT seq, op_hash FROM sync_chain_heads WHERE device_id = ?1",
+            params![device],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (first, mut prev_hash) = match head {
+        Some((s, h)) => (
+            s as u64 + 1,
+            <[u8; 32]>::try_from(h).map_err(|_| anyhow!("stored hash"))?,
+        ),
+        None => (1, [0u8; 32]),
+    };
+    let epoch: Option<i64> = tx
+        .query_row(
+            "SELECT epoch FROM sync_epochs WHERE device_id = ?1",
+            params![device],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let seqs: Vec<u64> = (first..first + n as u64).collect();
+    let mut ops = Vec::with_capacity(n);
+    let mut hashes = Vec::with_capacity(n);
+    for i in 0..n {
+        let body = build(&seqs, i)?;
+        ensure!(
+            !veto_only
+                || matches!(
+                    body,
+                    OpBody::Team(sshub_sync_proto::team::TeamOp::RecoveryReject { .. })
                 ),
-                None => (1, [0u8; 32]),
-            };
-            let epoch: Option<i64> = tx
-                .query_row(
-                    "SELECT epoch FROM sync_epochs WHERE device_id = ?1",
-                    params![device],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let mut op = Op {
-                device_id: device.clone(),
-                seq,
-                lamport: max_lamport(&tx)? + 1,
-                prev_hash,
-                timestamp: now,
-                epoch: epoch.unwrap_or(0) as u64,
-                alg: ALG_CURRENT,
-                body,
-                signature: [0u8; 64],
-            };
-            op.signature = id.sign(&op.canonical_bytes());
+            "this device is not an active member of this team space"
+        );
+        validate_body(&body).map_err(|e| anyhow!("invalid op: {e}"))?;
+        if domain.is_some() {
             ensure!(
-                op.canonical_bytes().len() <= MAX_OP_BYTES,
-                "invalid op: larger than the wire allows ({MAX_OP_BYTES} bytes)"
+                crate::sync::domain_gate::allowed(kind, &body),
+                "invalid op: not allowed in this team space"
             );
+            if let Some(cap) = super::ingest::team_cap_hit(&tx, &device)? {
+                anyhow::bail!(
+                    "Can't save this change: you have reached the limit of {} changes in this space. Ask an admin to make a fresh copy of the space (team space copy): nothing else is affected",
+                    if cap == "domain" { "30 000" } else { "5 000" }
+                );
+            }
+        }
+        let mut op = Op {
+            device_id: device.clone(),
+            seq: seqs[i],
+            lamport: if domain.is_some() {
+                super::ingest::team_max_lamport(&tx)?
+            } else {
+                max_lamport(&tx)?
+            } + 1,
+            prev_hash,
+            timestamp: now,
+            epoch: epoch.unwrap_or(0) as u64,
+            domain: domain.map(|d| d.0),
+            alg: ALG_CURRENT,
+            body,
+            signature: [0u8; 64],
+        };
+        op.signature = id.sign(&op.canonical_bytes());
+        ensure!(
+            op.canonical_bytes().len() <= MAX_OP_BYTES,
+            "invalid op: larger than the wire allows ({MAX_OP_BYTES} bytes)"
+        );
+        if domain.is_some() {
+            let hash = insert_op(&tx, &op, State::Pending, Some("team-unsettled"), true, now)?;
+            hashes.push(hash);
+            prev_hash = hash;
+        } else {
             let hash = insert_op(&tx, &op, State::Rejected, None, true, now)?;
             let row = load_op(&tx, &hash)?.context("just inserted")?;
             let mut settler = Settler::new(&tx, now);
             settler.transition(&row, State::Approved, None)?;
             settler.run()?;
             reproject(&tx, &settler.touched)?;
-            tx.execute(
-                "UPDATE sync_devices SET last_seen = ?2 WHERE device_id = ?1",
-                params![device, now],
-            )?;
-            tx.commit()?;
-            Ok(op)
+            prev_hash = hash;
+        }
+        ops.push(op);
+    }
+    if let Some(domain) = domain {
+        super::merge::team_settle(&tx, kind, domain, &hashes, now)?;
+        // The author's own change is his own decision: review is for FOREIGN changes (design 5.2). A tier B
+        // op of this device that the settle held is approved here, through the shared resolve path (state,
+        // settle, re-projection), so the edit shows on this device and `team review` never asks the author.
+        // The authority function stays a function of the ops and the human decisions: a cut still voids it.
+        for h in &hashes {
+            if pending::reason(&tx, h)?.as_deref() == Some("tier") {
+                pending::resolve(&tx, h, true, now)?;
+            }
         }
     }
+    tx.execute(
+        "UPDATE sync_devices SET last_seen = ?2 WHERE device_id = ?1",
+        params![device, now],
+    )?;
+    tx.commit()?;
+    Ok(ops)
 }
 
 impl LauncherStore {
@@ -273,7 +399,18 @@ impl LauncherStore {
     pub fn sync_ingest(&self, op: Op) -> Result<IngestOutcome> {
         self.with_conn(|conn| {
             let tx = tx(conn)?;
-            let outcome = ingest(&tx, op, now_ts())?;
+            let now = now_ts();
+            let outcome = match crate::sync::domain_gate::kind_of(&tx)? {
+                (kind, Some(domain)) => super::ingest::ingest_chunk_team(
+                    &tx,
+                    std::slice::from_ref(&op),
+                    kind,
+                    domain,
+                    now,
+                )?
+                .remove(0),
+                _ => ingest(&tx, op, now)?,
+            };
             tx.commit()?;
             Ok(outcome)
         })
@@ -287,14 +424,28 @@ impl LauncherStore {
         // costs one chunk, not the frame. A chunk that fails is retried one op at a time, so every
         // op before the failing one is kept.
         let mut out = Vec::with_capacity(ops.len());
-        for chunk in ops.chunks(100) {
+        // A team domain takes chunks of 500 and ONE settle per chunk (3.3).
+        let team = self.with_conn(crate::sync::domain_gate::kind_of)?;
+        for chunk in ops.chunks(if team.1.is_some() {
+            super::ingest::TEAM_CHUNK
+        } else {
+            100
+        }) {
             let attempt = self.with_conn(|conn| {
                 let tx = tx(conn)?;
                 let now = now_ts();
-                let mut done = Vec::with_capacity(chunk.len());
-                for op in chunk {
-                    done.push(ingest(&tx, op.clone(), now)?);
-                }
+                let done = match team {
+                    (kind, Some(domain)) => {
+                        super::ingest::ingest_chunk_team(&tx, chunk, kind, domain, now)?
+                    }
+                    _ => {
+                        let mut done = Vec::with_capacity(chunk.len());
+                        for op in chunk {
+                            done.push(ingest(&tx, op.clone(), now)?);
+                        }
+                        done
+                    }
+                };
                 tx.commit()?;
                 Ok(done)
             });

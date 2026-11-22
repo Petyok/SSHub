@@ -490,7 +490,7 @@ fn sync_share_request_challenge_decodes_and_the_phones_reply_opens_the_credentia
         Box::new(GivenShare(got)),
         None,
     );
-    let key = crate::credentials::host_key(row.id);
+    let key = crate::credentials::host_key(row.personal_id());
     crate::credentials::ensure_unlocked(
         &[crate::credentials::SecretRef::Key(key.clone())],
         &unlocker,
@@ -735,6 +735,7 @@ fn the_admission_frame_carries_the_op_hash_and_lamport_and_the_same_eight_words(
         prev_hash: [3; 32],
         timestamp: 1,
         epoch: 0,
+        domain: None,
         alg: crate::sync::crypto::ALG_CURRENT,
         body: OpBody::PhoneHandover {
             new_phone: new.public(),

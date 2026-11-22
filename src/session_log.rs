@@ -78,10 +78,13 @@ pub fn effective_enabled(global: bool, host_override: SessionLoggingOverride) ->
 ///
 /// Managed hosts include a stable id so colliding sanitized names (e.g.
 /// `web/prod` and `web_prod` both → `web_prod`) stay in separate dirs.
-pub fn host_log_dir_name(host_name: &str, host_id: Option<i64>) -> String {
+pub fn host_log_dir_name(
+    host_name: &str,
+    host_id: Option<crate::credentials::PersonalHostId>,
+) -> String {
     let sanitized = sanitize_host_dir(host_name);
     match host_id {
-        Some(id) => format!("{sanitized}-{id}"),
+        Some(id) => format!("{sanitized}-{}", id.row_id()),
         None => sanitized,
     }
 }
@@ -169,7 +172,7 @@ impl SessionLogWriter {
     pub fn open(
         base_dir: impl AsRef<Path>,
         host_name: &str,
-        host_id: Option<i64>,
+        host_id: Option<crate::credentials::PersonalHostId>,
         max_file_bytes: u64,
         retention_files: usize,
     ) -> Result<Self> {
@@ -253,7 +256,7 @@ impl Drop for SessionLogWriter {
 pub fn allocate_log_path(
     base_dir: impl AsRef<Path>,
     host_name: &str,
-    host_id: Option<i64>,
+    host_id: Option<crate::credentials::PersonalHostId>,
 ) -> Result<PathBuf> {
     let base_dir = base_dir.as_ref().to_path_buf();
     let logs_root = base_dir.join("logs");
@@ -266,6 +269,43 @@ pub fn allocate_log_path(
         .with_context(|| format!("create host log dir {}", host_dir.display()))?;
     secure_fs::restrict_dir(&host_dir);
 
+    let (path, _file) = create_unique_log_file(&host_dir, 0)?;
+    Ok(path)
+}
+
+/// Log directory of one shared host: `<base>/logs/team/<team>/<space>/<host_uid>`.
+/// Shared hosts never use [`host_log_dir_name`], so a transcript of a team
+/// server cannot land in (or collide with) a personal host's directory.
+pub fn team_log_dir(
+    base: &Path,
+    team: &sshub_sync_proto::team::TeamId,
+    space: &sshub_sync_proto::team::ShareId,
+    uid: &sshub_sync_proto::uid::Uid,
+) -> PathBuf {
+    base.join("logs")
+        .join("team")
+        .join(team.hex())
+        .join(space.hex())
+        .join(sshub_sync_proto::uid::uid_hex(uid))
+}
+
+/// Like [`allocate_log_path`] for a shared host.
+pub fn allocate_team_log_path(
+    base: &Path,
+    team: &sshub_sync_proto::team::TeamId,
+    space: &sshub_sync_proto::team::ShareId,
+    uid: &sshub_sync_proto::uid::Uid,
+) -> Result<PathBuf> {
+    let host_dir = team_log_dir(base, team, space, uid);
+    fs::create_dir_all(&host_dir)
+        .with_context(|| format!("create team log dir {}", host_dir.display()))?;
+    // Every level below logs/ is ours, so each gets the private mode.
+    let mut dir = host_dir.as_path();
+    while dir != base.join("logs") {
+        secure_fs::restrict_dir(dir);
+        let Some(parent) = dir.parent() else { break };
+        dir = parent;
+    }
     let (path, _file) = create_unique_log_file(&host_dir, 0)?;
     Ok(path)
 }
@@ -369,11 +409,29 @@ mod tests {
 
     #[test]
     fn host_log_dir_name_distinct_for_colliding_sanitized_names() {
-        assert_eq!(host_log_dir_name("web/prod", Some(1)), "web_prod-1");
-        assert_eq!(host_log_dir_name("web_prod", Some(2)), "web_prod-2");
+        assert_eq!(
+            host_log_dir_name(
+                "web/prod",
+                Some(crate::credentials::PersonalHostId::for_test(1))
+            ),
+            "web_prod-1"
+        );
+        assert_eq!(
+            host_log_dir_name(
+                "web_prod",
+                Some(crate::credentials::PersonalHostId::for_test(2))
+            ),
+            "web_prod-2"
+        );
         assert_ne!(
-            host_log_dir_name("web/prod", Some(1)),
-            host_log_dir_name("web_prod", Some(2))
+            host_log_dir_name(
+                "web/prod",
+                Some(crate::credentials::PersonalHostId::for_test(1))
+            ),
+            host_log_dir_name(
+                "web_prod",
+                Some(crate::credentials::PersonalHostId::for_test(2))
+            )
         );
         assert_eq!(host_log_dir_name("legacy", None), "legacy");
     }
@@ -459,8 +517,20 @@ mod tests {
     #[test]
     fn managed_hosts_with_colliding_names_use_distinct_dirs() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let w1 = SessionLogWriter::open(tmp.path(), "web/prod", Some(1), 1024, 10)?;
-        let w2 = SessionLogWriter::open(tmp.path(), "web_prod", Some(2), 1024, 10)?;
+        let w1 = SessionLogWriter::open(
+            tmp.path(),
+            "web/prod",
+            Some(crate::credentials::PersonalHostId::for_test(1)),
+            1024,
+            10,
+        )?;
+        let w2 = SessionLogWriter::open(
+            tmp.path(),
+            "web_prod",
+            Some(crate::credentials::PersonalHostId::for_test(2)),
+            1024,
+            10,
+        )?;
         assert_ne!(w1.host_dir(), w2.host_dir());
         drop(w1);
         drop(w2);

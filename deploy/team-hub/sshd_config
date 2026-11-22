@@ -1,0 +1,32 @@
+# sshd for the team Hub container. One unix account ("hub"); every person is told apart by the
+# forced command of the line their key matched, not by a unix account. Keys come only from the
+# lint-checked rendered file (see authkeys.sh).
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /home/hub/.local/share/sshub/team-hub/ssh-host-keys/ssh_host_ed25519_key
+PidFile /run/sshd/sshd.pid
+
+PermitRootLogin no
+AllowUsers hub
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/bin/sshub-team-authkeys %u
+AuthorizedKeysCommandUser hub
+StrictModes yes
+# Forced commands must see the same profile root as `docker compose exec` (OpenSSH 8.7+; bookworm has 9.2).
+SetEnv SSHUB_DATA_DIR=/home/hub/.local/share/sshub SSHUB_CONFIG_DIR=/home/hub/.config/sshub
+UsePAM no
+
+MaxStartups 30:30:100
+LoginGraceTime 20
+MaxAuthTries 2
+
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+GatewayPorts no
+PermitTTY no

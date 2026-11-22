@@ -27,6 +27,7 @@ use serde_json::Value;
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
 
 use super::crypto::{verify, DeviceIdentity};
+use super::domain_gate::DomainKind;
 use super::limits::{CHECKPOINT_CHUNK_BYTES, MAX_FRAME_BYTES, MAX_OPS_PER_TAIL};
 use super::oplog::{
     DeviceId, DeviceStatus, ForkEvidence, HeadVerdict, IngestOutcome, Op, SignedHead,
@@ -37,6 +38,7 @@ use super::ratchet::{
 };
 use crate::store::LauncherStore;
 pub(crate) use sshub_sync_proto::serde_hex::{b64, hex32, hex64};
+use sshub_sync_proto::team::DomainId;
 
 pub const PROTO_MAX: u16 = 1;
 pub const PROTO_MIN: u16 = 1;
@@ -204,6 +206,17 @@ pub struct Hello {
     /// Hash of the newest checkpoint this device holds, if any.
     #[serde(default, with = "opt_hex32")]
     pub checkpoint: Option<[u8; 32]>,
+    /// Team rounds only (plan 3.4): the domain this round is about, hex16. Absent on personal rounds;
+    /// the fields are skipped when `None` so a personal Hello (and the auth transcript that absorbs it)
+    /// is byte-identical to the one built before team domains existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Client: the team op format it speaks (`TEAM_FORMAT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_format: Option<u16>,
+    /// Hub reply: the minimum format the roster it projects requires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_min_format: Option<u16>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
@@ -217,6 +230,33 @@ pub struct HeadsMsg {
     pub gossip: Vec<WireHead>,
     #[serde(default)]
     pub forks: Vec<WireFork>,
+}
+
+/// One head a `TeamSeen` record vouches for: the device, its seq and the first 8 bytes of the op hash (hex16).
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct SeenHeadRef {
+    pub device: DeviceId,
+    pub seq: u64,
+    pub prefix: String,
+}
+
+/// A device's signed "I have seen these heads" record (plan 3.4); not an op.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct WireSeen {
+    pub device: DeviceId,
+    pub counter: u64,
+    pub ts: i64,
+    pub heads: Vec<SeenHeadRef>,
+    #[serde(with = "hex64")]
+    pub sig: [u8; 64],
+}
+
+/// The last `team_format` a device spoke to the Hub (plan 3.15 item 3).
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct DeviceFormat {
+    pub device: DeviceId,
+    pub format: u16,
+    pub at: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -279,6 +319,13 @@ pub enum SyncMsg {
         request_id: u64,
         reason: String,
     },
+    /// Team rounds: the seen records, one frame each way. `formats` is filled by the Hub only when the
+    /// asking device is an active admin, and is absent from the bytes when empty.
+    TeamSeen {
+        records: Vec<WireSeen>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        formats: Vec<DeviceFormat>,
+    },
     EndWants,
     Finish {
         #[serde(with = "hex32")]
@@ -329,6 +376,7 @@ impl SyncMsg {
             Self::ShareDeferred { .. } => "share_deferred",
             Self::EndWants => "end_wants",
             Self::Finish { .. } => "finish",
+            Self::TeamSeen { .. } => "team_seen",
             Self::Ack { .. } => "ack",
             Self::EnrollHello(_) => "enroll_hello",
             Self::EnrollCommit { .. } => "enroll_commit",
@@ -370,6 +418,95 @@ pub struct RoundSummary {
     pub needs_checkpoint: Vec<DeviceId>,
     /// Checkpoint adopted this round (we were behind past the peer's prune floor).
     pub adopted: Option<[u8; 32]>,
+    /// The heads the peer announced in its `Heads` frame (the rollback warning of plan 3.4b reads them).
+    pub peer_heads: Vec<(DeviceId, u64, [u8; 32])>,
+    /// Team rounds: the per-device last formats the Hub sent. Only an active admin receives them (3.15).
+    pub formats: Vec<DeviceFormat>,
+}
+
+/// What a team round is about (plan 3.4). `seen` is the sink of the signed seen records; without one the
+/// round still exchanges an empty `TeamSeen` each way.
+pub struct RoundDomain<'a> {
+    pub id: DomainId,
+    pub kind: DomainKind,
+    pub team_format: u16,
+    pub min_format: u16,
+    pub seen: Option<&'a dyn SeenSink>,
+    /// This exact peer id passes the handshake although its row is `Revoked` (never `Compromised`). Client
+    /// side: hub-rekey's old-pin round. Server side: the Hub's recovery-veto round. `None` everywhere else.
+    pub accept_revoked_peer: Option<DeviceId>,
+}
+
+/// Where the seen records of a team round come from and go to (lane H implements it with the Hub tables).
+pub trait SeenSink {
+    /// The records this side offers to the peer (at most `MAX_HEADS`).
+    fn offer(&self) -> Vec<WireSeen>;
+    /// The records the peer sent; the sink verifies and stores what it accepts.
+    fn accept(&self, from: &DeviceId, records: Vec<WireSeen>);
+    /// The per-device last formats the Hub sends to `asker`: empty unless `asker` is an active admin.
+    fn formats(&self, _asker: &DeviceId) -> Vec<DeviceFormat> {
+        Vec::new()
+    }
+    /// The Hub side: the `team_format` the authenticated `device` spoke in this round.
+    fn record_format(&self, _device: &DeviceId, _format: u16) {}
+}
+
+/// Why a team round was refused; downcastable from the `anyhow` error of `run_round_in` and
+/// `run_sync_serve_in`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamRoundError {
+    /// The peer's Hello names no domain (or this is a personal round and the peer sent one).
+    NoDomain,
+    /// The peer's domain, or this database's, is not the round's domain.
+    DomainMismatch,
+    /// One side speaks a team format below the domain's minimum.
+    FormatTooOld { min: u16 },
+    /// A frame this kind of round never carries.
+    NotAllowed,
+}
+
+impl fmt::Display for TeamRoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoDomain => write!(f, "the peer named no team domain"),
+            Self::DomainMismatch => write!(f, "the peer is talking about another domain"),
+            Self::FormatTooOld { min } => write!(f, "update needed: {min}"),
+            Self::NotAllowed => write!(f, "this frame is not allowed in a team round"),
+        }
+    }
+}
+
+impl std::error::Error for TeamRoundError {}
+
+/// Frames a team round carries: one exhaustive `match` with no wildcard, so a new `SyncMsg` variant does
+/// not compile until someone classifies it. The checkpoint, share-release and enrollment frames belong to
+/// the personal ring.
+fn team_frame_allowed(m: &SyncMsg) -> bool {
+    match m {
+        SyncMsg::Hello(_)
+        | SyncMsg::Auth { .. }
+        | SyncMsg::Prove { .. }
+        | SyncMsg::Heads(_)
+        | SyncMsg::WantTail { .. }
+        | SyncMsg::Tail { .. }
+        | SyncMsg::EndWants
+        | SyncMsg::Finish { .. }
+        | SyncMsg::Ack { .. }
+        | SyncMsg::Bye { .. }
+        | SyncMsg::TeamSeen { .. } => true,
+        SyncMsg::Pruned { .. }
+        | SyncMsg::WantCheckpoint { .. }
+        | SyncMsg::CheckpointChunk { .. }
+        | SyncMsg::ShareRequest { .. }
+        | SyncMsg::ShareGranted { .. }
+        | SyncMsg::ShareDeferred { .. }
+        | SyncMsg::EnrollHello(_)
+        | SyncMsg::EnrollCommit { .. }
+        | SyncMsg::EnrollReveal(_)
+        | SyncMsg::EnrollConfirm(_)
+        | SyncMsg::EnrollAnchor { .. }
+        | SyncMsg::EnrollAnchorDone { .. } => false,
+    }
 }
 
 /// A frame pipe. The SSH `Conn` implements it; tests use an in-memory pair.
@@ -419,6 +556,8 @@ pub(crate) struct Session<'a, L: SyncLink> {
     role: u8,
     pub(crate) tr: Transcript,
     first: bool,
+    /// `Some` in a team round: no pair ratchet, the team frame allow-list, no ring epilogue.
+    dom: Option<&'a RoundDomain<'a>>,
 }
 
 impl<'a, L: SyncLink> Session<'a, L> {
@@ -428,7 +567,13 @@ impl<'a, L: SyncLink> Session<'a, L> {
             role: if client { CLIENT } else { SERVER },
             tr: Transcript::new(),
             first: client,
+            dom: None,
         }
+    }
+
+    fn in_domain(mut self, dom: Option<&'a RoundDomain<'a>>) -> Self {
+        self.dom = dom;
+        self
     }
 
     pub(crate) fn send(&mut self, m: &SyncMsg) -> Result<()> {
@@ -445,6 +590,9 @@ impl<'a, L: SyncLink> Session<'a, L> {
         };
         self.tr.absorb(1 - self.role, &serde_json::to_vec(&v)?);
         let m: SyncMsg = serde_json::from_value(v).map_err(|e| anyhow!("malformed frame: {e}"))?;
+        if self.dom.is_some() && !team_frame_allowed(&m) {
+            return Err(TeamRoundError::NotAllowed.into());
+        }
         if let SyncMsg::Bye { reason } = &m {
             return Err(Stop::PeerBye(reason.chars().take(MAX_REASON_BYTES).collect()).into());
         }
@@ -516,7 +664,14 @@ fn handshake<L: SyncLink>(
         device_id: me.clone(),
         nonce: random32(),
         eph: XPublic::from(&eph).to_bytes(),
-        checkpoint: store.sync_checkpoint_head().ok().flatten(),
+        checkpoint: if s.dom.is_some() {
+            None
+        } else {
+            store.sync_checkpoint_head().ok().flatten()
+        },
+        domain: s.dom.map(|d| d.id.hex()),
+        team_format: s.dom.filter(|_| s.role == CLIENT).map(|d| d.team_format),
+        domain_min_format: s.dom.filter(|_| s.role == SERVER).map(|d| d.min_format),
     };
     let client = s.role == CLIENT;
     let their_hello = if client {
@@ -532,6 +687,18 @@ fn handshake<L: SyncLink>(
             other => return s.unexpected("hello", &other),
         }
     };
+    match (s.dom, &their_hello.domain) {
+        (None, None) => {}
+        (Some(d), Some(h)) if *h == d.id.hex() => {}
+        (None, Some(_)) | (Some(_), Some(_)) => {
+            s.bye("domain mismatch");
+            return Err(TeamRoundError::DomainMismatch.into());
+        }
+        (Some(_), None) => {
+            s.bye("domain required");
+            return Err(TeamRoundError::NoDomain.into());
+        }
+    }
     if their_hello.proto < PROTO_MIN
         || their_hello.min_proto > PROTO_MAX
         || their_hello.proto < their_hello.min_proto
@@ -565,10 +732,18 @@ fn handshake<L: SyncLink>(
             bail!("device {} is not enrolled", their_hello.device_id);
         }
     };
-    if matches!(
-        row.status,
-        DeviceStatus::Compromised | DeviceStatus::Revoked
-    ) {
+    // A Revoked row passes only for the one peer the round names (hub-rekey's old-pin round on the client,
+    // the Hub's recovery-veto round on the server), never a Compromised one.
+    let revoked_ok = row.status == DeviceStatus::Revoked
+        && s.dom
+            .and_then(|d| d.accept_revoked_peer.as_ref())
+            .is_some_and(|p| *p == row.id);
+    if !revoked_ok
+        && matches!(
+            row.status,
+            DeviceStatus::Compromised | DeviceStatus::Revoked
+        )
+    {
         s.bye("device refused");
         bail!("device {} is {:?}", row.id, row.status);
     }
@@ -605,6 +780,25 @@ fn handshake<L: SyncLink>(
     if !verify(&peer.ed, &verify_msg, &their_sig) {
         bail!("peer failed to prove possession of its device key");
     }
+    if let Some(d) = s.dom {
+        // After Auth, so an anonymous caller learns no version.
+        if client {
+            let min = their_hello.domain_min_format.unwrap_or(0).max(d.min_format);
+            if d.team_format < min {
+                s.bye(&format!("update needed: {min}"));
+                return Err(TeamRoundError::FormatTooOld { min }.into());
+            }
+        } else {
+            let theirs = their_hello.team_format.unwrap_or(0);
+            if let Some(sink) = d.seen {
+                sink.record_format(&peer.id, theirs);
+            }
+            if theirs < d.min_format {
+                s.bye(&format!("update needed: {}", d.min_format));
+                return Err(TeamRoundError::FormatTooOld { min: d.min_format }.into());
+            }
+        }
+    }
 
     // Prove: pair epoch and MAC.
     let (client_nonce, server_nonce) = if client {
@@ -620,7 +814,11 @@ fn handshake<L: SyncLink>(
         t.hash()
     };
     let exchange_key = pair_key_from_exchange(shared_secret.as_bytes(), &hello_hash);
-    let state = load_pair(store, &peer.id)?;
+    let state = if s.dom.is_some() {
+        None
+    } else {
+        load_pair(store, &peer.id)?
+    };
     let my_claim = state.as_ref().map(|p| p.epoch);
     let my_key = state.as_ref().map_or(exchange_key, |p| p.key);
     let prove_sign = s.tr.labelled("prove", s.role);
@@ -1152,7 +1350,16 @@ fn exchange<L: SyncLink>(
         s.send(&SyncMsg::Heads(mine))?;
         h
     };
-    absorb_heads(store, &theirs, sum)?;
+    sum.peer_heads = theirs
+        .heads
+        .iter()
+        .map(|h| (h.device_id.clone(), h.seq, h.hash))
+        .collect();
+    if s.dom.is_some() {
+        team_seen(s, peer, client, sum)?;
+    } else {
+        absorb_heads(store, &theirs, sum)?;
+    }
     if client {
         pull(s, store, &theirs.heads, sum)?;
         serve_wants(s, store, sum)?;
@@ -1161,7 +1368,51 @@ fn exchange<L: SyncLink>(
         // The client's heads may have moved by what we just ingested from forks; use the received list.
         pull(s, store, &theirs.heads, sum)?;
     }
+    if s.dom.is_some() {
+        // Fork evidence of a team domain is recorded by lane P's team evidence path, never as `compromised`.
+        return Ok(());
+    }
     absorb_forks(store, &theirs, sum)
+}
+
+/// The one `TeamSeen` frame each way, right after `Heads` (client sends first, like `Heads`). The sink
+/// verifies what it accepts; the formats come from the Hub and only reach an active admin.
+fn team_seen<L: SyncLink>(
+    s: &mut Session<'_, L>,
+    peer: &DeviceId,
+    client: bool,
+    sum: &mut RoundSummary,
+) -> Result<()> {
+    let dom = s.dom.expect("a team round");
+    let records = dom.seen.map(|k| k.offer()).unwrap_or_default();
+    check_len("seen records", records.len(), MAX_HEADS)?;
+    let formats = if client {
+        Vec::new()
+    } else {
+        dom.seen.map(|k| k.formats(peer)).unwrap_or_default()
+    };
+    let mine = SyncMsg::TeamSeen { records, formats };
+    let theirs = if client {
+        s.send(&mine)?;
+        s.recv()?
+    } else {
+        let got = s.recv()?;
+        s.send(&mine)?;
+        got
+    };
+    let (records, formats) = match theirs {
+        SyncMsg::TeamSeen { records, formats } => (records, formats),
+        other => return s.unexpected("team_seen", &other),
+    };
+    check_len("seen records", records.len(), MAX_HEADS)?;
+    check_len("device formats", formats.len(), MAX_HEADS)?;
+    if let Some(k) = dom.seen {
+        k.accept(peer, records);
+    }
+    if client {
+        sum.formats = formats;
+    }
+    Ok(())
 }
 
 fn finish<L: SyncLink>(
@@ -1171,6 +1422,8 @@ fn finish<L: SyncLink>(
     sum: &mut RoundSummary,
 ) -> Result<()> {
     let client = s.role == CLIENT;
+    // A team round keeps no pair state (plan 3.4): the ratchet would refuse every member of a restored Hub.
+    let team = s.dom.is_some();
     let next_of =
         |key: &[u8; 32]| ratchet_epoch(key, &round_nonce(&ctx.client_nonce, &ctx.server_nonce));
     let peer = ctx.peer.id.clone();
@@ -1197,7 +1450,9 @@ fn finish<L: SyncLink>(
             ),
             None => (PairState::fresh(ctx.exchange_key), false),
         };
-        save_pair(store, &peer, &state)?;
+        if !team {
+            save_pair(store, &peer, &state)?;
+        }
         sum.epoch_advanced = advanced;
         let ack = epoch_mac(&ctx.round_key, &s.tr.labelled("ack", CLIENT));
         s.send(&SyncMsg::Ack { mac: ack })?;
@@ -1219,10 +1474,12 @@ fn finish<L: SyncLink>(
             p.next = Some(next_of(&ctx.round_key));
             p
         });
-        match &provisional {
-            Some(p) => save_pair(store, &peer, p)?,
-            // First contact: keep the new key at once, the client holds it already.
-            None => save_pair(store, &peer, &PairState::fresh(ctx.exchange_key))?,
+        if !team {
+            match &provisional {
+                Some(p) => save_pair(store, &peer, p)?,
+                // First contact: keep the new key at once, the client holds it already.
+                None => save_pair(store, &peer, &PairState::fresh(ctx.exchange_key))?,
+            }
         }
         let SyncMsg::Ack { mac } = s.recv()? else {
             bail!("protocol violation: expected ack")
@@ -1240,7 +1497,9 @@ fn finish<L: SyncLink>(
             },
             None => PairState::fresh(ctx.exchange_key),
         };
-        save_pair(store, &peer, &state)?;
+        if !team {
+            save_pair(store, &peer, &state)?;
+        }
         sum.epoch_advanced = ctx.claimed.is_some();
     }
     Ok(())
@@ -1271,6 +1530,7 @@ fn conclude(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn round<L: SyncLink>(
     link: &mut L,
     store: &LauncherStore,
@@ -1279,8 +1539,17 @@ fn round<L: SyncLink>(
     client: bool,
     sum: &mut RoundSummary,
     peer_seen: &mut Option<DeviceId>,
+    dom: Option<&RoundDomain<'_>>,
 ) -> Result<()> {
-    let mut s = Session::new(link, client);
+    if let Some(d) = dom {
+        // A team round runs only on the database of its own domain.
+        let (kind, id) = store.with_conn(super::domain_gate::kind_of)?;
+        ensure!(
+            kind == d.kind && id == Some(d.id),
+            TeamRoundError::DomainMismatch
+        );
+    }
+    let mut s = Session::new(link, client).in_domain(dom);
     let ctx = handshake(&mut s, store, id, expect, peer_seen)?;
     sum.peer = ctx.peer.id.clone();
     sum.first_contact = ctx.pair.is_none();
@@ -1358,15 +1627,9 @@ pub fn run_round<L: SyncLink>(
         ..Default::default()
     };
     let mut seen = Some(peer.clone());
-    let res = round(conn, store, id, Some(peer), true, &mut sum, &mut seen);
+    let res = round(conn, store, id, Some(peer), true, &mut sum, &mut seen, None);
     // Whatever arrived is checked against the stage 3 rules even if the round ended badly.
-    let _ = super::screen::screen_pending(store, crate::store::now_ts());
-    let _ = super::checkpoint_driver::after_round(
-        store,
-        id,
-        crate::store::now_ts(),
-        &Default::default(),
-    );
+    ring_epilogue(store, id);
     conclude(res, sum, Some(peer))
 }
 
@@ -1378,7 +1641,17 @@ pub fn run_sync_serve<L: SyncLink>(
 ) -> Result<RoundSummary> {
     let mut sum = RoundSummary::default();
     let mut seen = None;
-    let res = round(conn, store, id, None, false, &mut sum, &mut seen);
+    let res = round(conn, store, id, None, false, &mut sum, &mut seen, None);
+    ring_epilogue(store, id);
+    conclude(res, sum, seen.as_ref())
+}
+
+/// What a personal round does after it ended, however it ended: the stage 3 screening of what arrived and
+/// the checkpoint driver. A team round never calls it (plan B1: a member's terminal would append a
+/// `CheckpointPropose` at 5000 ops).
+fn ring_epilogue(store: &LauncherStore, id: &DeviceIdentity) {
+    #[cfg(test)]
+    tests::EPILOGUES.with(|c| c.set(c.get() + 1));
     let _ = super::screen::screen_pending(store, crate::store::now_ts());
     let _ = super::checkpoint_driver::after_round(
         store,
@@ -1386,6 +1659,46 @@ pub fn run_sync_serve<L: SyncLink>(
         crate::store::now_ts(),
         &Default::default(),
     );
+}
+
+/// Team client side: one round on the domain of `dom` against `peer` (the Hub's device). Same argument
+/// order as [`run_round`]. No ring epilogue (`screen_pending`, checkpoint driver), no pair state.
+pub fn run_round_in<L: SyncLink>(
+    conn: &mut L,
+    store: &LauncherStore,
+    id: &DeviceIdentity,
+    peer: &DeviceId,
+    dom: &RoundDomain<'_>,
+) -> Result<RoundSummary> {
+    let mut sum = RoundSummary {
+        peer: peer.clone(),
+        ..Default::default()
+    };
+    let mut seen = Some(peer.clone());
+    let res = round(
+        conn,
+        store,
+        id,
+        Some(peer),
+        true,
+        &mut sum,
+        &mut seen,
+        Some(dom),
+    );
+    conclude(res, sum, Some(peer))
+}
+
+/// Team server side (the Hub, `team-serve`): answer one round from any member of the domain. Never the
+/// notify wrapper, never the ring epilogue.
+pub fn run_sync_serve_in<L: SyncLink>(
+    store: &LauncherStore,
+    id: &DeviceIdentity,
+    conn: &mut L,
+    dom: &RoundDomain<'_>,
+) -> Result<RoundSummary> {
+    let mut sum = RoundSummary::default();
+    let mut seen = None;
+    let res = round(conn, store, id, None, false, &mut sum, &mut seen, Some(dom));
     conclude(res, sum, seen.as_ref())
 }
 

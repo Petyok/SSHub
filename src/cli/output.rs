@@ -1,7 +1,5 @@
 //! JSON DTOs and plain-text formatters for CLI output.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::Serialize;
 
 use crate::app::{
@@ -314,11 +312,9 @@ fn opt_dash(value: &Option<String>) -> String {
         .to_string()
 }
 
+/// Unix seconds: the store's clock, so the e2e clock offset moves every reader at once.
 pub fn now_ts() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::store::now_ts()
 }
 
 pub fn parse_session_logging(s: &str) -> Option<SessionLoggingOverride> {

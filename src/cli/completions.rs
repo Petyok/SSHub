@@ -56,6 +56,7 @@ const TOP_LEVEL: &[&str] = &[
     "export",
     "completions",
     "theme",
+    "team",
     "db",
 ];
 
@@ -223,7 +224,7 @@ fn zsh_host_list(names: &[String]) -> String {
     names.iter().map(|n| sq(n)).collect::<Vec<_>>().join(" ")
 }
 
-fn render_bash(host_names: &[String]) -> String {
+pub(crate) fn render_bash(host_names: &[String]) -> String {
     format!(
         r#"# sshub bash completion
 _sshub_completions() {{
@@ -241,6 +242,7 @@ _sshub_completions() {{
     local db_sub="{db_sub}"
     local completions_sub="{completions_sub}"
     local theme_sub="{theme_sub}"
+    local team_sub="{team_sub}"
     local hosts="{hosts}"
 
     if (( COMP_CWORD == 1 )); then
@@ -306,6 +308,16 @@ _sshub_completions() {{
                 COMPREPLY=( $(compgen -W "$theme_sub" -- "$cur") )
             fi
             ;;
+        team)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "$team_sub" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--team --json" -- "$cur") )
+            fi
+            ;;
+        sync-now)
+            COMPREPLY=( $(compgen -W "--team --format plain json" -- "$cur") )
+            ;;
         tags|sync|import|export|sync-now|sync-status|sync-review|sync-revoke|sync-role|sync-approve|sync-factor|sync-factor-register|sync-recovery|sync-mode|sync-exemption|sync-export|sync-migrate|sync-import-kit|sync-phone-enroll|sync-notice|sync-phone-chain|sync-phone-ops|sync-share-request|sync-cert-request)
             COMPREPLY=( $(compgen -W "--format plain json --stdout -o --cache" -- "$cur") )
             ;;
@@ -323,16 +335,17 @@ complete -F _sshub_completions sshub
         db_sub = words_csv(DB_SUB),
         completions_sub = words_csv(COMPLETIONS_SUB),
         theme_sub = words_csv(THEME_SUB),
+        team_sub = words_csv(super::team_cmd::VERBS),
         hosts = bash_host_list(host_names),
     )
 }
 
-fn render_zsh(host_names: &[String]) -> String {
+pub(crate) fn render_zsh(host_names: &[String]) -> String {
     format!(
         r#"#compdef sshub
 # sshub zsh completion
 
-local -a top_cmds host_cmds group_cmds identity_cmds tunnel_cmds sftp_cmds audit_cmds db_cmds completion_cmds theme_cmds hosts
+local -a top_cmds host_cmds group_cmds identity_cmds tunnel_cmds sftp_cmds audit_cmds db_cmds completion_cmds theme_cmds team_cmds hosts
 
 top_cmds=({top})
 host_cmds=({host_sub})
@@ -344,6 +357,7 @@ audit_cmds=({audit_sub})
 db_cmds=({db_sub})
 completion_cmds=({completions_sub})
 theme_cmds=({theme_sub})
+team_cmds=({team_sub})
 hosts=({hosts})
 
 _sshub() {{
@@ -398,6 +412,16 @@ _sshub() {{
                 theme)
                     (( CURRENT == 3 )) && _describe 'subcommand' theme_cmds
                     ;;
+                team)
+                    if (( CURRENT == 3 )); then
+                        _describe 'subcommand' team_cmds
+                    else
+                        compadd -- --team --json
+                    fi
+                    ;;
+                sync-now)
+                    compadd -- --team --format
+                    ;;
             esac
             ;;
     esac
@@ -421,11 +445,12 @@ fi
         db_sub = DB_SUB.join(" "),
         completions_sub = COMPLETIONS_SUB.join(" "),
         theme_sub = THEME_SUB.join(" "),
+        team_sub = super::team_cmd::VERBS.join(" "),
         hosts = zsh_host_list(host_names),
     )
 }
 
-fn render_fish(host_names: &[String]) -> String {
+pub(crate) fn render_fish(host_names: &[String]) -> String {
     let mut out = String::from("# sshub fish completion\n\n");
     out.push_str("complete -c sshub -f\n\n");
 
@@ -480,6 +505,18 @@ fn render_fish(host_names: &[String]) -> String {
             "complete -c sshub -n '__fish_seen_subcommand_from theme' -a '{sub}'\n"
         ));
     }
+
+    for sub in super::team_cmd::VERBS {
+        out.push_str(&format!(
+            "complete -c sshub -n '__fish_seen_subcommand_from team; and not __fish_seen_subcommand_from {verbs}' -a '{sub}'\n",
+            verbs = super::team_cmd::VERBS.join(" ")
+        ));
+    }
+    out.push_str(
+        "complete -c sshub -n '__fish_seen_subcommand_from team' -l team -r -d 'team id or name'\n",
+    );
+    out.push_str("complete -c sshub -n '__fish_seen_subcommand_from team' -l json -d 'machine readable output'\n");
+    out.push_str("complete -c sshub -n '__fish_seen_subcommand_from sync-now' -l team -r -d 'team id or name'\n");
 
     for name in host_names {
         let q = fish_sq(name);

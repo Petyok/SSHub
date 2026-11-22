@@ -18,6 +18,27 @@ export PHONE_TARGET
 C="docker compose -p $P -f docker-compose.yml"
 [ "$EMU" = 1 ] && C="$C --profile android"
 PEERS="peer-a peer-b peer-c hub"
+# Team Hub scenarios (1xx) need the team stack (compose profile `team`): only when the filter selects one, or the filter is empty (a full run)
+# and deploy/team-hub exists (a base without the Hub image runs the earlier scenarios as before; the 1xx ones then say SKIP).
+# The standard stack, its images and its wait loop are untouched otherwise, so the earlier scenarios keep their own run.
+FILTER_EARLY=${SCENARIOS:-$(cat "$HERE/scenarios.filter" 2>/dev/null || true)}
+# A filter token is a name prefix that must end the number: `10` selects 10-enroll-and-sync but not 100-team-mvp, `72` selects 72a..72f.
+selected() {
+  [ -z "$FILTER_EARLY" ] && return 0
+  for g in $FILTER_EARLY; do case $1 in "$g"[!0-9]* | "$g") return 0 ;; esac; done
+  return 1
+}
+TEAM=0
+for s in "$HERE"/scenarios/1[0-9][0-9]*.sh; do
+  [ -e "$s" ] || continue
+  selected "$(basename "$s" .sh)" || continue
+  [ -n "$FILTER_EARLY" ] && { TEAM=1; break; }
+  [ -f "$HERE/../team-hub/Dockerfile" ] && TEAM=1
+  break
+done
+TEAM_PEERS="team-a team-b team-c team-d"
+[ "$TEAM" = 1 ] && C="$C --profile team"
+export TEAM TEAM_PEERS
 E2E_DIR=$HERE
 export E2E_DIR C PEERS
 
@@ -52,6 +73,17 @@ for s in $PEERS; do
   done
   echo "sshd ready: $s"
 done
+if [ "$TEAM" = 1 ]; then
+  for s in $TEAM_PEERS team-hub team-hub2; do
+    i=0
+    until $C exec -T "$s" sh -c 'ssh-keyscan -p 2222 127.0.0.1 2>/dev/null | grep -q ssh-ed25519'; do
+      i=$((i + 1))
+      [ "$i" -le 90 ] || { echo "sshd not answering on $s"; $C logs --no-color "$s" | tail -n 40; exit 1; }
+      sleep 1
+    done
+    echo "sshd ready: $s"
+  done
+fi
 i=0
 until $C exec -T peer-a curl -fsS http://mailpit:8025/api/v1/info >/dev/null 2>&1; do
   i=$((i + 1))
@@ -68,11 +100,7 @@ RCF=$(mktemp); OUTF=$(mktemp)
 FILTER=${SCENARIOS:-$(cat "$HERE/scenarios.filter" 2>/dev/null || true)}
 for s in "$HERE"/scenarios/*.sh; do
   name=$(basename "$s" .sh)
-  if [ -n "$FILTER" ]; then
-    keep=0
-    for g in $FILTER; do case $name in "$g"*) keep=1 ;; esac; done
-    [ "$keep" = 1 ] || continue
-  fi
+  selected "$name" || continue
   # the cap: SCENARIO_TIMEOUT, else the scenario's own header line `# timeout: SECONDS`, else 900
   cap=${SCENARIO_TIMEOUT:-$(sed -n 's/^# timeout: *\([0-9][0-9]*\).*/\1/p' "$s" | sed -n 1p)}
   cap=${cap:-900}

@@ -1,7 +1,7 @@
 //! CLI bootstrap context — opens store/metadata without starting the TUI.
 
 use std::cell::OnceCell;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,6 +15,38 @@ use crate::metadata::MetadataDb;
 use crate::profile::ProfilePaths;
 use crate::ssh::SshConfigResolver;
 use crate::store::{HostGroup, Identity, LauncherStore, ManagedHost, Tunnel};
+use crate::team::view::{self, NameResolution, SharedHost};
+
+/// The answer of [`CliContext::resolve_host`].
+#[allow(clippy::large_enum_variant)] // one value per command run, never stored in bulk
+pub enum HostTarget<'a> {
+    Personal(&'a HostEntry),
+    Shared(SharedHost),
+    Ambiguous(Vec<SharedHost>),
+    Unknown,
+}
+
+/// `<space>/<name>`, how a shared host is typed everywhere.
+pub fn qualified_name(h: &SharedHost) -> String {
+    format!("{}/{}", h.space_name, h.name)
+}
+
+/// True when a shared host has the typed name, qualified or bare: the one
+/// the user did not get because a personal host or alias won.
+pub fn shadowed_by_personal(shared: &[SharedHost], typed: &str) -> bool {
+    shared
+        .iter()
+        .any(|h| h.name == typed || qualified_name(h) == typed)
+}
+
+/// Dim text for a tty (the `team` marker, notices); plain otherwise.
+pub fn dim(text: &str, tty: bool) -> String {
+    if tty {
+        format!("\x1b[2m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
 
 pub struct CliContext {
     pub config: AppConfig,
@@ -106,6 +138,46 @@ impl CliContext {
                 anyhow::bail!("host '{name}' is not a managed launcher host")
             }
         }
+    }
+
+    /// What a typed host name means, personal hosts and ssh-config aliases
+    /// first (whole string), then the shared hosts of the member's spaces.
+    /// Never opens the credential store.
+    pub fn resolve_host(&self, name: &str, interactive: bool) -> HostTarget<'_> {
+        let names: Vec<String> = self.hosts.iter().map(|h| h.name().to_string()).collect();
+        match view::resolve_name(&self.profile, &names, name, interactive) {
+            NameResolution::Personal(n) => match self.host_by_name(&n) {
+                Ok(entry) => {
+                    // Best effort: a broken team database must not block a personal host.
+                    let shared = view::shared_hosts(&self.profile).unwrap_or_default();
+                    if shadowed_by_personal(&shared, name) {
+                        eprintln!(
+                            "{}",
+                            dim(
+                                &format!(
+                                    "using your personal host {name}; the team host is shown in the list"
+                                ),
+                                std::io::stderr().is_terminal()
+                            )
+                        );
+                    }
+                    HostTarget::Personal(entry)
+                }
+                Err(_) => HostTarget::Unknown,
+            },
+            NameResolution::Shared(h) => HostTarget::Shared(h),
+            NameResolution::Ambiguous(hosts) => HostTarget::Ambiguous(hosts),
+            NameResolution::None => HostTarget::Unknown,
+        }
+    }
+
+    /// Shared hosts of every space, for lists. A team database that cannot be
+    /// read is said once on stderr and the personal list still prints.
+    pub fn team_hosts(&self) -> Vec<SharedHost> {
+        view::shared_hosts(&self.profile).unwrap_or_else(|e| {
+            eprintln!("sshub: warning: team servers unavailable: {e:#}");
+            Vec::new()
+        })
     }
 
     pub fn group_by_name(&self, name: &str) -> Result<HostGroup> {
@@ -340,7 +412,8 @@ pub(crate) mod gate_tests {
         gate.set_synced_check(|k| k.starts_with("host:"));
         assert!(ctx.password_store.set(Box::new(store)).is_ok());
         let id = ctx.host_by_name("web").unwrap().managed().unwrap().id;
-        let key = crate::credentials::host_key(id);
+        // personal-only: keyring entry of a personal row
+        let key = crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(id));
         (ctx, gate, key)
     }
 
@@ -467,9 +540,19 @@ mod replication_tests {
                 .len()
         };
         assert_eq!(updates(), 0);
-        ctx.password_store().set(&host_key(host), "s3cret").unwrap();
+        ctx.password_store()
+            .set(
+                &host_key(crate::credentials::PersonalHostId::from_row(host)),
+                "s3cret",
+            )
+            .unwrap();
         assert_eq!(updates(), 1, "the save is replicated");
-        ctx.password_store().set(&host_key(host), "n3w").unwrap();
+        ctx.password_store()
+            .set(
+                &host_key(crate::credentials::PersonalHostId::from_row(host)),
+                "n3w",
+            )
+            .unwrap();
         assert_eq!(
             updates(),
             2,

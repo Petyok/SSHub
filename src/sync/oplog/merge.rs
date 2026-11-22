@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use super::canonical::{body_name, group_field_values, host_field_values, identity_field_values};
+use super::canonical::{group_field_values, host_field_values, identity_field_values, kind_column};
 use super::op::*;
 use super::tier::EntityKind;
 use crate::store::{uid_hex, Uid};
@@ -234,7 +234,7 @@ pub(crate) fn insert_op(
             op.epoch as i64,
             canonical,
             &op.signature[..],
-            body_name(&op.body),
+            kind_column(&op.body),
             subject_of(&op.body),
             state.as_str(),
             reason,
@@ -302,7 +302,10 @@ pub(crate) fn insert_op(
             }
         }
     }
-    super::checkpoint::record_writes(conn, op, &hash)?;
+    if crate::sync::domain_gate::kind_of(conn)?.0 == crate::sync::domain_gate::DomainKind::Personal
+    {
+        super::checkpoint::record_writes(conn, op, &hash)?;
+    }
     sync_pending_row(conn, &hash, op, state, reason, now)?;
     Ok(hash)
 }
@@ -315,7 +318,8 @@ fn sync_pending_row(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    if state == State::Pending {
+    // A team row waiting for the settle or for a missing op never queues for a human.
+    if state == State::Pending && !matches!(reason, Some("team-held" | "team-unsettled")) {
         let (kind, uid) = match entity_of(&op.body) {
             Some((k, u, _)) => (Some(k.as_str()), Some(u.to_vec())),
             None => (None, None),
@@ -334,7 +338,7 @@ fn sync_pending_row(
     Ok(())
 }
 
-fn set_state(
+pub(crate) fn set_state(
     conn: &Connection,
     row: &OpRow,
     state: State,
@@ -346,6 +350,114 @@ fn set_state(
         params![state.as_str(), reason, &row.hash[..]],
     )?;
     sync_pending_row(conn, &row.hash, &row.op, state, reason, now)
+}
+
+/// Write one transition of the team authority function (3.3): the state and reason, and the
+/// `sync_pending_ops` row only for a human review. Returns the content entity to reproject.
+fn team_transition(
+    conn: &Connection,
+    t: &crate::team::authority::Transition,
+    now: i64,
+) -> Result<Option<(EntityKind, Uid)>> {
+    let Some(row) = load_op(conn, &t.op)? else {
+        return Ok(None);
+    };
+    set_state(conn, &row, t.to, t.reason.as_deref(), now)?;
+    Ok(entity_of(&row.op.body).map(|(k, u, _)| (k, u)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `team_settle` calls made by this thread (test `settle_called_once_per_chunk`).
+    pub(crate) static SETTLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// ONE settle of a team domain: the authority function over the op set (full, or incremental for
+/// a content-only chunk of `new` ops that passes `can_settle_incrementally`), its transitions
+/// written back, the local tables refreshed, the touched content entities reprojected. Called once
+/// per ingest chunk, local append and review resolution, inside that transaction.
+pub(crate) fn team_settle(
+    conn: &Connection,
+    kind: crate::sync::domain_gate::DomainKind,
+    domain: sshub_sync_proto::team::DomainId,
+    new: &[[u8; 32]],
+    now: i64,
+) -> Result<()> {
+    use crate::team::{authority, effects};
+    #[cfg(test)]
+    SETTLES.with(|n| n.set(n.get() + 1));
+    let incremental = !new.is_empty()
+        && !effects::forks_changed(conn)?
+        && authority::can_settle_incrementally(conn, new)?;
+    let ts = if incremental {
+        authority::settle_incremental(conn, kind, domain, new)?
+    } else {
+        authority::settle(conn, kind, domain)?
+    };
+    let mut touched = Touched::new();
+    for t in &ts {
+        if let Some(e) = team_transition(conn, t, now)? {
+            touched.insert(e);
+        }
+    }
+    if !incremental {
+        // An incremental chunk cannot create a collision (its precondition), a full settle can.
+        team_name_collisions(conn, now, &mut touched)?;
+    }
+    authority::update_local_tables(conn, now)?;
+    crate::sync::apply::reproject(conn, &touched)
+}
+
+/// Two entities claiming one name wait for a person on EVERY device, whichever op arrived first (the
+/// personal ring's rule, made a function of the op set): the effective name writer of each of them
+/// goes `pending / tier`, so a rename with a low lamport cannot take a name another entity holds. A
+/// human `Approved` stays applied and keeps the name; a settle re-derives this every time.
+// ponytail: one scan of the name fields per full settle; a tombstone newer than the writer frees the entity
+fn team_name_collisions(conn: &Connection, now: i64, touched: &mut Touched) -> Result<()> {
+    use std::collections::HashMap;
+    let mut st = conn.prepare(
+        "SELECT f.kind, f.uid, f.value, f.op_hash, o.state
+         FROM sync_fields f JOIN sync_ops o ON o.op_hash = f.op_hash
+         WHERE f.field = 'name' AND o.state IN ('applied','approved')
+           AND NOT EXISTS (SELECT 1 FROM sync_tombstones t WHERE t.kind = f.kind AND t.uid = f.uid
+                           AND t.lamport >= f.lamport)
+         ORDER BY f.lamport, f.device_id, f.seq",
+    )?;
+    // ascending: a later row of an entity replaces the earlier, leaving its newest name writer
+    type Writer = (String, Vec<u8>, String); // name value, op hash, op state
+    let mut newest: HashMap<(String, Vec<u8>), Writer> = HashMap::new();
+    for row in st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (kind, uid, value, hash, state) = row?;
+        newest.insert((kind, uid), (value, hash, state));
+    }
+    type Holder = (Vec<u8>, String); // op hash, op state
+    let mut groups: HashMap<(String, String), Vec<Holder>> = HashMap::new();
+    for ((kind, _), (value, hash, state)) in newest {
+        groups.entry((kind, value)).or_default().push((hash, state));
+    }
+    for (hash, state) in groups.values().filter(|g| g.len() > 1).flatten() {
+        let Ok(hash) = <[u8; 32]>::try_from(hash.as_slice()) else {
+            continue;
+        };
+        if state != "applied" {
+            continue; // a human's Approved keeps the name
+        }
+        if let Some(row) = load_op(conn, &hash)? {
+            set_state(conn, &row, State::Pending, Some("tier"), now)?;
+            if let Some((k, u, _)) = entity_of(&row.op.body) {
+                touched.insert((k, u));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------ state rules

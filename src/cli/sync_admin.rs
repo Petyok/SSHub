@@ -1680,7 +1680,8 @@ fn export(
         };
         ctx.ensure_unlocked_for(&host.name, Some(&host), None, None)?;
         ctx.password_store()
-            .get(&crate::credentials::host_key(host.id))
+            // personal-only: keyring entry of a personal row
+            .get(&crate::credentials::host_key(host.personal_id()))
     };
     let r = export_flow(
         &ctx.store,

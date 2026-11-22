@@ -513,27 +513,46 @@ mod over_the_log {
             paper_sig: Option<[u8; 64]>,
             drop_liveness_of: Option<usize>,
         ) -> Op {
-            let now = crate::store::now_ts();
+            self.reenroll_at(
+                crate::store::now_ts(),
+                via_paper,
+                paper_sig,
+                drop_liveness_of,
+            )
+        }
+
+        /// `reenroll` with the requester's clock pinned to `now` (the request is signed and stamped at `now`).
+        fn reenroll_at(
+            &self,
+            now: i64,
+            via_paper: bool,
+            paper_sig: Option<[u8; 64]>,
+            drop_liveness_of: Option<usize>,
+        ) -> Op {
             let mut liveness =
                 crate::sync::recovery::liveness_set(&self.d[R].store, &self.d[R].did, now).unwrap();
             if let Some(i) = drop_liveness_of {
                 liveness.retain(|a| a.device_id != self.d[i].did);
             }
-            let op = append(
-                &self.d[R],
-                OpBody::PhoneReenroll {
-                    initiated_at: now,
-                    signers: vec![],
-                    via_paper,
-                    third_factor: if via_paper {
-                        ThirdFactor::EmailCode
-                    } else {
-                        ThirdFactor::Paper
+            let op = self.d[R]
+                .store
+                .sync_append_local_at(
+                    &self.d[R].id,
+                    OpBody::PhoneReenroll {
+                        initiated_at: now,
+                        signers: vec![],
+                        via_paper,
+                        third_factor: if via_paper {
+                            ThirdFactor::EmailCode
+                        } else {
+                            ThirdFactor::Paper
+                        },
+                        liveness,
+                        paper_sig,
                     },
-                    liveness,
-                    paper_sig,
-                },
-            );
+                    now,
+                )
+                .unwrap();
             self.sync();
             self.prove(&op, via_paper);
             op
@@ -1740,18 +1759,24 @@ mod over_the_log {
             .is_empty());
     }
 
-    /// Scenario 78d: the live phone's handover wins over a recovery that has not taken effect, whatever the lamports:
-    /// the phone never met the recovery's author, so its chain lags (the handover's lamport is below the recovery's).
-    #[test]
-    fn a_low_lamport_handover_by_the_live_phone_supersedes_a_pending_recovery() {
-        let w = world();
-        let handover = append(
-            &w.d[P],
-            OpBody::PhoneHandover {
-                new_phone: Dev::new().id.public(),
-                name: "next phone".into(),
-            },
-        );
+    /// The phone's handover is stamped `t`, the recovery request `t + 1`, so the phone is fresh at the request's
+    /// `initiated_at` (`log_live` compares `timestamp < t`). Both clocks are pinned: no wall-clock dependence.
+    fn handover_at_t_request_at_t_plus_1(
+        w: &World,
+        sync_before_request: bool,
+    ) -> (Op, Op, anyhow::Result<ReenrollVerdict>) {
+        let t = crate::store::now_ts();
+        let handover = w.d[P]
+            .store
+            .sync_append_local_at(
+                &w.d[P].id,
+                OpBody::PhoneHandover {
+                    new_phone: Dev::new().id.public(),
+                    name: "next phone".into(),
+                },
+                t,
+            )
+            .unwrap();
         // The requester's clock runs ahead of the phone's.
         for n in 1..=6u8 {
             append(
@@ -1762,13 +1787,39 @@ mod over_the_log {
                 },
             );
         }
-        let op = w.reenroll(false, None, None);
-        let now = op.timestamp + 60;
+        if sync_before_request {
+            w.sync();
+        }
+        let op = w.reenroll_at(t + 1, false, None, None);
         assert!(
             handover.lamport < op.lamport,
             "the phone lags the requester"
         );
         w.sync();
-        assert_eq!(w.verdict(&op, now).unwrap(), ReenrollVerdict::Superseded);
+        let verdict = w.verdict(&op, t + 1 + 60);
+        (handover, op, verdict)
+    }
+
+    /// Scenario 78d: the live phone's handover wins over a recovery that has not taken effect, whatever the lamports:
+    /// the phone never met the recovery's author, so its chain lags (the handover's lamport is below the recovery's).
+    #[test]
+    fn a_low_lamport_handover_by_the_live_phone_supersedes_a_pending_recovery() {
+        let w = world();
+        let (_, _, verdict) = handover_at_t_request_at_t_plus_1(&w, true);
+        assert_eq!(verdict.unwrap(), ReenrollVerdict::Superseded);
+    }
+
+    /// The boundary the flake came from, pinned: when the requester builds its liveness set WITHOUT having pulled
+    /// the phone's op, the set omits a device the judge sees as fresh and the request is refused. Documents why the
+    /// test above syncs first (red without it, green with it).
+    #[test]
+    fn a_request_built_without_the_phones_handover_is_refused_for_its_liveness_set() {
+        let w = world();
+        let (_, _, verdict) = handover_at_t_request_at_t_plus_1(&w, false);
+        let err = verdict.unwrap_err().to_string();
+        assert!(
+            err.contains("the liveness set excludes a device known to be fresh"),
+            "{err}"
+        );
     }
 }

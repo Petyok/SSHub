@@ -151,6 +151,12 @@ impl DeviceIdentity {
         }
     }
 
+    /// The raw Ed25519 seed. Exists only to hand the key to a private ssh-agent (`ssh-add -`).
+    #[doc(hidden)]
+    pub fn ed25519_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing.to_bytes())
+    }
+
     /// The public half: signing key plus the CURRENT wrapping keys.
     pub fn public(&self) -> DevicePublic {
         DevicePublic {

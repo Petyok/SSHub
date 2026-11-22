@@ -182,7 +182,10 @@ pub fn body_tier(body: &OpBody) -> OpTier {
         | OpBody::ShareReshareSession { .. }
         | OpBody::ShareStorageKey { .. }
         | OpBody::ShareReshareBatch { .. }
-        | OpBody::ShareReshareConfirmBatch { .. } => OpTier::Green,
+        | OpBody::ShareReshareConfirmBatch { .. }
+        // The content tier of a team op comes only from the team review rules inside the team
+        // settle; the ring tier is never consulted for a team domain (stage 1 plan 3.3).
+        | OpBody::Team(_) => OpTier::Green,
     }
 }
 

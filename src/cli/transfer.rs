@@ -23,7 +23,21 @@ use crate::store::transfer::{
     SecretStores, TransferMode, TransferPlan, TransferSelection, TransferSnapshot,
 };
 use crate::store::LauncherStore;
+use crate::team::view::{resolve_name, NameResolution};
 use crate::tunnel::{ensure_tunnel_pid_dir, tunnel_runtime_state, TunnelRuntimeState};
+
+/// The refusal for a host name that is a team server: transfer copies
+/// passwords, which team servers never leave the team space with.
+pub fn transfer_refusal(name: &str) -> String {
+    crate::team::words::cant(
+        &format!("transfer {name}"),
+        "it is a team server and transfer copies passwords",
+        &[
+            "Team servers stay in their team space.",
+            "Nothing was changed.",
+        ],
+    )
+}
 
 /// Parsed `transfer` flags shared by all four entity subcommands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +112,13 @@ pub fn cmd_host_transfer(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     let name =
         take_opt(&mut rest, "--name").unwrap_or_else(|| usage("host transfer requires --name"));
     let targs = parse_transfer_args(&rest).unwrap_or_else(|msg| usage(&msg));
+    let personal: Vec<String> = ctx.hosts.iter().map(|h| h.name().to_string()).collect();
+    if let NameResolution::Shared(_) | NameResolution::Ambiguous(_) =
+        resolve_name(&ctx.profile, &personal, &name, false)
+    {
+        eprintln!("{}", transfer_refusal(&name));
+        return Ok(1);
+    }
     // Fail fast on an unknown host before touching the dest profile.
     let managed = ctx.managed_host_by_name(&name)?;
     let selection = TransferSelection {

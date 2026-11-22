@@ -230,11 +230,19 @@ impl TransferResult {
         let keys = self
             .deleted_host_ids
             .iter()
-            .map(|id| crate::credentials::host_key(*id))
+            // personal-only: transfer moves personal-row secrets between profiles
+            .map(|id| {
+                crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(*id))
+            })
             .chain(
                 self.deleted_identity_ids
                     .iter()
-                    .map(|id| crate::credentials::identity_key(*id)),
+                    // personal-only: transfer moves personal-row secrets between profiles
+                    .map(|id| {
+                        crate::credentials::identity_key(
+                            crate::credentials::PersonalIdentityId::from_row(*id),
+                        )
+                    }),
             );
         keys.filter_map(|key| {
             src_secrets
@@ -275,8 +283,10 @@ fn carry_secrets(
         let carried = carry_one(
             stores,
             row,
-            &host_key(row.src_id),
-            &host_key(row.dest_id),
+            // personal-only: transfer moves personal-row secrets between profiles
+            &host_key(crate::credentials::PersonalHostId::from_row(row.src_id)),
+            // personal-only: transfer moves personal-row secrets between profiles
+            &host_key(crate::credentials::PersonalHostId::from_row(row.dest_id)),
             || {
                 dest_store
                     .update_host(
@@ -299,8 +309,12 @@ fn carry_secrets(
         let carried = carry_one(
             stores,
             row,
-            &identity_key(row.src_id),
-            &identity_key(row.dest_id),
+            // personal-only: transfer moves personal-row secrets between profiles
+            &identity_key(crate::credentials::PersonalIdentityId::from_row(row.src_id)),
+            // personal-only: transfer moves personal-row secrets between profiles
+            &identity_key(crate::credentials::PersonalIdentityId::from_row(
+                row.dest_id,
+            )),
             || {
                 dest_store
                     .update_identity(
@@ -1313,7 +1327,13 @@ fn remove_kept_from_destination(
                 result.audit_events = result.audit_events.saturating_sub(events);
                 result.renamed.retain(|n| n != &row.dest_name);
                 // Best effort: a secret written before the row was kept.
-                let _ = stores.dest.delete(&host_key(row.dest_id));
+                // personal-only: transfer moves personal-row secrets between profiles
+                let _ =
+                    stores
+                        .dest
+                        .delete(&host_key(crate::credentials::PersonalHostId::from_row(
+                            row.dest_id,
+                        )));
             }
             Err(e) => problems.push(format!(
                 "host '{}': the destination copy could not be removed: {e:#}",
@@ -1358,7 +1378,10 @@ fn remove_kept_from_destination(
                 result.transferred = result.transferred.saturating_sub(gone);
                 for identity in dropped {
                     result.renamed.retain(|n| n != &identity.dest_name);
-                    let _ = stores.dest.delete(&identity_key(identity.dest_id));
+                    // personal-only: transfer moves personal-row secrets between profiles
+                    let _ = stores.dest.delete(&identity_key(
+                        crate::credentials::PersonalIdentityId::from_row(identity.dest_id),
+                    ));
                 }
             }
             Err(e) => problems.push(format!(

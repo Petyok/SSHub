@@ -135,7 +135,7 @@ pub(super) fn ring(ssh_program: Option<String>) -> Ring {
         paths,
         d,
         host,
-        key: host_key(row.id),
+        key: host_key(row.personal_id()),
         _dir: dir,
     }
 }

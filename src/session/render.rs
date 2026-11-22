@@ -473,7 +473,7 @@ fn via_label(meta: &SessionMeta) -> Option<(&'static str, String, bool)> {
 /// Summarise tunnels active for this host, e.g. `L 5432`. Returns None when
 /// there are none.
 fn tunnel_summary(app: &App, meta: &SessionMeta) -> Option<String> {
-    let host_id = meta.host_id?;
+    let host_id = meta.host_id?.row_id();
     let parts: Vec<String> = app
         .tunnels
         .iter()

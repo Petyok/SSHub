@@ -208,6 +208,8 @@ pub struct Conn {
     limits: Limits,
     cancel: Arc<AtomicBool>,
     hello_seen: Arc<AtomicBool>,
+    /// Frames `peer_closed` took off the channel while looking: handed out first by the next wait.
+    pending: std::collections::VecDeque<Incoming>,
 }
 
 impl Conn {
@@ -232,6 +234,33 @@ impl Conn {
             limits,
             cancel,
             hello_seen: Arc::new(AtomicBool::new(false)),
+            pending: Default::default(),
+        }
+    }
+
+    /// Whether the peer has hung up (end of stream, a broken frame, or the reader gone), without waiting
+    /// and without losing a frame that is already there: it is kept for the next `recv`. For a side that
+    /// waits on something else (a unix socket) and must still notice that its own peer left.
+    pub fn peer_closed(&mut self) -> bool {
+        if self
+            .pending
+            .back()
+            .is_some_and(|f| !matches!(f, Ok(Some(_))))
+        {
+            return true;
+        }
+        loop {
+            match self.rx.try_recv() {
+                Ok(f) => {
+                    let last = !matches!(f, Ok(Some(_)));
+                    self.pending.push_back(f);
+                    if last {
+                        return true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+            }
         }
     }
 
@@ -281,7 +310,11 @@ impl Conn {
             if left.is_zero() {
                 return Err(ConnError::Timeout);
             }
-            match self.rx.recv_timeout(left.min(CANCEL_POLL)) {
+            let next = match self.pending.pop_front() {
+                Some(f) => Ok(f),
+                None => self.rx.recv_timeout(left.min(CANCEL_POLL)),
+            };
+            match next {
                 Ok(Ok(Some(v))) => return Ok(v),
                 Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
                     return Err(ConnError::Closed)

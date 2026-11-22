@@ -23,7 +23,12 @@ COPY deploy/hub/sshd_config /etc/ssh/sshd_config
 COPY deploy/hub/entrypoint.sh /usr/local/bin/hub-entrypoint.sh
 
 # Only the "hub" account can log in, and only with a key from authorized_keys.
+# `usermod -p '*'` leaves the password unusable but not locked: sshd (UsePAM off) refuses an account
+# whose shadow password field starts with `!` even for key logins. `passwd -S` prints L for `*` too, so
+# the build asserts on the shadow field itself.
 RUN useradd --create-home --uid 10001 --shell /bin/bash hub \
+ && usermod -p '*' hub \
+ && getent shadow hub | cut -d: -f2 | grep -qv '^!' \
  && install -d -o hub -g hub -m 0700 /home/hub/.ssh /home/hub/.config/sshub /home/hub/.local/share/sshub \
  && mkdir -p /run/sshd \
  && chmod 0755 /usr/local/bin/hub-entrypoint.sh

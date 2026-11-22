@@ -91,7 +91,17 @@ fn op_from_blob(b: &[u8]) -> Result<Op> {
     Op::from_canonical(&b[65..], b[1..65].try_into()?)
 }
 
-fn store_fork(conn: &Connection, device: &str, a: Vec<u8>, b: Vec<u8>) -> Result<()> {
+/// Proof of equivocation. Personal ring: the device is `compromised`. Team domain: evidence only
+/// (`team_forks`), the authority function voids the author's ops from `seq` on; no status changes.
+fn store_fork(conn: &Connection, device: &str, seq: u64, a: Vec<u8>, b: Vec<u8>) -> Result<()> {
+    if crate::sync::domain_gate::kind_of(conn)?.0 != crate::sync::domain_gate::DomainKind::Personal
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO team_forks (device_id, seq, op_a, op_b) VALUES (?1, ?2, ?3, ?4)",
+            params![device, seq as i64, a, b],
+        )?;
+        return Ok(());
+    }
     conn.execute(
         "UPDATE sync_devices SET status = 'compromised', fork_a = ?2, fork_b = ?3
          WHERE device_id = ?1",
@@ -102,7 +112,7 @@ fn store_fork(conn: &Connection, device: &str, a: Vec<u8>, b: Vec<u8>) -> Result
 
 /// Two ops with one seq and different hashes.
 pub(crate) fn record_op_fork(conn: &Connection, stored: &Op, new: &Op) -> Result<()> {
-    store_fork(conn, &new.device_id, op_blob(stored), op_blob(new))
+    store_fork(conn, &new.device_id, new.seq, op_blob(stored), op_blob(new))
 }
 
 /// The two stored evidence blobs of a compromised device.
@@ -163,7 +173,7 @@ pub(crate) fn check_heads_against_op(conn: &Connection, op: &Op, hash: &[u8; 32]
             sig: sig.try_into().map_err(|_| anyhow!("stored head sig"))?,
         };
         if verify_head_with_store(conn, &head)? {
-            store_fork(conn, &op.device_id, op_blob(op), head.to_blob())?;
+            store_fork(conn, &op.device_id, op.seq, op_blob(op), head.to_blob())?;
             return Ok(true);
         }
     }
@@ -210,7 +220,13 @@ pub(crate) fn record_head(conn: &Connection, head: &SignedHead) -> Result<HeadVe
     // Against the chain we hold.
     if let Some(stored) = op_at(conn, &head.device_id, head.seq)? {
         if stored.hash != head.hash {
-            store_fork(conn, &head.device_id, op_blob(&stored.op), head.to_blob())?;
+            store_fork(
+                conn,
+                &head.device_id,
+                head.seq,
+                op_blob(&stored.op),
+                head.to_blob(),
+            )?;
             return Ok(HeadVerdict::Fork);
         }
     }
@@ -229,7 +245,13 @@ pub(crate) fn record_head(conn: &Connection, head: &SignedHead) -> Result<HeadVe
             sig: sig.try_into().map_err(|_| anyhow!("stored head sig"))?,
         };
         if other.verify(&pubkey) {
-            store_fork(conn, &head.device_id, other.to_blob(), head.to_blob())?;
+            store_fork(
+                conn,
+                &head.device_id,
+                head.seq,
+                other.to_blob(),
+                head.to_blob(),
+            )?;
             return Ok(HeadVerdict::Fork);
         }
     }

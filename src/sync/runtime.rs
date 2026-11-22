@@ -381,12 +381,16 @@ impl crate::credentials::Replicator for StoreReplicator {
         Ok(true)
     }
 
-    fn replicate_identity_key(&self, identity_id: i64) -> Result<bool> {
+    fn replicate_identity_key(
+        &self,
+        identity_id: crate::credentials::PersonalIdentityId,
+    ) -> Result<bool> {
+        // personal-only: synced credentials belong to personal rows
         let key = crate::credentials::identity_key(identity_id);
         let Some(uid) = crate::sync::quorum::secret_uid(&self.store, &key) else {
             return Ok(false);
         };
-        let Some(private_key) = self.key_text(identity_id) else {
+        let Some(private_key) = self.key_text(identity_id.row_id()) else {
             return Ok(false);
         };
         if !self.in_ring()? {

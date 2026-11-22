@@ -8,6 +8,7 @@
 /// pointer back to the global help.
 pub fn print_command_help(cmd: &str) {
     match cmd {
+        "team" => print_team(),
         "host" => print_host(),
         "connect" => print_connect(),
         "exec" => print_exec(),
@@ -68,7 +69,8 @@ port) that reaches ports 80 and 443 from here, so a host with no DNS or way out
 can `apt` or `curl` through socks5h://127.0.0.1:PORT. While the session is open
 any user on the host can use it. Nothing is saved on the host. The local ssh
 client must know PermitRemoteOpen (OpenSSH 8.5); an older one refuses to start
-with "Bad configuration option".
+with "Bad configuration option". On a team server (space/name) it asks y/N on every
+run, and is refused without a terminal.
 
 transfer copies the host into another profile: the plan prints first, then it
 asks y/N unless --yes; --move deletes the original afterwards and carries
@@ -348,7 +350,7 @@ fn print_sync_now() {
         r#"sshub sync-now - sync with ring devices over ssh
 
 USAGE:
-    sshub [--profile NAME] sync-now [<device>] [--format plain|json]
+    sshub [--profile NAME] sync-now [<device>] [--team <id|name>] [--format plain|json]
 
 <device> is a device name or an id prefix (an ambiguous one is an error).
 Without it every other ring device with a known host is synced; the rest are
@@ -358,12 +360,68 @@ your approval shows as `not admitted yet`. One line per device:
     <name>: ok applied N, pending M, received R, sent S
 plus `behind:` / `suspect:` device ids when a round reports them.
 
+--team takes a team id (16 hex characters) or a team name and syncs that team's
+member list and spaces; without --team the personal ring behaves exactly as before.
+
 EXIT CODES:
     0  done (also when nothing could be attempted)
     1  a device was offline or the round failed
     2  usage error
     3  fork detected (`FORK DETECTED: <name>`)"#
     );
+}
+
+/// The text of `sshub team --help`, one line per verb.
+pub fn team_help_text() -> String {
+    r#"sshub team - teams: shared servers for people you work with
+
+USAGE:
+    sshub [--profile NAME] team <verb> [args] [--team <id|name>] [--json]
+
+START A TEAM
+    create       Start a new team on a hub and become its owner
+    invite       Make an invite link for a new member
+    approve      Approve a person who opened your invite link
+    join         Join a team with an invite link
+    add-device   Add another of your own devices to a team you are in
+
+LOOK AT A TEAM
+    status       Is this device up to date with the team
+    list         The teams you are in
+    members      Who is in a team and what each can do
+
+MANAGE MEMBERS
+    role         Change what a member can do
+    remove       Remove a member, so their devices lose access
+    leave        Leave a team
+    forget       Drop the local copy of a team you left or were removed from
+    owner-transfer
+                 Hand the team to another member (--propose, --confirm, --cancel)
+
+SERVERS
+    space create Make a new space for servers
+    space copy   Copy a space under a new name
+    publish      Put one of your servers into a space
+    unpublish    Take a server out of a space
+    review       Look at pending server changes and accept or reject them
+
+SAFETY
+    recovery new      Make a recovery phrase for a team
+    recovery use      Get back into a team with the phrase
+    recovery replace  Replace the recovery phrase
+    recovery reject   Undo a recovery that removed this computer
+    policy            Show or change the team rules
+    export-roster     Print the member list as signed lines for a backup hub
+    hub-rekey         Move a team to a new hub key
+
+OPTIONS (every verb):
+    --json            Machine readable output
+    --team <id|name>  Pick the team (16 hex characters or its name) when you are in several"#
+        .to_string()
+}
+
+fn print_team() {
+    println!("{}", team_help_text());
 }
 
 fn print_sync_review() {

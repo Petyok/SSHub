@@ -33,19 +33,28 @@ pub fn load_or_init_identity(
     paths: &ProfilePaths,
     store: &dyn PasswordStore,
 ) -> Result<DeviceIdentity> {
-    let path = key_path(paths);
-    let passphrase = store
-        .get(KEY_NAME)
-        .context("read the device key passphrase")?;
+    load_or_init_identity_at(paths, &key_path(paths), KEY_NAME, store)
+}
+
+/// [`load_or_init_identity`] for another key file and credential entry: a team key
+/// (`team-key:<hex16>`) and the Hub key (`team-hub-key`) each have their own file and passphrase, so a
+/// second key never overwrites or shares the personal one.
+pub fn load_or_init_identity_at(
+    _paths: &ProfilePaths,
+    path: &std::path::Path,
+    entry: &str,
+    store: &dyn PasswordStore,
+) -> Result<DeviceIdentity> {
+    let passphrase = store.get(entry).context("read the device key passphrase")?;
     match (path.exists(), passphrase) {
         (true, Some(pass)) => {
-            let blob = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let blob = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
             DeviceIdentity::from_encrypted(&blob, &pass)
                 .with_context(|| format!("decrypt {}", path.display()))
         }
         (true, None) => bail!(
             "{} exists but its passphrase is missing from the credential store; \
-             restore the credential store entry '{KEY_NAME}' or remove the file to enrol again",
+             restore the credential store entry '{entry}' or remove the file to enrol again",
             path.display()
         ),
         (false, _) => {
@@ -55,9 +64,9 @@ pub fn load_or_init_identity(
             let pass: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             // Passphrase first: a key file without it could never be opened.
             store
-                .set(KEY_NAME, &pass)
+                .set(entry, &pass)
                 .context("store the device key passphrase")?;
-            write_private(&path, &id.to_encrypted(&pass))?;
+            write_private(path, &id.to_encrypted(&pass))?;
             Ok(id)
         }
     }

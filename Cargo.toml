@@ -92,6 +92,10 @@ bluetooth = [
 # Test hooks read by the e2e image only (solo recovery lock shortening); never in a release build.
 e2e-hooks = []
 
+# Team Hub test forger (`sshub team-forge`, stage 1 plan 3.11): signs ops a correct client refuses to
+# build, for the e2e scenarios. Never in a release build.
+team-test-forger = []
+
 [dependencies]
 anyhow = "1"
 # The pure protocol core (crypto, op types, wire frames, decoders); published before `sshub`.

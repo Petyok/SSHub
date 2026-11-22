@@ -381,7 +381,7 @@ fn the_unlocker_fills_the_gate_for_a_real_host_row_and_nothing_else() {
         None,
         FAST,
     );
-    let key = crate::credentials::host_key(row.id);
+    let key = crate::credentials::host_key(row.personal_id());
     assert!(gate.is_synced(&key) && !gate.is_synced("host:99999"));
     assert!(
         gated
@@ -459,7 +459,9 @@ fn using_a_credential_heals_it_to_a_holder_that_joined_later() {
         FAST,
     );
     ensure_unlocked(
-        &[SecretRef::Key(crate::credentials::host_key(row.id))],
+        &[SecretRef::Key(crate::credentials::host_key(
+            row.personal_id(),
+        ))],
         &unlocker,
     )
     .unwrap();
@@ -811,19 +813,19 @@ fn migration_reads_local_secrets_replicates_them_and_removes_the_copies_only_on_
         .unwrap();
     let local = MemStore(Mutex::new(HashMap::new()));
     local
-        .set(&crate::credentials::host_key(h.id), "dbpass")
+        .set(&crate::credentials::host_key(h.personal_id()), "dbpass")
         .unwrap();
     let report = migrate_local_secrets(&d[0].store, &d[0].id, &local).unwrap();
     assert_eq!(
         report.migrated,
         vec![
-            crate::credentials::host_key(h.id),
-            crate::credentials::identity_key(i.id)
+            crate::credentials::host_key(h.personal_id()),
+            crate::credentials::identity_key(i.personal_id())
         ]
     );
     assert!(
         local
-            .get(&crate::credentials::host_key(h.id))
+            .get(&crate::credentials::host_key(h.personal_id()))
             .unwrap()
             .is_some(),
         "READ, not deleted"
@@ -845,7 +847,7 @@ fn migration_reads_local_secrets_replicates_them_and_removes_the_copies_only_on_
 
     remove_local_copies(&local, &report).unwrap();
     assert!(local
-        .get(&crate::credentials::host_key(h.id))
+        .get(&crate::credentials::host_key(h.personal_id()))
         .unwrap()
         .is_none());
     let _ = std::fs::remove_file(keyfile);

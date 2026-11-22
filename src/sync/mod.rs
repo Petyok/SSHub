@@ -7,6 +7,7 @@ pub mod checkpoint_driver;
 pub mod client;
 pub mod companion;
 pub mod cred_ops;
+pub mod domain_gate;
 pub mod email;
 pub mod enroll;
 pub mod entity_capture;

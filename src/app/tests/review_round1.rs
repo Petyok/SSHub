@@ -192,8 +192,11 @@ fn gate_with_key(id: i64) -> SecretGate {
         .success());
     let pem = std::fs::read_to_string(&file).unwrap();
     let gate = SecretGate::default();
-    gate.insert_private_key(&identity_key(id), Zeroizing::new(pem))
-        .unwrap();
+    gate.insert_private_key(
+        &identity_key(crate::credentials::PersonalIdentityId::from_row(id)),
+        Zeroizing::new(pem),
+    )
+    .unwrap();
     gate
 }
 

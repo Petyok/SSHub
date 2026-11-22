@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use rusqlite::Connection;
 
 use super::merge::{
-    desired_state, forget_unverified, load_op, OpRow, Settler, State, UNKNOWN_AUTHOR,
+    desired_state, forget_unverified, load_op, set_state, team_settle, OpRow, Settler, State,
+    UNKNOWN_AUTHOR,
 };
 use super::op::Op;
 use super::store_impl::IngestOutcome;
@@ -50,6 +51,27 @@ pub(crate) fn resolve(conn: &Connection, hash: &[u8; 32], approve: bool, now: i6
     };
     if row.state != State::Pending {
         bail!("op is not pending");
+    }
+    let (kind, domain) = crate::sync::domain_gate::kind_of(conn)?;
+    if let Some(domain) = domain {
+        // Team: only a held-for-review op takes a decision; the settle then re-derives everything
+        // (a valid cut still voids what a person approved).
+        if row.reason.as_deref() != Some("tier") {
+            bail!("op is not waiting for review");
+        }
+        let to = if approve {
+            State::Approved
+        } else {
+            State::Rejected
+        };
+        set_state(conn, &row, to, None, now)?;
+        team_settle(conn, kind, domain, &[], now)?;
+        // the decided op's own entity changed state outside the settle's transitions
+        let touched: crate::sync::apply::Touched = super::merge::entity_of(&row.op.body)
+            .map(|(k, u, _)| (k, u))
+            .into_iter()
+            .collect();
+        return reproject(conn, &touched);
     }
     if row.reason.as_deref() == Some(UNKNOWN_AUTHOR) {
         return resolve_unknown_author(conn, row, approve, now);

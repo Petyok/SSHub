@@ -88,8 +88,11 @@ fn an_opened_synced_key_goes_to_a_private_agent_and_ssh_is_told_to_use_only_it()
     );
 
     let gate = SecretGate::default();
-    gate.insert_private_key(&identity_key(identity.id), Zeroizing::new(pem.clone()))
-        .unwrap();
+    gate.insert_private_key(
+        &identity_key(identity.personal_id()),
+        Zeroizing::new(pem.clone()),
+    )
+    .unwrap();
     let agent = synced_identity_agent(identity.id).expect("registered");
 
     // The agent holds the key.
@@ -155,8 +158,11 @@ fn dropping_the_gate_stops_the_agent_and_a_non_identity_key_is_refused() {
     let socket;
     {
         let gate = SecretGate::default();
-        gate.insert_private_key(&identity_key(41), Zeroizing::new(pem.clone()))
-            .unwrap();
+        gate.insert_private_key(
+            &identity_key(crate::credentials::PersonalIdentityId::from_row(41)),
+            Zeroizing::new(pem.clone()),
+        )
+        .unwrap();
         socket = synced_identity_agent(41).unwrap().socket;
         assert!(socket.exists());
         assert!(gate
@@ -172,8 +178,11 @@ fn a_jump_host_with_a_synced_key_gets_its_own_block_in_a_config_that_keeps_the_u
     use std::os::unix::fs::PermissionsExt;
     let Some(pem) = generate_key() else { return };
     let gate = SecretGate::default();
-    gate.insert_private_key(&identity_key(77), Zeroizing::new(pem))
-        .unwrap();
+    gate.insert_private_key(
+        &identity_key(crate::credentials::PersonalIdentityId::from_row(77)),
+        Zeroizing::new(pem),
+    )
+    .unwrap();
     let agent = synced_identity_agent(77).unwrap();
     crate::credentials::note_hop_identity("hop.example", 77);
 

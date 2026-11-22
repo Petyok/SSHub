@@ -949,7 +949,7 @@ impl App {
     /// An identity's key file was set or changed: replicate its bytes with the
     /// credential when the profile is in a ring (the passphrase goes through
     /// `PasswordStore::set` on its own).
-    pub(crate) fn replicate_identity_key(&mut self, id: i64) {
+    pub(crate) fn replicate_identity_key(&mut self, id: crate::credentials::PersonalIdentityId) {
         let result = self
             .password_store
             .gate()

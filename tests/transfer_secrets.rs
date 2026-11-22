@@ -90,16 +90,42 @@ fn move_purges_host_and_orphaned_identity_secrets_but_keeps_the_rest() {
     let moved = host(&src, "moved", Some(ident));
     let stay = host(&src, "stay", None);
     let secrets = FakeSecrets::default();
-    for k in [host_key(moved), host_key(stay), identity_key(ident)] {
+    for k in [
+        host_key(sshub::credentials::PersonalHostId::from_row(moved)),
+        host_key(sshub::credentials::PersonalHostId::from_row(stay)),
+        identity_key(sshub::credentials::PersonalIdentityId::from_row(ident)),
+    ] {
         secrets.set(&k, "pw").unwrap();
     }
 
     let result = run(&mut src, TransferMode::Move, &["moved"]);
     assert!(result.purge_source_secrets(&secrets).is_empty());
 
-    assert_eq!(secrets.get(&host_key(moved)).unwrap(), None);
-    assert_eq!(secrets.get(&identity_key(ident)).unwrap(), None);
-    assert_eq!(secrets.get(&host_key(stay)).unwrap().as_deref(), Some("pw"));
+    assert_eq!(
+        secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(
+                moved
+            )))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        secrets
+            .get(&identity_key(
+                sshub::credentials::PersonalIdentityId::from_row(ident)
+            ))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(
+                stay
+            )))
+            .unwrap()
+            .as_deref(),
+        Some("pw")
+    );
 }
 
 #[test]
@@ -119,11 +145,21 @@ fn move_keeps_secret_of_identity_still_used_by_source_host() {
     host(&src, "moved", Some(ident));
     host(&src, "stay", Some(ident));
     let secrets = FakeSecrets::default();
-    secrets.set(&identity_key(ident), "pw").unwrap();
+    secrets
+        .set(
+            &identity_key(sshub::credentials::PersonalIdentityId::from_row(ident)),
+            "pw",
+        )
+        .unwrap();
 
     let result = run(&mut src, TransferMode::Move, &["moved"]);
     assert!(result.purge_source_secrets(&secrets).is_empty());
-    assert!(secrets.get(&identity_key(ident)).unwrap().is_some());
+    assert!(secrets
+        .get(&identity_key(
+            sshub::credentials::PersonalIdentityId::from_row(ident)
+        ))
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -131,12 +167,20 @@ fn copy_deletes_no_secrets() {
     let mut src = LauncherStore::open_in_memory().unwrap();
     let id = host(&src, "web", None);
     let secrets = FakeSecrets::default();
-    secrets.set(&host_key(id), "pw").unwrap();
+    secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(id)),
+            "pw",
+        )
+        .unwrap();
 
     let result = run(&mut src, TransferMode::Copy, &["web"]);
     assert!(result.deleted_host_ids.is_empty());
     assert!(result.purge_source_secrets(&secrets).is_empty());
-    assert!(secrets.get(&host_key(id)).unwrap().is_some());
+    assert!(secrets
+        .get(&host_key(sshub::credentials::PersonalHostId::from_row(id)))
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -145,17 +189,34 @@ fn purge_failures_are_reported_not_swallowed() {
     let a = host(&src, "a", None);
     let b = host(&src, "b", None);
     let mut secrets = FakeSecrets::default();
-    secrets.fail.insert(host_key(a));
-    secrets.set(&host_key(a), "pw").unwrap();
-    secrets.set(&host_key(b), "pw").unwrap();
+    secrets
+        .fail
+        .insert(host_key(sshub::credentials::PersonalHostId::from_row(a)));
+    secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(a)),
+            "pw",
+        )
+        .unwrap();
+    secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(b)),
+            "pw",
+        )
+        .unwrap();
 
     let result = run(&mut src, TransferMode::Move, &["a", "b"]);
     let failures = result.purge_source_secrets(&secrets);
 
     assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains(&host_key(a)));
+    assert!(failures[0].contains(&host_key(sshub::credentials::PersonalHostId::from_row(a))));
     // The healthy key is still purged despite the other failing.
-    assert_eq!(secrets.get(&host_key(b)).unwrap(), None);
+    assert_eq!(
+        secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(b)))
+            .unwrap(),
+        None
+    );
     assert!(secret_purge_warning(&failures).starts_with("1 moved secret(s)"));
 }
 
@@ -235,8 +296,18 @@ fn move_carries_host_and_identity_secrets_to_the_destination() {
     let ident = secret_identity(&src);
     let web = secret_host(&src, "web", Some(ident));
     let src_secrets = FakeSecrets::default();
-    src_secrets.set(&host_key(web), "host-pw").unwrap();
-    src_secrets.set(&identity_key(ident), "key-pass").unwrap();
+    src_secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(web)),
+            "host-pw",
+        )
+        .unwrap();
+    src_secrets
+        .set(
+            &identity_key(sshub::credentials::PersonalIdentityId::from_row(ident)),
+            "key-pass",
+        )
+        .unwrap();
     let dest_secrets = FakeSecrets::default();
 
     let (result, dest) = move_into_fresh_dest(&mut src, "web", Some((&src_secrets, &dest_secrets)));
@@ -253,22 +324,34 @@ fn move_carries_host_and_identity_secrets_to_the_destination() {
     assert!(dest_host.has_password && dest_ident.has_password);
     assert_eq!(
         dest_secrets
-            .get(&host_key(dest_host.id))
+            .get(&host_key(dest_host.personal_id()))
             .unwrap()
             .as_deref(),
         Some("host-pw")
     );
     assert_eq!(
         dest_secrets
-            .get(&identity_key(dest_ident.id))
+            .get(&identity_key(dest_ident.personal_id()))
             .unwrap()
             .as_deref(),
         Some("key-pass")
     );
     // The source is cleared only after the carry.
     assert!(src.get_host_by_name("web").unwrap().is_none());
-    assert_eq!(src_secrets.get(&host_key(web)).unwrap(), None);
-    assert_eq!(src_secrets.get(&identity_key(ident)).unwrap(), None);
+    assert_eq!(
+        src_secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(web)))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        src_secrets
+            .get(&identity_key(
+                sshub::credentials::PersonalIdentityId::from_row(ident)
+            ))
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -278,7 +361,12 @@ fn a_remembered_secret_on_an_unflagged_row_is_still_carried() {
     let mut src = LauncherStore::open_in_memory().unwrap();
     let web = host(&src, "web", None); // has_password = false
     let src_secrets = FakeSecrets::default();
-    src_secrets.set(&host_key(web), "remembered").unwrap();
+    src_secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(web)),
+            "remembered",
+        )
+        .unwrap();
     let dest_secrets = FakeSecrets::default();
 
     let (result, dest) = move_into_fresh_dest(&mut src, "web", Some((&src_secrets, &dest_secrets)));
@@ -288,13 +376,15 @@ fn a_remembered_secret_on_an_unflagged_row_is_still_carried() {
     assert!(dest_host.has_password, "the destination row now says so");
     assert_eq!(
         dest_secrets
-            .get(&host_key(dest_host.id))
+            .get(&host_key(dest_host.personal_id()))
             .unwrap()
             .as_deref(),
         Some("remembered")
     );
     assert_eq!(
-        src_secrets.get(&host_key(web)).unwrap(),
+        src_secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(web)))
+            .unwrap(),
         None,
         "purged only after"
     );
@@ -377,8 +467,18 @@ fn a_secret_that_cannot_be_carried_keeps_its_source_rows_and_secrets() {
     })
     .unwrap();
     let src_secrets = FakeSecrets::default();
-    src_secrets.set(&host_key(web), "host-pw").unwrap();
-    src_secrets.set(&identity_key(ident), "key-pass").unwrap();
+    src_secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(web)),
+            "host-pw",
+        )
+        .unwrap();
+    src_secrets
+        .set(
+            &identity_key(sshub::credentials::PersonalIdentityId::from_row(ident)),
+            "key-pass",
+        )
+        .unwrap();
     let locked = FakeSecrets {
         refuse_set: true,
         ..Default::default()
@@ -408,11 +508,19 @@ fn a_secret_that_cannot_be_carried_keeps_its_source_rows_and_secrets() {
     assert_eq!(src.list_tunnels().unwrap().len(), 1);
     assert_eq!(src.list_tunnels().unwrap()[0].host_id, Some(web));
     assert_eq!(
-        src_secrets.get(&host_key(web)).unwrap().as_deref(),
+        src_secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(web)))
+            .unwrap()
+            .as_deref(),
         Some("host-pw")
     );
     assert_eq!(
-        src_secrets.get(&identity_key(ident)).unwrap().as_deref(),
+        src_secrets
+            .get(&identity_key(
+                sshub::credentials::PersonalIdentityId::from_row(ident)
+            ))
+            .unwrap()
+            .as_deref(),
         Some("key-pass")
     );
     // The host is not half-moved: no destination copy that a repeated move
@@ -435,7 +543,12 @@ fn a_host_follows_its_identity_when_the_identity_cannot_be_carried() {
     let ident = secret_identity(&src);
     let web = secret_host(&src, "web", Some(ident));
     let src_secrets = FakeSecrets::default();
-    src_secrets.set(&host_key(web), "host-pw").unwrap();
+    src_secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(web)),
+            "host-pw",
+        )
+        .unwrap();
     // identity flagged, but no passphrase in the store: a failure for it only
     let dest_secrets = FakeSecrets::default();
     let (result, dest) = move_into_fresh_dest(&mut src, "web", Some((&src_secrets, &dest_secrets)));
@@ -445,7 +558,10 @@ fn a_host_follows_its_identity_when_the_identity_cannot_be_carried() {
     assert!(src.get_host_by_name("web").unwrap().is_some());
     assert!(dest.get_host_by_name("web").unwrap().is_none());
     assert_eq!(
-        src_secrets.get(&host_key(web)).unwrap().as_deref(),
+        src_secrets
+            .get(&host_key(sshub::credentials::PersonalHostId::from_row(web)))
+            .unwrap()
+            .as_deref(),
         Some("host-pw")
     );
     assert!(
@@ -474,7 +590,12 @@ fn a_kept_host_keeps_its_group_when_the_group_moves_too() {
         .unwrap()
         .id;
     let src_secrets = FakeSecrets::default();
-    src_secrets.set(&host_key(web), "pw").unwrap();
+    src_secrets
+        .set(
+            &host_key(sshub::credentials::PersonalHostId::from_row(web)),
+            "pw",
+        )
+        .unwrap();
     let locked = FakeSecrets {
         refuse_set: true,
         ..Default::default()
@@ -570,7 +691,12 @@ fn kept_host_fixture() -> (LauncherStore, FakeSecrets) {
         .unwrap();
     }
     let secrets = FakeSecrets::default();
-    secrets.set(&identity_key(ident), "pw").unwrap();
+    secrets
+        .set(
+            &identity_key(sshub::credentials::PersonalIdentityId::from_row(ident)),
+            "pw",
+        )
+        .unwrap();
     (src, secrets)
 }
 

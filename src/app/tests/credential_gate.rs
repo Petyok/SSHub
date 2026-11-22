@@ -30,12 +30,12 @@ fn add_host(app: &mut App, name: &str, jump: Option<&str>) -> ManagedHost {
 
 /// Treat exactly the given hosts' secrets as synced credentials.
 fn guard(gate: &SecretGate, hosts: &[&ManagedHost]) {
-    let keys: Vec<String> = hosts.iter().map(|h| host_key(h.id)).collect();
+    let keys: Vec<String> = hosts.iter().map(|h| host_key(h.personal_id())).collect();
     gate.set_synced_check(move |k| keys.iter().any(|g| g == k));
 }
 
 fn unlock(gate: &SecretGate, host: &ManagedHost, pw: &str) {
-    gate.insert(host_key(host.id), Zeroizing::new(pw.to_string()));
+    gate.insert(host_key(host.personal_id()), Zeroizing::new(pw.to_string()));
 }
 
 fn says_second_share(app: &App) -> bool {
@@ -68,7 +68,7 @@ fn connect_waits_for_a_locked_credential_and_goes_on_once_it_is_open() {
     let web = add_host(&mut app, "web", None);
     guard(&gate, &[&web]);
     let entry = HostEntry::from_managed(web.clone());
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         a.connect_host_entry(entry.clone()).unwrap();
     });
     assert!(app.sessions.is_empty(), "nothing was spawned while locked");
@@ -83,7 +83,9 @@ fn a_local_secret_is_never_in_the_way() {
     let (mut app, gate, secrets) = gated_app();
     let local = add_host(&mut app, "local", None);
     let synced = add_host(&mut app, "synced", None);
-    secrets.set(&host_key(local.id), "local-pw").unwrap();
+    secrets
+        .set(&host_key(local.personal_id()), "local-pw")
+        .unwrap();
     guard(&gate, &[&synced]);
     app.connect_host_entry(HostEntry::from_managed(local))
         .unwrap();
@@ -98,7 +100,7 @@ fn a_jump_hops_locked_credential_blocks_the_connect_too() {
     let target = add_host(&mut app, "db-1", Some("lb-1"));
     guard(&gate, &[&lb]); // only the hop is synced
     let entry = HostEntry::from_managed(target);
-    block_twice(&mut app, &host_key(lb.id), |a| {
+    block_twice(&mut app, &host_key(lb.personal_id()), |a| {
         a.connect_host_entry(entry.clone()).unwrap();
     });
     unlock(&gate, &lb, "lb-pw");
@@ -112,7 +114,7 @@ fn sftp_waits_for_a_locked_credential() {
     let web = add_host(&mut app, "web", None);
     guard(&gate, &[&web]);
     app.active_tab = 1;
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         if a.mode != AppMode::SyncUnlock {
             a.handle_key(key(KeyCode::Enter)).unwrap();
         }
@@ -130,7 +132,7 @@ fn the_second_sftp_pane_waits_for_a_locked_credential() {
     guard(&gate, &[&web]);
     app.sftp = Some(crate::sftp::model::SftpState::new("/srv", "/home/me"));
     let idx = app.hosts.iter().position(|h| h.name() == "web").unwrap();
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         a.sftp_connect_left_pane(idx).unwrap();
     });
     assert!(app.sftp_tx2.is_none());
@@ -144,7 +146,7 @@ fn broadcast_waits_for_locked_credentials_and_then_carries_the_secret() {
     let (mut app, gate, _) = gated_app();
     let web = add_host(&mut app, "web", None);
     guard(&gate, &[&web]);
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         if a.mode != AppMode::SyncUnlock {
             a.open_broadcast_for_hosts(vec![web.id], "web".into());
         }
@@ -177,7 +179,7 @@ fn push_key_waits_for_a_locked_credential() {
         certificate: None,
         has_password: false,
     };
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         a.push_public_key_to_host(&entry, &identity).unwrap();
     });
     assert!(!app
@@ -219,7 +221,7 @@ fn a_tunnel_start_waits_for_a_locked_credential() {
     let web = add_host(&mut app, "web", None);
     guard(&gate, &[&web]);
     let id = add_tunnel(&mut app, &web, 18991, false);
-    block_twice(&mut app, &host_key(web.id), |a| {
+    block_twice(&mut app, &host_key(web.personal_id()), |a| {
         a.toggle_tunnel_by_id(id).unwrap();
     });
     assert!(!app.tunnel_manager.has_child(id) && !app.tunnel_manager.is_running(id));

@@ -178,6 +178,8 @@ pub fn plain_op(op: &Op, aliases: &BTreeMap<String, String>) -> String {
         OpBody::CheckpointPropose { .. } | OpBody::CheckpointSign { .. } => {
             asked("Tidy up the change log.".to_string())
         }
+        // Team domains are terminal-only: a phone never holds or approves a team change.
+        OpBody::Team(_) => "A team change.".to_string(),
     }
 }
 

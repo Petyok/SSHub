@@ -25,6 +25,7 @@ pub mod ssh;
 pub mod store;
 pub mod suggestions;
 pub mod sync;
+pub mod team;
 /// Shared allocation counter for tests; only one `#[global_allocator]` may
 /// exist per binary, so every allocation-free proof shares this module.
 #[cfg(test)]

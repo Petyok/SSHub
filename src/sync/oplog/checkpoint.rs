@@ -1968,6 +1968,7 @@ pub(crate) fn build_join_anchor(
         prev_hash,
         timestamp: now,
         epoch: epoch.unwrap_or(0) as u64,
+        domain: None,
         alg: crate::sync::crypto::ALG_CURRENT,
         body: OpBody::CheckpointPropose {
             state_hash: chain_hash(&state),

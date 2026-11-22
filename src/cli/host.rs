@@ -1,29 +1,36 @@
 //! `sshub host` subcommand dispatch.
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 
 use crate::app::{
     add_share_net_args, optional_field, parse_tags, prepare_cli_session_argv,
     resolve_pending_secret, resolved_session_argv, session_argv_for_entry, SortMode,
 };
-use crate::cli::context::CliContext;
+use crate::cli::context::{dim, qualified_name, CliContext, HostTarget};
 use crate::cli::filter::apply_filters;
 use crate::cli::output::{
     format_host_list_plain, format_host_plain, format_resolve_plain, host_record_json,
-    host_resolve_json, now_ts, parse_session_logging, parse_transport,
+    host_resolve_json, now_ts, parse_session_logging, parse_transport, HostRecordJson,
+    HostResolveJson,
 };
 use crate::cli::parse::{self, OutputFormat};
 use crate::hosts::duplicate_legacy_to_launcher;
 use crate::metadata::{HostMetadata, MetadataStore};
 use crate::search::HostSearch;
 use crate::session::askpass::AskpassSecret;
-use crate::session_log::{allocate_log_path, effective_enabled, wrap_script_command};
+use crate::session_log::{
+    allocate_log_path, allocate_team_log_path, effective_enabled, wrap_script_command,
+};
 use crate::session_transport::SessionTransport;
 use crate::ssh::materialize_ssh_config_host;
 use crate::store::{DeleteHostOutcome, HostSource, HostUpdate, NewHost};
+use crate::team::connect::{self, Decision};
+use crate::team::view::{self, SharedHost};
+use crate::team::words;
 
 pub fn run_host(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -55,10 +62,16 @@ fn cmd_list(ctx: &CliContext, args: &[String]) -> Result<i32> {
     let mut args = args.to_vec();
     let tags = parse::take_all(&mut args, "--tag");
     let group = parse::take_opt(&mut args, "--group");
+    let team = parse::take_flag(&mut args, "--team");
+    let json = parse::take_flag(&mut args, "--json");
     let sort = parse::parse_sort(args.as_slice())
         .map_err(anyhow::Error::msg)?
         .unwrap_or(SortMode::Label);
-    let fmt = parse::parse_format(args.as_slice()).map_err(anyhow::Error::msg)?;
+    let fmt = if json {
+        OutputFormat::Json
+    } else {
+        parse::parse_format(args.as_slice()).map_err(anyhow::Error::msg)?
+    };
 
     let indices = apply_filters(&ctx.hosts, &ctx.store, &tags, group.as_deref(), sort)?;
 
@@ -72,12 +85,25 @@ fn cmd_list(ctx: &CliContext, args: &[String]) -> Result<i32> {
                 .iter()
                 .map(|&i| host_record_json(&ctx.hosts[i], &ctx.store))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&records)?);
+            // Scripts see team servers only when they ask for them.
+            let shared_all = if team { ctx.team_hosts() } else { Vec::new() };
+            let shared: Vec<&SharedHost> = shared_all
+                .iter()
+                .filter(|h| shared_in_filter(h, &tags, group.as_deref()))
+                .collect();
+            let items = list_items(records, &shared, team);
+            println!("{}", serde_json::to_string_pretty(&items)?);
         }
         OutputFormat::Plain => {
             let names: Vec<&str> = indices.iter().map(|&i| ctx.hosts[i].name()).collect();
-            if !names.is_empty() {
-                println!("{}", format_host_list_plain(&names));
+            let shared_all = ctx.team_hosts();
+            let shared: Vec<&SharedHost> = shared_all
+                .iter()
+                .filter(|h| shared_in_filter(h, &tags, group.as_deref()))
+                .collect();
+            let out = plain_list(&names, &shared, io::stdout().is_terminal());
+            if !out.is_empty() {
+                println!("{out}");
             }
         }
     }
@@ -90,7 +116,19 @@ fn cmd_show(ctx: &CliContext, args: &[String]) -> Result<i32> {
     let Some(name) = pos.first() else {
         host_usage("show requires <name>");
     };
-    let entry = ctx.host_by_name(name)?;
+    let target = ctx.resolve_host(name, false);
+    if let Some(text) = unresolved_text("host show", &target, name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
+    let entry = match target {
+        HostTarget::Shared(h) => {
+            println!("{}", shared_show_text(&h, fmt)?);
+            return Ok(0);
+        }
+        HostTarget::Personal(entry) => entry,
+        _ => ctx.host_by_name(name)?,
+    };
     let record = host_record_json(entry, &ctx.store);
     match fmt {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&record)?),
@@ -107,7 +145,19 @@ fn cmd_resolve(ctx: &CliContext, args: &[String]) -> Result<i32> {
     let Some(name) = pos.first() else {
         host_usage("resolve requires <name>");
     };
-    let entry = ctx.host_by_name(name)?;
+    let target = ctx.resolve_host(name, false);
+    if let Some(text) = unresolved_text("host resolve", &target, name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
+    let entry = match target {
+        HostTarget::Shared(h) => {
+            println!("{}", shared_resolve_text(&h, fmt)?);
+            return Ok(0);
+        }
+        HostTarget::Personal(entry) => entry,
+        _ => ctx.host_by_name(name)?,
+    };
     // `has_stored_secret` and the argv depend on the credential being open.
     let resolved = match entry.managed() {
         Some(m) => ctx.store.resolve_connection(m).ok(),
@@ -128,8 +178,10 @@ fn cmd_resolve(ctx: &CliContext, args: &[String]) -> Result<i32> {
 }
 
 fn cmd_search(ctx: &CliContext, args: &[String]) -> Result<i32> {
-    let fmt = parse::parse_format(args).map_err(anyhow::Error::msg)?;
-    let pos = parse::positional(args);
+    let mut args = args.to_vec();
+    let team = parse::take_flag(&mut args, "--team");
+    let fmt = parse::parse_format(&args).map_err(anyhow::Error::msg)?;
+    let pos = parse::positional(&args);
     let Some(query) = pos.first() else {
         host_usage("search requires <query>");
     };
@@ -141,12 +193,24 @@ fn cmd_search(ctx: &CliContext, args: &[String]) -> Result<i32> {
                 .iter()
                 .map(|&i| host_record_json(&ctx.hosts[i], &ctx.store))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&records)?);
+            let shared_all = if team { ctx.team_hosts() } else { Vec::new() };
+            let shared: Vec<&SharedHost> = shared_all
+                .iter()
+                .filter(|h| shared_matches_query(h, query))
+                .collect();
+            let items = list_items(records, &shared, team);
+            println!("{}", serde_json::to_string_pretty(&items)?);
         }
         OutputFormat::Plain => {
             let names: Vec<&str> = indices.iter().map(|&i| ctx.hosts[i].name()).collect();
-            if !names.is_empty() {
-                println!("{}", format_host_list_plain(&names));
+            let shared_all = ctx.team_hosts();
+            let shared: Vec<&SharedHost> = shared_all
+                .iter()
+                .filter(|h| shared_matches_query(h, query))
+                .collect();
+            let out = plain_list(&names, &shared, io::stdout().is_terminal());
+            if !out.is_empty() {
+                println!("{out}");
             }
         }
     }
@@ -162,7 +226,22 @@ fn cmd_connect(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         host_usage("connect requires <name>");
     };
 
-    let entry = ctx.host_by_name(name)?.clone();
+    let target = ctx.resolve_host(name, io::stdin().is_terminal());
+    if let Some(text) = unresolved_text("connect", &target, name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
+    let entry = match target {
+        HostTarget::Shared(h) => {
+            // A bare name that found exactly one team server says what it opened.
+            if h.name == *name {
+                eprintln!("opening {} (team host)", qualified_name(&h));
+            }
+            return connect_shared(ctx, &h, share_net);
+        }
+        HostTarget::Personal(entry) => entry.clone(),
+        _ => ctx.host_by_name(name)?.clone(),
+    };
     let host_name = entry.name().to_string();
     let resolved = match entry.managed() {
         Some(m) => Some(ctx.store.resolve_connection(m)?),
@@ -226,7 +305,11 @@ fn cmd_connect(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     let mut log_path: Option<String> = None;
     if log_enabled && !is_mosh {
         let data_dir = ctx.profile.session_log_base().to_path_buf();
-        match allocate_log_path(&data_dir, &host_name, entry.managed_id()) {
+        match allocate_log_path(
+            &data_dir,
+            &host_name,
+            entry.managed().map(|m| m.personal_id()),
+        ) {
             Ok(path) => {
                 if let Some(wrapped) = wrap_script_command(&path, &argv) {
                     argv = wrapped;
@@ -337,6 +420,470 @@ fn cmd_connect(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+// ---- shared (team) hosts ----------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `team` object of a shared host in JSON: ids, who added it, its pin.
+#[derive(Debug, Serialize)]
+pub(crate) struct TeamJson {
+    team: String,
+    space: String,
+    space_name: String,
+    uid: String,
+    added_by: String,
+    first_seen: i64,
+    pin: Option<String>,
+}
+
+pub(crate) fn team_json(h: &SharedHost) -> TeamJson {
+    TeamJson {
+        team: h.team.hex(),
+        space: h.share.hex(),
+        space_name: h.space_name.clone(),
+        uid: sshub_sync_proto::uid::uid_hex(&h.host_uid),
+        added_by: h.added_by.clone(),
+        first_seen: h.first_seen,
+        pin: h.fields.pin.as_ref().map(|p| hex(p)),
+    }
+}
+
+/// A shared host in the keys of a personal one. It has no password, no key
+/// and no local row, so those keys are false or null, never read from a store.
+pub(crate) fn shared_record(h: &SharedHost) -> HostRecordJson {
+    let f = &h.fields;
+    HostRecordJson {
+        name: qualified_name(h),
+        label: f.label.clone().filter(|l| !l.is_empty()),
+        address: Some(f.address.clone()),
+        user: f.username.clone(),
+        port: f.port,
+        group: None,
+        groups: Vec::new(),
+        identity: None,
+        proxy_jump: f.proxy_jump.clone(),
+        source: "team".to_string(),
+        tags: f.tags.clone(),
+        environment: f.environment.clone(),
+        description: f.notes.clone(),
+        favorite: false,
+        last_connected: None,
+        session_logging: crate::session_log::SessionLoggingOverride::Inherit
+            .label()
+            .to_string(),
+        ping: crate::session_log::SessionLoggingOverride::Off
+            .label()
+            .to_string(),
+        transport: f.transport.clone().unwrap_or_else(|| "ssh".to_string()),
+        forward_agent: f.forward_agent,
+        remote_command: f.remote_command.clone(),
+        os_icon: f.os_icon.clone(),
+        has_password: false,
+        secret_lookup: None,
+        managed_id: None,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SharedShowJson {
+    #[serde(flatten)]
+    host: HostRecordJson,
+    team: TeamJson,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SharedResolveJson {
+    #[serde(flatten)]
+    resolve: HostResolveJson,
+    team: TeamJson,
+}
+
+fn team_plain_lines(h: &SharedHost) -> String {
+    format!(
+        "Team space: {}\nAdded by: {}\nFirst seen: {}\nFingerprint: {}",
+        h.space_name,
+        h.added_by,
+        words::fmt_time(h.first_seen),
+        h.fields
+            .pin
+            .as_ref()
+            .map_or_else(|| "not saved yet".to_string(), connect::fingerprint),
+    )
+}
+
+/// `host show` of a shared host: the personal text or JSON plus the team part.
+pub(crate) fn shared_show_text(h: &SharedHost, fmt: OutputFormat) -> Result<String> {
+    Ok(match fmt {
+        OutputFormat::Json => serde_json::to_string_pretty(&SharedShowJson {
+            host: shared_record(h),
+            team: team_json(h),
+        })?,
+        OutputFormat::Plain => format!(
+            "{}\n\n{}",
+            format_host_plain(&shared_record(h)),
+            team_plain_lines(h)
+        ),
+    })
+}
+
+/// `host resolve` of a shared host: the argv `team::connect` builds, no secret.
+pub(crate) fn shared_resolve_text(h: &SharedHost, fmt: OutputFormat) -> Result<String> {
+    let resolve = HostResolveJson {
+        host: shared_record(h),
+        argv: connect::argv(h),
+        has_stored_secret: false,
+    };
+    Ok(match fmt {
+        OutputFormat::Json => serde_json::to_string_pretty(&SharedResolveJson {
+            resolve,
+            team: team_json(h),
+        })?,
+        OutputFormat::Plain => {
+            format!(
+                "{}\n\n{}",
+                format_resolve_plain(&resolve),
+                team_plain_lines(h)
+            )
+        }
+    })
+}
+
+/// The stderr text when a typed name is ambiguous or a qualified name matches
+/// nothing. An unknown bare name keeps the personal error of `host_by_name`.
+pub(crate) fn unresolved_text(verb: &str, target: &HostTarget<'_>, typed: &str) -> Option<String> {
+    match target {
+        HostTarget::Ambiguous(hosts) => {
+            Some(format!("{verb}: {}", view::ambiguous_message(typed, hosts)))
+        }
+        HostTarget::Unknown if typed.contains('/') => Some(format!("{verb}: no such host")),
+        _ => None,
+    }
+}
+
+/// `host edit|rename|delete|duplicate` on a name that is only a team host: these verbs change
+/// the personal list, so the refusal says what to do instead of a false "not found". An
+/// ambiguous short name lists its holders as `host show` does. A personal host of the same
+/// name wins, as everywhere.
+pub(crate) fn shared_verb_text(verb: &str, target: &HostTarget<'_>, typed: &str) -> Option<String> {
+    match target {
+        HostTarget::Shared(h) => {
+            let q = qualified_name(h);
+            let action = format!("{verb} {q}");
+            Some(match verb {
+                "delete" => words::cant(
+                    &action,
+                    &format!("it is a shared host in {}", h.space_name),
+                    &[&format!("Take it out of the space with sshub team unpublish {q}.")],
+                ),
+                "duplicate" => words::cant(
+                    &action,
+                    &format!("it is a shared host in {}", h.space_name),
+                    &["Add your own host with sshub host add, then share it with sshub team publish."],
+                ),
+                _ => words::cant(
+                    &action,
+                    &format!("it is a shared host in {}", h.space_name),
+                    &[&format!(
+                        "Change your personal copy and publish it again with sshub team publish {} --space {}.",
+                        h.name, h.space_name
+                    )],
+                ),
+            })
+        }
+        HostTarget::Ambiguous(_) => unresolved_text(&format!("host {verb}"), target, typed),
+        _ => None,
+    }
+}
+
+fn shared_verb_refusal(ctx: &CliContext, verb: &str, name: &str) -> Option<String> {
+    shared_verb_text(verb, &ctx.resolve_host(name, false), name)
+}
+
+/// What the list of shared hosts looks like in `list --format json`: a
+/// personal record, or with `--team` a shared one carrying the `team` object.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ListItem {
+    Personal(HostRecordJson),
+    Shared(SharedShowJson),
+}
+
+pub(crate) fn list_items(
+    personal: Vec<HostRecordJson>,
+    shared: &[&SharedHost],
+    team: bool,
+) -> Vec<ListItem> {
+    let mut items: Vec<ListItem> = personal.into_iter().map(ListItem::Personal).collect();
+    if team {
+        items.extend(shared.iter().map(|h| {
+            ListItem::Shared(SharedShowJson {
+                host: shared_record(h),
+                team: team_json(h),
+            })
+        }));
+    }
+    items
+}
+
+/// `--tag` and `--group` on shared hosts: tags are a field, there is no group.
+pub(crate) fn shared_in_filter(h: &SharedHost, tags: &[String], group: Option<&str>) -> bool {
+    group.is_none() && tags.iter().all(|t| h.fields.tags.contains(t))
+}
+
+pub(crate) fn shared_matches_query(h: &SharedHost, query: &str) -> bool {
+    let q = query.to_lowercase();
+    let has = |s: &str| s.to_lowercase().contains(&q);
+    has(&h.name)
+        || has(&h.space_name)
+        || has(&h.fields.address)
+        || h.fields.label.as_deref().is_some_and(has)
+        || h.fields.tags.iter().any(|t| has(t))
+}
+
+/// The `Team / <space>` sections: one header per space, one line per host with
+/// a dim `team` marker. A name held twice is shown with who added it, as in
+/// the ambiguity message, so the two can be told apart.
+pub(crate) fn format_team_sections(hosts: &[&SharedHost], dim_on: bool) -> String {
+    let mut sorted: Vec<&SharedHost> = hosts.to_vec();
+    sorted.sort_by(|a, b| {
+        (&a.space_name, &a.name, a.host_uid).cmp(&(&b.space_name, &b.name, b.host_uid))
+    });
+    let mut out = String::new();
+    let mut space: Option<&str> = None;
+    for h in &sorted {
+        if space != Some(h.space_name.as_str()) {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("Team / {}", h.space_name));
+            space = Some(h.space_name.as_str());
+        }
+        // ponytail: quadratic count, a member's shared hosts number in the hundreds at most
+        let twice = sorted.iter().filter(|o| o.name == h.name).count() > 1;
+        let shown = if twice {
+            let uid = sshub_sync_proto::uid::uid_hex(&h.host_uid);
+            format!("{} ({}, by {})", h.name, &uid[..8], h.added_by)
+        } else {
+            h.name.clone()
+        };
+        out.push_str(&format!("\n  {shown}  {}", dim("team", dim_on)));
+    }
+    out
+}
+
+/// Personal names exactly as before, then the team sections after them.
+pub(crate) fn plain_list(names: &[&str], shared: &[&SharedHost], dim_on: bool) -> String {
+    let mut out = format_host_list_plain(names);
+    let team = format_team_sections(shared, dim_on);
+    if !team.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&team);
+    }
+    out
+}
+
+/// What a connect to a shared host does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Go,
+    /// Ask this one yes/no question on the terminal first.
+    Ask(String),
+    Refuse(String),
+}
+
+/// Network sharing on a team server asks on every run and never without a
+/// terminal: the server was added by a teammate, not by this person.
+pub(crate) fn share_net_gate(h: &SharedHost, tty: bool) -> Gate {
+    if tty {
+        Gate::Ask(words::share_net_question(
+            &h.name,
+            &h.space_name,
+            &h.added_by,
+        ))
+    } else {
+        Gate::Refuse(words::share_net_needs_terminal(&qualified_name(h)))
+    }
+}
+
+/// The ssh argv of a connect to `h`, with the network share when asked for.
+/// The pin options of `connect::argv` stay in the argv the share is added to.
+/// `Err` is the refusal text (only the ssh transport can share).
+pub(crate) fn shared_argv(h: &SharedHost, share_net: bool) -> Result<Vec<String>, String> {
+    let mut argv = connect::argv(h);
+    if share_net {
+        if !add_share_net_args(&mut argv, crate::session::share_net::PERMIT_REMOTE_OPEN) {
+            return Err(words::cant(
+                &format!("connect to {}", qualified_name(h)),
+                "sharing the network needs the ssh transport",
+                &["Nothing was sent."],
+            ));
+        }
+        eprintln!(
+            "sshub: sharing this computer's network (web ports only) with {}: use the port ssh \
+             reports as \"Allocated port N\" as socks5h://127.0.0.1:N on the server",
+            h.name
+        );
+    }
+    Ok(argv)
+}
+
+/// Only `Decision::Send` goes straight through; a first use asks one question
+/// on a terminal and is refused without one.
+pub(crate) fn connect_gate(h: &SharedHost, tty: bool) -> Gate {
+    let action = format!("connect to {}", qualified_name(h));
+    match connect::decide(h) {
+        Decision::Send => Gate::Go,
+        Decision::PromptFirstUse(p) if tty => {
+            let fp = match p.fingerprint {
+                None => "No saved fingerprint yet.".to_string(),
+                Some(f) => format!(
+                    "Fingerprint {} was saved by the person who added it.",
+                    connect::fingerprint(&f)
+                ),
+            };
+            Gate::Ask(format!(
+                "Open {} in {}? It was added by {}. {fp} [y/N]",
+                h.name, h.space_name, p.added_by
+            ))
+        }
+        Decision::PromptFirstUse(_) => Gate::Refuse(words::cant(
+            &action,
+            "it has no saved fingerprint yet and there is no terminal to ask",
+            &["Run it in a terminal."],
+        )),
+        Decision::PromptBinding(_) => Gate::Refuse(words::cant(
+            &action,
+            "the team changed where it points and needs your confirmation",
+            &["Run it in a terminal."],
+        )),
+    }
+}
+
+fn ask_yes_no(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    eprint!("{question} ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).is_ok()
+        && matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// What a connect to a shared host asks, in order, or why it is refused up front. The network
+/// share comes FIRST: it is the question that changes what the server can reach, and a
+/// refusal without a terminal names it before anything else is asked.
+pub(crate) fn connect_questions(
+    h: &SharedHost,
+    share_net: bool,
+    tty: bool,
+) -> Result<Vec<String>, String> {
+    let mut questions = Vec::new();
+    if share_net {
+        match share_net_gate(h, tty) {
+            Gate::Refuse(text) => return Err(text),
+            Gate::Ask(question) => questions.push(question),
+            Gate::Go => {}
+        }
+    }
+    match connect_gate(h, tty) {
+        Gate::Go => {}
+        Gate::Refuse(text) => return Err(text),
+        Gate::Ask(question) => questions.push(question),
+    }
+    Ok(questions)
+}
+
+/// `connect` to a shared host: through `team::connect` only. No askpass, no
+/// stored secret, no remembered answer, no personal row, and the transcript
+/// (when logging is on) goes under `logs/team/...`.
+fn connect_shared(ctx: &CliContext, h: &SharedHost, share_net: bool) -> Result<i32> {
+    let q = qualified_name(h);
+    let questions = match connect_questions(h, share_net, io::stdin().is_terminal()) {
+        Ok(questions) => questions,
+        Err(text) => {
+            eprintln!("{text}");
+            return Ok(1);
+        }
+    };
+    for question in questions {
+        if !ask_yes_no(&question) {
+            eprintln!(
+                "{}",
+                words::cant(
+                    &format!("connect to {q}"),
+                    "you did not confirm it",
+                    &["Nothing was sent."]
+                )
+            );
+            return Ok(1);
+        }
+    }
+    let mut argv = match shared_argv(h, share_net) {
+        Ok(argv) => argv,
+        Err(text) => {
+            eprintln!("{text}");
+            return Ok(1);
+        }
+    };
+
+    let mut log_path: Option<String> = None;
+    if ctx.config.session_logging.enabled && h.fields.transport.as_deref() != Some("mosh") {
+        match allocate_team_log_path(
+            ctx.profile.session_log_base(),
+            &h.team,
+            &h.share,
+            &h.host_uid,
+        ) {
+            Ok(path) => {
+                if let Some(wrapped) = wrap_script_command(&path, &argv) {
+                    argv = wrapped;
+                    log_path = Some(path.parent().unwrap_or(&path).display().to_string());
+                } else {
+                    eprintln!(
+                        "sshub: warning: session logging requested but script(1) unavailable; continuing without transcript"
+                    );
+                }
+            }
+            Err(e) => eprintln!("sshub: warning: session logging unavailable: {e:#}"),
+        }
+    }
+
+    let via = h.fields.proxy_jump.as_deref().unwrap_or("direct");
+    let username = h.fields.username.as_deref();
+    let program = argv.first().context("empty connect argv")?;
+    let mut cmd = Command::new(program);
+    cmd.args(&argv[1..]);
+    cmd.stdin(Stdio::inherit());
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::inherit());
+    let mut child = match cmd.spawn() {
+        Ok(child) => {
+            let _ = ctx.store.log_auth_event(
+                &q,
+                username,
+                via,
+                "launched",
+                "cli connect",
+                log_path.as_deref(),
+            );
+            child
+        }
+        Err(e) => {
+            let msg = format!("spawn failed: {e:#}");
+            let _ = ctx
+                .store
+                .log_auth_event(&q, username, via, "fail", &msg, None);
+            eprintln!("sshub: {msg}");
+            return Ok(1);
+        }
+    };
+    let status = child.wait().context("wait connect child")?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// A ProxyJump that is not valid hops is never stored: the same message the
 /// host form and connect give.
 fn refuse_bad_jump(jump: Option<&str>) -> Result<()> {
@@ -407,7 +954,8 @@ fn cmd_add(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     if let Some(pw) = spec.password {
         if let Err(e) = ctx
             .password_store()
-            .set(&crate::credentials::host_key(created.id), &pw)
+            // personal-only: keyring entry of a personal row
+            .set(&crate::credentials::host_key(created.personal_id()), &pw)
         {
             eprintln!("sshub: storing password failed: {e:#}");
             password_failed = true;
@@ -427,6 +975,10 @@ fn cmd_add(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
 fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     let patch = HostEditPatch::parse(args)?;
     let name = patch.name.clone();
+    if let Some(text) = shared_verb_refusal(ctx, "edit", &name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
 
     let needs_materialize = patch.needs_materialize();
     let metadata_only = patch.metadata_only();
@@ -582,7 +1134,8 @@ fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     if let Some(pw) = patch.password {
         if let Err(e) = ctx
             .password_store()
-            .set(&crate::credentials::host_key(managed.id), &pw)
+            // personal-only: keyring entry of a personal row
+            .set(&crate::credentials::host_key(managed.personal_id()), &pw)
         {
             eprintln!("sshub: storing password failed: {e:#}");
             password_failed = true;
@@ -590,7 +1143,8 @@ fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     } else if patch.clear_password {
         let _ = ctx
             .password_store()
-            .delete(&crate::credentials::host_key(managed.id));
+            // personal-only: keyring entry of a personal row
+            .delete(&crate::credentials::host_key(managed.personal_id()));
     }
 
     ctx.reload_hosts()?;
@@ -707,6 +1261,10 @@ fn cmd_rename(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("rename requires --name"))?;
     let new_name = parse::take_opt(&mut args, "--new-name")
         .ok_or_else(|| anyhow::anyhow!("rename requires --new-name"))?;
+    if let Some(text) = shared_verb_refusal(ctx, "rename", &name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
 
     let managed = ctx.managed_host_by_name(&name)?.clone();
     if managed.source != HostSource::Launcher {
@@ -742,13 +1300,18 @@ fn cmd_delete(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     }
     let name = parse::take_opt(&mut args, "--name")
         .ok_or_else(|| anyhow::anyhow!("delete requires --name"))?;
+    if let Some(text) = shared_verb_refusal(ctx, "delete", &name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
 
     let managed = ctx.managed_host_by_name(&name)?;
     match ctx.store.delete_host(managed.id)? {
         DeleteHostOutcome::Deleted => {
             if let Err(err) = ctx
                 .password_store()
-                .delete(&crate::credentials::host_key(managed.id))
+                // personal-only: keyring entry of a personal row
+                .delete(&crate::credentials::host_key(managed.personal_id()))
             {
                 eprintln!("warning: host deleted but credential cleanup failed: {err}");
             }
@@ -772,6 +1335,10 @@ fn cmd_duplicate(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     let name = parse::take_opt(&mut args, "--name")
         .ok_or_else(|| anyhow::anyhow!("duplicate requires --name"))?;
     let new_name = parse::take_opt(&mut args, "--new-name");
+    if let Some(text) = shared_verb_refusal(ctx, "duplicate", &name) {
+        eprintln!("{text}");
+        return Ok(1);
+    }
 
     let entry = ctx.host_by_name(&name)?.clone();
     let copy_name = match &entry {

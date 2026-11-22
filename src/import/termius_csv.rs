@@ -272,7 +272,10 @@ pub fn import_csv_export(
         if let Some(passphrase) = &kf.passphrase {
             match store_credential_verified(
                 password_store,
-                &crate::credentials::identity_key(identity_id),
+                // personal-only: imported rows are personal rows
+                &crate::credentials::identity_key(
+                    crate::credentials::PersonalIdentityId::from_row(identity_id),
+                ),
                 passphrase,
             ) {
                 Ok(()) => report.passphrases_stored += 1,
@@ -345,7 +348,10 @@ pub fn import_csv_export(
         if has_password {
             match store_credential_verified(
                 password_store,
-                &crate::credentials::host_key(host_id),
+                // personal-only: imported rows are personal rows
+                &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(
+                    host_id,
+                )),
                 &row.password,
             ) {
                 Ok(()) => report.passwords_stored += 1,

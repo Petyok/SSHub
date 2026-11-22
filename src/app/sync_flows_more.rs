@@ -245,7 +245,8 @@ fn export_step(
         else {
             return Ok(None);
         };
-        let key = crate::credentials::host_key(host.id);
+        // personal-only: keyring entry of a personal row
+        let key = crate::credentials::host_key(host.personal_id());
         if let Some(open) = env.gate.get(&key) {
             return Ok((!open.is_empty()).then(|| open.to_string()));
         }

@@ -1205,11 +1205,59 @@ fn rebuild_with_autoincrement(conn: &Connection, table: &str) -> Result<()> {
     Ok(())
 }
 
+/// Unix seconds. In a build with `--features e2e-hooks` only, `SSHUB_E2E_CLOCK_OFFSET_SECS` shifts it (the
+/// e2e scenarios age a team by days without waiting); a release build never reads the variable. Team code
+/// reads time only through this function (`rg 'SystemTime::now|Utc::now' src/team` is empty).
 pub(crate) fn now_ts() -> i64 {
-    SystemTime::now()
+    let raw = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_secs() as i64;
+    raw + clock_offset_secs()
+}
+
+#[cfg(feature = "e2e-hooks")]
+fn clock_offset_secs() -> i64 {
+    std::env::var("SSHUB_E2E_CLOCK_OFFSET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(feature = "e2e-hooks"))]
+fn clock_offset_secs() -> i64 {
+    0
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn now_ts_offset_only_with_e2e_hooks() {
+        let _guard = crate::test_env::lock_home();
+        std::env::set_var("SSHUB_E2E_CLOCK_OFFSET_SECS", "86400");
+        let shifted = now_ts() - crate::cli::output::now_ts();
+        let plain = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let seen = now_ts();
+        std::env::remove_var("SSHUB_E2E_CLOCK_OFFSET_SECS");
+        assert_eq!(shifted, 0, "both now_ts functions are one function");
+        if cfg!(feature = "e2e-hooks") {
+            assert!(
+                (seen - plain - 86_400).abs() <= 2,
+                "offset applied: {}",
+                seen - plain
+            );
+        } else {
+            assert!(
+                (seen - plain).abs() <= 2,
+                "a release build ignores the variable"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

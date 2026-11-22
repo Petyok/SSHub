@@ -59,6 +59,7 @@ fn op(author: &DeviceIdentity, lamport: u64, body: OpBody) -> SignedOpBytes {
         prev_hash: [0; 32],
         timestamp: 1_893_452_400,
         epoch: 0,
+        domain: None,
         alg: ALG_CURRENT,
         body,
         signature: [0; 64],

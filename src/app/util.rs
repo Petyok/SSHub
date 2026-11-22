@@ -30,7 +30,8 @@ pub fn resolve_pending_secret(
         .or(managed.identity.as_ref())
         .filter(|identity| identity.private_key.is_some());
     if let Some(identity) = keyed_identity {
-        let key = crate::credentials::identity_key(identity.id);
+        // personal-only: keyring entry of a personal row
+        let key = crate::credentials::identity_key(identity.personal_id());
         if let Ok(Some(pw)) = password_store.get(&key) {
             return (
                 Some(crate::session::PendingSecret::Passphrase(pw)),
@@ -47,7 +48,8 @@ pub fn resolve_pending_secret(
     // so a set flag cannot be required: presence of the secret itself
     // decides. The flag only tunes the diagnostic. Falls through to the
     // identity below when no host secret exists.
-    let key = crate::credentials::host_key(managed.id);
+    // personal-only: keyring entry of a personal row
+    let key = crate::credentials::host_key(managed.personal_id());
     match password_store.get(&key) {
         Ok(Some(pw)) => {
             return (
@@ -79,7 +81,8 @@ pub fn resolve_pending_secret(
     if let Some(identity) = effective_identity.or(managed.identity.as_ref()) {
         // Same remember-me gap as the host branch above: the modal saves an
         // identity secret without setting its flag.
-        let key = crate::credentials::identity_key(identity.id);
+        // personal-only: keyring entry of a personal row
+        let key = crate::credentials::identity_key(identity.personal_id());
         // A secret on an identity WITH a key unlocks that key (passphrase);
         // on a keyless identity it's a shared login password, letting many
         // hosts reuse one user+password credential.
@@ -151,7 +154,8 @@ pub fn resolve_pending_secret_for_managed(
 
     // Same remember-me gap as the session lookup above: secret presence
     // decides, the row flag only tunes the diagnostic.
-    let key = crate::credentials::host_key(managed.id);
+    // personal-only: keyring entry of a personal row
+    let key = crate::credentials::host_key(managed.personal_id());
     match password_store.get(&key) {
         Ok(Some(pw)) => {
             return (
@@ -177,7 +181,8 @@ pub fn resolve_pending_secret_for_managed(
     }
 
     if let Some(identity) = managed.identity.as_ref() {
-        let key = crate::credentials::identity_key(identity.id);
+        // personal-only: keyring entry of a personal row
+        let key = crate::credentials::identity_key(identity.personal_id());
         let has_key = identity.private_key.is_some();
         match password_store.get(&key) {
             Ok(Some(pw)) => {
@@ -236,7 +241,7 @@ pub(crate) fn session_meta_for_resolved(
             .and_then(|i| i.private_key.as_ref())
             .map(|p| p.to_string_lossy().into_owned()),
         proxy_jump: resolved.proxy_jump.clone(),
-        host_id: Some(m.id),
+        host_id: Some(m.personal_id()),
     }
 }
 
@@ -1097,7 +1102,7 @@ impl HopSpec {
             }
             PromptClass::Passphrase => {
                 let identity = self.identity.as_ref().filter(|i| i.private_key.is_some())?;
-                let key = crate::credentials::identity_key(identity.id);
+                let key = crate::credentials::identity_key(identity.personal_id());
                 passwords
                     .get(&key)
                     .ok()
@@ -1125,8 +1130,8 @@ impl HopSpec {
             self.user.clone(),
             self.managed.address.clone(),
             self.via.clone(),
-            Some(self.managed.id),
-            self.identity.as_ref().map(|i| i.id),
+            Some(self.managed.personal_id()),
+            self.identity.as_ref().map(|i| i.personal_id()),
             self.key_path(),
             {
                 let spec = std::sync::Arc::new(self);
@@ -1151,10 +1156,10 @@ impl HopSpec {
             // Authoritative: a failed lookup prompts, no fallback to SSHub's.
             Some(spec) => vec![SecretRef::Lookup(spec.to_string())],
             None => {
-                let mut refs = vec![SecretRef::Key(host_key(self.managed.id))];
+                let mut refs = vec![SecretRef::Key(host_key(self.managed.personal_id()))];
                 // A keyless identity's secret is a shared login password.
                 if let Some(identity) = self.identity.as_ref().filter(|i| i.private_key.is_none()) {
-                    refs.push(SecretRef::Key(identity_key(identity.id)));
+                    refs.push(SecretRef::Key(identity_key(identity.personal_id())));
                 }
                 refs
             }
@@ -1163,7 +1168,7 @@ impl HopSpec {
             .identity
             .as_ref()
             .filter(|i| i.private_key.is_some())
-            .map(|i| SecretRef::Key(identity_key(i.id)))
+            .map(|i| SecretRef::Key(identity_key(i.personal_id())))
             .into_iter()
             .collect();
         [
@@ -1197,9 +1202,9 @@ impl HopSpec {
     /// the hop host's own and its identity's. For the unlock pre-flight.
     pub fn secret_refs(&self) -> Vec<crate::credentials::SecretRef> {
         use crate::credentials::{host_key, identity_key, SecretRef};
-        let mut refs = vec![SecretRef::Key(host_key(self.managed.id))];
+        let mut refs = vec![SecretRef::Key(host_key(self.managed.personal_id()))];
         if let Some(identity) = self.identity.as_ref() {
-            refs.push(SecretRef::Key(identity_key(identity.id)));
+            refs.push(SecretRef::Key(identity_key(identity.personal_id())));
         }
         refs
     }
@@ -1239,9 +1244,9 @@ pub fn connection_secret_refs(
     use crate::credentials::{host_key, identity_key, SecretRef};
     let mut refs = Vec::new();
     if let Some(m) = managed {
-        refs.push(SecretRef::Key(host_key(m.id)));
+        refs.push(SecretRef::Key(host_key(m.personal_id())));
         if let Some(identity) = identity.or(m.identity.as_ref()) {
-            refs.push(SecretRef::Key(identity_key(identity.id)));
+            refs.push(SecretRef::Key(identity_key(identity.personal_id())));
         }
     }
     if let Some(jump) = jump {

@@ -47,6 +47,7 @@ fn connect_worker(
     ctx: &CliContext,
     host: &str,
 ) -> Result<(Sender<SftpCommand>, Receiver<SftpEvent>), i32> {
+    super::tunnel::guard_shared(ctx, host, "sftp");
     let entry = match ctx.host_by_name(host) {
         Ok(e) => e.clone(),
         Err(e) => {

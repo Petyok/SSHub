@@ -230,7 +230,7 @@ fn agent_add_feeds_the_stored_passphrase_to_ssh_add() {
         .unwrap();
     crate::credentials::PasswordStore::set(
         &*secrets,
-        &crate::credentials::identity_key(created.id),
+        &crate::credentials::identity_key(created.personal_id()),
         "s3cret-pass",
     )
     .unwrap();

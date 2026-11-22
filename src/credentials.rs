@@ -453,12 +453,71 @@ impl PasswordStore for NoopPasswordStore {
     }
 }
 
-pub fn identity_key(id: i64) -> String {
-    format!("identity:{id}")
+/// Row id of a personal host. Only personal rows own keyring entries
+/// (`host:<id>`), so the keyring functions take this and nothing else: a
+/// raw `i64` or a team-shared host cannot reach a personal secret.
+///
+/// ```compile_fail
+/// let _ = sshub::credentials::host_key(7_i64);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PersonalHostId(i64);
+
+/// Row id of a personal identity (`identity:<id>` keyring entry).
+///
+/// ```compile_fail
+/// let host = sshub::credentials::PersonalHostId::from_row(1);
+/// let _ = sshub::credentials::identity_key(host);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PersonalIdentityId(i64);
+
+impl PersonalHostId {
+    /// Wrap a `hosts.id` read from the personal database.
+    pub fn from_row(id: i64) -> Self {
+        Self(id)
+    }
+    pub fn row_id(self) -> i64 {
+        self.0
+    }
+    #[cfg(test)]
+    pub fn for_test(id: i64) -> Self {
+        Self(id)
+    }
 }
 
-pub fn host_key(id: i64) -> String {
-    format!("host:{id}")
+impl PersonalIdentityId {
+    /// Wrap an `identities.id` read from the personal database.
+    pub fn from_row(id: i64) -> Self {
+        Self(id)
+    }
+    pub fn row_id(self) -> i64 {
+        self.0
+    }
+    #[cfg(test)]
+    pub fn for_test(id: i64) -> Self {
+        Self(id)
+    }
+}
+
+impl crate::store::ManagedHost {
+    pub fn personal_id(&self) -> PersonalHostId {
+        PersonalHostId(self.id)
+    }
+}
+
+impl crate::store::Identity {
+    pub fn personal_id(&self) -> PersonalIdentityId {
+        PersonalIdentityId(self.id)
+    }
+}
+
+pub fn identity_key(id: PersonalIdentityId) -> String {
+    format!("identity:{}", id.0)
+}
+
+pub fn host_key(id: PersonalHostId) -> String {
+    format!("host:{}", id.0)
 }
 
 // ── Gate for synced credentials ──────────────────────────
@@ -509,7 +568,7 @@ pub trait Replicator: Send + Sync {
     /// credential. `Ok(false)`: not a ring credential, store it locally.
     fn replicate(&self, key: &str, password: Option<&str>) -> Result<bool>;
     /// The key bytes of identity `identity_id` changed: replicate them too.
-    fn replicate_identity_key(&self, identity_id: i64) -> Result<bool>;
+    fn replicate_identity_key(&self, identity_id: PersonalIdentityId) -> Result<bool>;
 }
 
 impl SecretGate {

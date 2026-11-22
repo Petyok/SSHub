@@ -70,6 +70,11 @@ pub fn run(
         "sync-serve" => serve(&paths),
         "sync-enroll" => enroll(&paths),
         "sync-join" => join(&paths, &parsed.positionals[0]),
+        "sync-now" if parsed.team.is_some() => crate::team::client::sync_now_team(
+            &paths,
+            parsed.team.as_deref().unwrap_or_default(),
+            parsed.json,
+        ),
         "sync-now" => now(
             &paths,
             parsed.positionals.first().map(String::as_str),
@@ -109,6 +114,8 @@ struct Parsed {
     approve_all: bool,
     /// `sync-review --approve-all --device <id>`: group approval of one device's `stale` changes.
     device: Option<String>,
+    /// `sync-now --team <hex16 or name>`: one round with that team's Hub instead of the ring.
+    team: Option<String>,
 }
 
 /// Arguments after the (already extracted) global profile flags.
@@ -120,6 +127,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Result<Parsed, String> {
         resolve: None,
         approve_all: false,
         device: None,
+        team: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -131,6 +139,13 @@ fn parse_args(cmd: &str, args: &[String]) -> Result<Parsed, String> {
                 Some(other) => return Err(format!("unknown format '{other}'")),
                 None => return Err("--format requires a value".into()),
             };
+            i += 2;
+        } else if cmd == "sync-now" && a == "--team" {
+            let t = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with('-'))
+                .ok_or("--team requires a team id or name")?;
+            out.team = Some(t.clone());
             i += 2;
         } else if cmd == "sync-review" && a == "--approve-all" {
             out.approve_all = true;
@@ -161,6 +176,9 @@ fn parse_args(cmd: &str, args: &[String]) -> Result<Parsed, String> {
     }
     if out.device.is_some() && !out.approve_all {
         return Err("--device goes with --approve-all".into());
+    }
+    if out.team.is_some() && !out.positionals.is_empty() {
+        return Err("--team takes no device argument".into());
     }
     let max = match cmd {
         "sync-join" => 1,

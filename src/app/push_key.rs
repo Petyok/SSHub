@@ -255,7 +255,8 @@ impl App {
             pre.as_ref().and_then(|r| r.proxy_jump.as_deref()),
         );
         refs.push(crate::credentials::SecretRef::Key(
-            crate::credentials::identity_key(identity.id),
+            // personal-only: keyring entry of a personal row
+            crate::credentials::identity_key(identity.personal_id()),
         ));
         let (again_entry, again_identity) = (entry.clone(), identity.clone());
         if !self.preflight_unlock(refs, entry.name(), move |app| {
@@ -266,7 +267,8 @@ impl App {
 
         let passphrase = if identity.has_password {
             self.password_store
-                .get(&crate::credentials::identity_key(identity.id))
+                // personal-only: keyring entry of a personal row
+                .get(&crate::credentials::identity_key(identity.personal_id()))
                 .ok()
                 .flatten()
         } else {

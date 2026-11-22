@@ -95,8 +95,12 @@ pub(crate) fn keyless_identity_secret_is_a_login_password() {
     let host_id = store.create_host(&nh).unwrap().id;
 
     let pw = MapStore(Mutex::new(HashMap::new()));
-    crate::credentials::PasswordStore::set(&pw, &crate::credentials::identity_key(id), "s3cret")
-        .unwrap();
+    crate::credentials::PasswordStore::set(
+        &pw,
+        &crate::credentials::identity_key(crate::credentials::PersonalIdentityId::from_row(id)),
+        "s3cret",
+    )
+    .unwrap();
 
     let entry = HostEntry::Managed(store.get_host(host_id).unwrap().unwrap());
     let effective = entry.managed().and_then(|m| m.identity.as_ref());
@@ -131,11 +135,15 @@ pub(crate) fn key_passphrase_outranks_a_remembered_host_password() {
     let host_id = store.create_host(&nh).unwrap().id;
 
     let pw = MapStore(Mutex::new(HashMap::new()));
-    crate::credentials::PasswordStore::set(&pw, &crate::credentials::host_key(host_id), "host-pw")
-        .unwrap();
     crate::credentials::PasswordStore::set(
         &pw,
-        &crate::credentials::identity_key(id),
+        &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(host_id)),
+        "host-pw",
+    )
+    .unwrap();
+    crate::credentials::PasswordStore::set(
+        &pw,
+        &crate::credentials::identity_key(crate::credentials::PersonalIdentityId::from_row(id)),
         "key-phrase",
     )
     .unwrap();
@@ -164,8 +172,12 @@ pub(crate) fn key_passphrase_outranks_a_remembered_host_password() {
     let mut nh2 = NewHost::launcher("h2", "10.0.0.2");
     nh2.identity_id = Some(keyless);
     let host2 = store.create_host(&nh2).unwrap().id;
-    crate::credentials::PasswordStore::set(&pw, &crate::credentials::host_key(host2), "host-pw-2")
-        .unwrap();
+    crate::credentials::PasswordStore::set(
+        &pw,
+        &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(host2)),
+        "host-pw-2",
+    )
+    .unwrap();
     let entry2 = HostEntry::Managed(store.get_host(host2).unwrap().unwrap());
     let effective2 = entry2.managed().and_then(|m| m.identity.as_ref());
     let (secret2, diag2) = resolve_pending_secret(&entry2, effective2, &pw);
@@ -249,8 +261,12 @@ fn host_with_lookup(
 
 fn lookup_store(host_id: i64, answer: Result<&'static str, &'static str>) -> LookupStore {
     let map = MapStore(Mutex::new(HashMap::new()));
-    crate::credentials::PasswordStore::set(&map, &crate::credentials::host_key(host_id), "stored")
-        .unwrap();
+    crate::credentials::PasswordStore::set(
+        &map,
+        &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(host_id)),
+        "stored",
+    )
+    .unwrap();
     LookupStore { map, answer }
 }
 
@@ -304,7 +320,9 @@ pub(crate) fn key_passphrase_outranks_a_secret_lookup() {
     let pw = lookup_store(managed.id, Ok("from-keepass"));
     crate::credentials::PasswordStore::set(
         &pw,
-        &crate::credentials::identity_key(identity),
+        &crate::credentials::identity_key(crate::credentials::PersonalIdentityId::from_row(
+            identity,
+        )),
         "key-phrase",
     )
     .unwrap();

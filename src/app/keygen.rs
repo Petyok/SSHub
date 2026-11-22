@@ -121,7 +121,8 @@ impl App {
             Ok(created) => {
                 if has_password {
                     match self.password_store.set(
-                        &crate::credentials::identity_key(created.id),
+                        // personal-only: keyring entry of a personal row
+                        &crate::credentials::identity_key(created.personal_id()),
                         &form.passphrase,
                     ) {
                         Ok(()) => {
@@ -138,7 +139,7 @@ impl App {
                     self.identity_notice =
                         Some(format!("Generated key and identity '{}'", identity_name));
                 }
-                self.replicate_identity_key(created.id);
+                self.replicate_identity_key(created.personal_id());
             }
             Err(e) => {
                 self.identity_notice = Some(format!(

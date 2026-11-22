@@ -15,6 +15,16 @@ use crate::tunnel::{
     stop_detached_tunnel, tunnel_runtime_state, TunnelManager,
 };
 
+/// Typed host names that belong to a team space are off for tunnels, sftp and
+/// the like: print the refusal and exit 1 before anything is touched.
+pub(super) fn guard_shared(ctx: &CliContext, name: &str, feature: &str) {
+    let personal: Vec<String> = ctx.hosts.iter().map(|h| h.name().to_string()).collect();
+    if let Err(text) = crate::team::view::feature_guard(&ctx.profile, &personal, name, feature) {
+        eprintln!("{text}");
+        std::process::exit(1);
+    }
+}
+
 pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     match args.first().map(String::as_str) {
         Some("list") => cmd_list(ctx, &args[1..])?,
@@ -147,6 +157,7 @@ fn cmd_create(ctx: &mut CliContext, args: &[String]) -> Result<()> {
     let label = take_opt(&mut a, "--label");
     let keep_alive = take_flag(&mut a, "--keep-alive");
 
+    guard_shared(ctx, &host_name, "tunnels");
     let managed = ctx.managed_host_by_name(&host_name)?;
     let new = NewTunnel {
         host_id: Some(managed.id),

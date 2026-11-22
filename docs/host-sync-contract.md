@@ -1763,3 +1763,239 @@ small next to a card that cannot show what it exists to show.
    a `RedPhoneSign` written before its op never counts.
 Owners and cost: P kind 12 optional trailer, vectors 2 h; PH-core view and refusal, page parity 2 h; PH-android new-phone screen (inside the 12 h handover line);
 T `sync-phone-enroll --replace` shows the second frame (inside its 10 h line); E `phone2` scans stage 2 (inside 78a); about 4 h extra in all.
+
+## 10. Team Hub, Stage 1 (lane P writes; the other lanes' "as built" folded in)
+
+Notation as in section 0 (C2): canonical JSON, fixed field order, lowercase hex, `Vec<u8>` as padded base64, `Option` always present as
+`null`. Two exceptions, each tested: `Op.domain` (omitted when `None`, so every personal op keeps its bytes) and the three `Hello` fields
+(4o). A team is a set of independent op-log DOMAINS: one roster log plus one log per shared space. A personal database never
+carries a team table and never sees a team op.
+
+### 4m. Team domains
+
+- **Domain id.** `DomainId([u8; 8])`, always exactly 16 lowercase hex characters; `DomainId::parse` is the ONLY parser and runs before any path is built.
+  `TeamId`, `ShareId`, `MemberId` and `InviteId` are aliases; a team id equals its roster domain id.
+- **Op.domain.** `Op.domain: Option<[u8; 8]>` sits after `epoch`. `encode_op` writes `"domain":"<hex16>"` between `"epoch"` and `"alg"` only when `Some`;
+  `decode_op` accepts it only in that position and the existing re-encode check refuses anything else. `Op::hash` and `verify` are unchanged functions of
+  `canonical_bytes()`. `Op.epoch` is 0 in team domains.
+- **DomainKind and the allow table.** `sync::domain_gate::DomainKind { Personal, Roster, Share }`, `allowed(kind, &OpBody) -> bool` is one exhaustive
+  `match` (a new `OpBody` variant fails to compile until classified):
+
+  | Body | Personal | Roster | Share |
+  |---|---|---|---|
+  | `HostUpsert/Delete`, `GroupUpsert/Delete`, `IdentityUpsert/Delete` | yes | no | yes |
+  | every other pre-team variant | yes | no | no |
+  | `Team`: `TeamCreate`, `MemberAdd`, `MemberRemove`, `MemberDeviceAdd`, `MemberRecovery*`, `RecoveryReject`, `OwnerTransfer*`, `InviteCreate/Revoke`, `TeamPolicySet` | no | yes | no |
+  | `Team`: `ShareCreate`, `MemberRoleSet`, `HubKey` | no | yes | yes |
+  | `Team`: `ShareCredsEnable`, `ShareMemberAdd`, `ShareMemberRemove`, `SpacePolicySet`, `HostPin`, `ExposureAck` | no | no | yes |
+
+  `body_tier(Team(_))` is Green; the content tier of a team op comes only from `review::tier_of` inside the settle. `kind_of(conn)` reads the meta keys
+  below; a database without them is Personal.
+- **sync_meta keys** (set by `domain::open`, which refuses a file whose meta differs): `domain` (hex16), `domain_kind` (`roster` or `share`), `team` (hex16);
+  a share also holds `genesis` = the hash of the roster `ShareCreate` it was opened from.
+- **Files.** `<profile root>/teams/<team hex16>/roster.db` and `share-<hex16>.db`, mode 0600, WAL, `busy_timeout` 30 s; device key `device.key` in the same
+  directory (passphrase entry `team-key:<hex16>`); the Hub identity is `<profile root>/team-hub/device.key` (entry `team-hub-key`). Domain API:
+  `team_dir`, `open`, `open_share` (the only way to create or first-open a share; refuses unless the roster holds the same `ShareCreate` Applied; it
+  writes the roster op hash as `genesis` and creates NO genesis op, `space_create` appends it), `list`, `teams`, `identity`, `hub_identity`, `forget`.
+  The personal identity loader is a wrapper of `load_or_init_identity_at(paths, key_path, entry, store)`.
+- **Format rule (extends 2a'').** `TEAM_FORMAT = 1` (with `e2e-hooks`, `SSHUB_E2E_TEAM_FORMAT` overrides it). `TeamCreate.min_format` and
+  `TeamPolicySet.min_format` set the floor of a team; a round below it ends with `Bye("update needed: <min>")` and `TeamRoundError::FormatTooOld`.
+  Any new `TeamOp` variant or stricter static rule needs a `TEAM_FORMAT` bump; ops are stamped by the author's format and an old decoder refuses a
+  stamped op it does not know (unit vector `old_decoder_refuses_stamped_op`).
+- **The settle path.** In a team domain `Settler::run` and `desired_state` are never used. Every ingest chunk, local append and review resolution ends in
+  ONE full recompute of the domain, a pure function of the op set (`authority::settle`), applied by `team_settle(conn, kind, domain, local_now)` inside the
+  chunk's transaction: transitions are written with `set_state` minus the `sync_pending_ops` row for the reasons `team-held` and `team-void:*`, then the
+  touched content entities are reprojected. Precedence, highest first: (1) void by role, cut, cosign-later or fork (`team-void:<code>`), even for an op a
+  human approved; (2) human Approved; (3) human Rejected; (4) the computed state (authority op: Applied, Void or Held; content op: role check, else
+  `tier_of`: Applied or Pending `tier`). A content-only chunk may take `settle_incremental`, guarded by `can_settle_incrementally`; any failed clause
+  takes the full settle (tests `incremental_equals_full`, `later_group_default_holds_earlier_hosts`).
+- **Ingest** (`sync_ingest`, `sync_ingest_batch`, chunk 500): a known author's op that passes signature, domain and chain checks is stored as `pending` with
+  reason `team-unsettled`, then `team_settle` runs once per chunk that inserted a row. Outcomes: wrong domain `Rejected("domain mismatch")`; a body the gate
+  refuses `Rejected("not allowed here")`; unknown author `Rejected("gap: unknown author")` (retried, not stored); over a per-device or per-member quota
+  `Rejected("over quota")`; domain at its cap `Rejected("domain full")`. Void bytes count against the quotas (numbers in 4p). A final Void state reports
+  as progress (stored), Pending as pending.
+- **Local append** (team path of `append_local_on`): no `register`; refuse unless the signer is an active member or relay row (or the genesis creator of an
+  empty log); stamp `domain` from `sync_meta`; refuse with `allowed` BEFORE signing; insert as `pending/team-unsettled`, settle, never force `Approved`, so a
+  reader's op is stored Void and the chain stays contiguous. `sync_append_local_with` and `sync_append_local_batch_with` assign the seqs inside the one
+  transaction and call the builder with them (a host uid derives from the seq of its own op).
+- **Held and Void storage (B4, B5).** Held is `sync_ops.state='pending'`, reason `team-held`, no `sync_pending_ops` row (`sync_pending_row` skips `team-held`
+  and `team-void:*`) plus a `team_held` row. Void is `state='void'`, reason `team-void:<code>`. `record_writes` (checkpoint writes) is skipped for team
+  domains. Held storage reuses the existing `sync_ops` columns on purpose: a schema change would need a table rebuild.
+- **Projection into `sync_devices`.** Active member: `role='holder'`, `attendance='attended'`, `kind='terminal'`, `verified_by='sas'`, `status='operational'`;
+  relay: `role='mirror'`, `attendance='unattended'`; cut: `status='revoked'` (never through `DeviceRevoke`); `last_seen` is preserved.
+- **Forks are evidence only.** A fork proof in a team domain writes both signed ops to the LOCAL table `team_forks(device_id, seq, op_a, op_b)`;
+  `sync_devices.status` is never set to `compromised` or `suspect`; the authority function voids every op of that device with `seq >=` the fork seq
+  (`team-void:fork`). `absorb_heads` and the ring fork handling are skipped in team rounds. **Honest exception to "a pure function of the op set": fork
+  evidence is the one non-op input.** A device that has seen only one branch keeps the author's later ops applied until the proof reaches it (gossiped
+  signed head pair or the Hub's relay); devices converge when it arrives and a forking device harms only itself. `team_forks` is outside
+  `team_projection_hash`; test `fork_is_eventually_consistent`.
+- **`k_eff >= 2`.** An admin-level op that needs `k_eff >= 2` (admin add, admin cut or demotion, owner transfer by a non-owner path) is
+  `Void("team-void:cosign-later")` in Stage 1, never Applied; the CLI refuses it before signing too.
+- **Share authority root.** In a share domain the root is the share genesis `ShareCreate` (seq 1, signed by `creator.device`): the creator is a share admin
+  with `chain_len` 1, the relay row comes from `ShareCreate.relay`, every later `basis` resolves inside the share log. `ShareCreate.basis` in a share log
+  is informational and never resolved there. Whether the creator was a team admin is policy at open (`open_share`), not at ingest. Share roles are admin,
+  writer, reader; the team owner is not automatically a share member.
+- **Time.** Team code reads time only through `store::now_ts`; with `e2e-hooks` that function adds `SSHUB_E2E_CLOCK_OFFSET_SECS` (one shared function
+  for the store and the CLI output). No `SystemTime::now` or `Utc::now` under `src/team`.
+
+### 4n. Team op set (Stage 1)
+
+`TeamOp` is the only new body (`OpBody::Team`). Canonical body: `"body":{"Team":{"<Variant>":{<fields in the order below>}}}`; `canonical::decode_body`
+arm `"Team"` calls `team::canonical::decode`, the encoder arm `team::canonical::encode`. Enums are lowercase strings; `Approver` is `"any"` or
+`{"device":"<hex16>"}`; `Preset` `solo|small|company`; `CredsMode` `none|sealed` (a Stage 1 build accepts only `none`); `RotateCause`
+`genesis|join|removal|routine`; `HistoryMode` `full|from_join`; `Role` `owner|admin|writer|reader|relay`.
+
+Embedded shapes (frozen): `GrantRef {op:hex64, device:hex16}`; `Cut {device, last_seq, last_hash, target_basis: GrantRef|null, target_role_basis: GrantRef,
+last_seen_counter, void_recovery}`; `Dev {member, device:{ed25519_pub:hex64, x25519_pub:hex64, mlkem_pub:b64}, name}`; `HubRef {address, ssh_fp:hex64,
+generation, prev: hex64|null}`; `ShareKeyRotateBody {share, key_epoch, key_id, prev_key_id, basis, seen (<=256), cause, cuts, recipients (<=200), grants,
+history_links}`; `ShareMember {member, device, name, role, invite}`; `RoleBoundary {device, effective_after_seq}`; `SeqSeen {device, seq}`;
+`Argon2Profile {m_kib, t, p}`.
+
+Variants, fields in canonical order, and the static validity rule (`static_rules::check_op`; the stable code is the Void reason suffix):
+
+| Variant | Fields | Static rule |
+|---|---|---|
+| `TeamCreate` | team, nonce, name, preset, k, min_format, owner, relay, hub | name has no `@` or `/` and is not empty; `team` equals the derived id (`team-id`) |
+| `MemberAdd` | member, device, name, role, invite, spaces, basis | |
+| `MemberRemove` | member, cuts, basis | |
+| `MemberRoleSet` | member, role, devices, target_basis, target_role_basis, basis | 1 to 8 devices (`devices`) |
+| `MemberDeviceAdd` | member, device, name, via_recovery, basis | |
+| `MemberRecoveryRegister` | member, recovery, argon2, basis | |
+| `MemberRecoveryReplace` | member, recovery, argon2, basis | |
+| `RecoveryReject` | cut_hash | |
+| `HostPin` | host_uid, fp | |
+| `ExposureAck` | removal, cred_ids, reason, basis | |
+| `OwnerTransfer` | new_owner, basis | |
+| `OwnerTransferPropose` | new_owner, owner_seen, basis | |
+| `OwnerTransferConfirm` | propose, basis | |
+| `OwnerTransferCancel` | propose | |
+| `InviteCreate` | invite, approver, role, spaces, for_member, expiry, ssh_pub, label, basis | `for_member` set: approval produces `MemberDeviceAdd` |
+| `InviteRevoke` | invite | |
+| `HubKey` | hub, relay, basis | |
+| `ShareCreate` | share, nonce, name, creds, relay, creator, basis | name rule as above; `creds` must be `none` (`creds-later`); share id derived, not equal to the team id, not reused; identical body in the roster log and as seq 1 of the share log |
+| `ShareCredsEnable` | share, rotate, basis | always Void (`creds-later`) in Stage 1 |
+| `ShareMemberAdd` | share, members, history, baseline, rotate, pending_rewrap, history_links, grants, basis | 1 to 16 members (`members`); `rotate` within the caps (`rotate`) |
+| `ShareMemberRemove` | share, member, cuts, basis | |
+| `SpacePolicySet` | share, allow, basis | |
+| `TeamPolicySet` | min_format, admin_cosign_k, basis | |
+
+Dynamic validity (role at the author's seq, basis chain, cuts, cosign) is the authority function (lane A); an op is Applied, Void(code) or Held
+(`missing` = the op it waits for). Share content (`HostUpsert`, `GroupUpsert`, `IdentityUpsert` and deletes) additionally passes
+`check_share_content`: the local-only columns (`secret_lookup`, `has_password`, `favorite`), names with `@` or `/`, the seeded Default identity and the
+Favorites group are refused.
+
+Derivations (BLAKE3, first 8 bytes unless noted): `team = H("sshub/team/id/v1" || owner.ed25519_pub || nonce)`; `share = H("sshub/team/share/v1" || team ||
+nonce)`; `member = H("sshub/team/member/v1" || team || first_device_ed25519_pub)`; `uid_tag(dev) = H("sshub/team/uid/v1" || dev_id_bytes)`; `host_uid
+(16 bytes) = uid_tag(creator) || H("sshub/team/uid/v1" || creator_id || creating_seq_u64_be)`; the creator of a uid is the device whose tag matches and
+which authored an op at that seq.
+
+**Host pin form.** `HostPin.fp`, `team_pins.fp` and `SharedHostFields.pin` hold the RAW 32-byte Ed25519 host key, not a SHA-256 fingerprint (only the key
+can be enforced: OpenSSH `known_hosts` needs the key blob). The field name `fp` is kept because the canonical bytes are frozen; the human-facing
+`SHA256:<base64 no pad of sha256(ssh blob)>` is computed on display and never stored.
+
+### 4o. Team wire
+
+- **Hello** gains, in this order, each `#[serde(default, skip_serializing_if = "Option::is_none")]`: `domain` (hex16, absent on personal rounds),
+  `team_format` (client), `domain_min_format` (Hub reply only). `SyncMsg` gains `TeamSeen { records: Vec<WireSeen> }` (`"t":"team_seen"`).
+  `WireSeen {device, counter, ts, heads: [SeenHeadRef {device, seq, prefix:hex16}] (<=256), sig:hex128}`; signed bytes
+  `b"sshub/team/seen/v1" || {"domain","device","counter","ts","heads":[{"device","seq","prefix"}]}` canonical JSON.
+- **Entry points.** `run_round_in(conn, store, id, peer, &RoundDomain)` and `run_sync_serve_in(store, id, conn, &RoundDomain)`, same argument order as
+  `run_round` and `run_sync_serve`. `RoundDomain { id, kind, team_format, min_format, seen: Option<&dyn SeenSink> }`; `SeenSink { offer() -> Vec<WireSeen>,
+  accept(&from, records) }`. Errors downcast to `TeamRoundError { NoDomain, DomainMismatch, FormatTooOld{min}, NotAllowed }`.
+- **Round order:** `Hello` (both carry `domain`), `Auth`, `Prove`, format check (after `Auth`), `Heads`, one `TeamSeen` each way (empty when none), tails.
+  The ring epilogue (`screen_pending`, `checkpoint_driver::after_round`) is skipped; `Hello.checkpoint` is `None`. The Hub's `main_serve` calls
+  `run_sync_serve_in` directly, never `run_sync_serve_notify`.
+- **Exhaustive frame allow-list**, one `match` over `SyncMsg` without a wildcard: allowed `Hello, Auth, Prove, Heads, WantTail, Tail, EndWants, Finish,
+  Ack, Bye, TeamSeen`; refused `Pruned, WantCheckpoint, CheckpointChunk, ShareRequest, ShareGranted, ShareDeferred, EnrollHello, EnrollCommit,
+  EnrollReveal, EnrollConfirm, EnrollAnchor, EnrollAnchorDone`. A new variant fails to compile until classified.
+- **No pair ratchet in team rounds.** `handshake` neither loads nor persists pair state (`state = None`), `Prove` carries `epoch: None` and the MAC is
+  keyed by the exchange key, the `Finish`/`Ack` ratchet commit is skipped and no `sync_pair` row is ever written in a team DB. This keeps a restored Hub
+  or a restored member from being `Behind` forever (members re-push their own tails). **Residual:** a cloned member disk is not detected by the ratchet in
+  team domains; only a roster cut and the removing admin's receipts catch it.
+- **TeamSeen.** Records are verified against the roster key of the named device, kept newest per device (`team_seen`, Hub side), and feed the receipts of
+  4r. `RoundSummary.peer_heads` carries the heads the peer announced (used by 4o-b).
+
+### 4o-b. Rollback warning and fork evidence
+
+- **Rollback warning (non-blocking).** After each completed team round the member's own chain heads are stored in the LOCAL table `team_hub_heads`. At the
+  start of the next round `client::round` compares the Hub's announced heads with that record; a Hub head below the record, or at the same seq with
+  another hash, is a `RollbackNotice { domain, devices }`: one dim line in `team status`, never a refusal. **Residual:** a member who was idle with a
+  clone of the old state sees it as rollback too; nothing is lost either way.
+- **Fork evidence.** The only non-op input of the authority state, described in 4m. Local table `team_forks`, outside `team_projection_hash`.
+- **Numbers** (4p): per-device 5 000 ops, per-member 5 000 ops, per domain 30 000 ops.
+
+### 4p. Team DB
+
+Created only in team databases by `migrate_team` (a personal schema is untouched; `domain::open` runs it after `LauncherStore::open`).
+
+- **Derived, rebuilt by `settle`:** `team_members(device_id, member_id, name, role, from_seq, basis_op, basis_dev, chain_len, state, is_recovery,
+  via_recovery, cut_op, cut_last_seq, cut_at, added_op, grant_op BLOB NOT NULL; PK (device_id, from_seq))`, `team_grants`, `team_policy`, `team_spaces`,
+  `team_invites`, `team_hub`, `team_held`, `team_owner`, `team_recovery`, `team_exposure_ack`, `team_pins`, and the `sync_devices` projection.
+  `team_members.grant_op BLOB NOT NULL` is the hash of the op that gave the row's role: it is the `basis` of the member's next authority op, while
+  `basis_op` and `basis_dev` stay the GRANTOR's basis. `team_members.state` is `active|cut|held`; `team_spaces.state` is lowercase `active` (a void space
+  has no row).
+- **Local, never touched by `settle`:** `team_first_seen` (local clock, never the author's `ts`), `team_approved_hops`, `team_seen`, `team_device_format`,
+  `team_forks`, `team_hub_heads`.
+- `team_projection_hash` covers the derived tables only.
+- **Caps and quotas** (enforced at ingest, the Hub enforces the byte caps): ops per member per domain 5 000; ops per device per domain 5 000; op bytes per
+  device 64 MiB; ops stored per domain 30 000 (`domain full`); op bytes per domain DB 256 MiB (Hub); devices per domain 256 (200 recipients per op, 4
+  devices per member); ops per tail frame 2 000; team ingest chunk 500 ops. A member at a cap is refused locally before signing; void ops count.
+- **Files and permissions:** 0600 for `device.key` and every database; the profile root of the Hub is the container volume; per-domain files as in 4m.
+
+### 4q. Hub
+
+- **Layout** (under the Hub profile root): `team-hub/ssh-host-keys/ssh_host_ed25519_key`, `team-hub/device.key`, `team-hub/claim.hash`,
+  `team-hub/authorized_keys.rendered` (+ `.gen`), `team-hub/goodbye/<device>.txt`, `team-hub/relay/<invite>.sock`, databases at
+  `teams/<team>/{roster.db, share-<id>.db}`.
+- **Forced commands and rendered lines** (one regex each; a property test asserts every emitted line matches exactly one; the blob is the SSH wire format
+  of the 32-byte Ed25519 key):
+  ```
+  member : ^restrict,command="sshub team-serve --device [0-9a-f]{16}" ssh-ed25519 [A-Za-z0-9+/]{68}$
+  invite : ^restrict,command="sshub team-serve --invite [0-9a-f]{16}" ssh-ed25519 [A-Za-z0-9+/]{68}$
+  goodbye: ^restrict,command="sshub team-goodbye --device [0-9a-f]{16}" ssh-ed25519 [A-Za-z0-9+/]{68}$
+  claim  : ^restrict,command="sshub team-claim-serve( --restore)?" ssh-ed25519 [A-Za-z0-9+/]{68}$
+  ```
+- **Grammar** of `SSH_ORIGINAL_COMMAND` (one parser in `hub.rs`): `^sync [0-9a-f]{16}$`, `^join [0-9a-f]{16}$` or
+  `^roster [0-9a-f]{16}$`; `--invite X` accepts only `join X`; `roster` is accepted only on a `--device` key line (a member or a
+  registered recovery key), never on an invite key.
+- **Roster fetch.** `roster <hex16>` answers with `Roster { ops: [{c, s}], more }` frames (the signed ops of the roster domain, 100 per
+  frame, `more` false on the last) or one `Bye { reason }`, then closes. There is no `Hello` and no auth frame: a machine with an empty
+  roster cannot authenticate the Hub in a sync round, so this door exists for that machine alone. The client trusts nothing in the
+  answer: it accepts the chain only if it contains the `TeamCreate` whose hash equals the genesis hash it was given out of band (the
+  recovery card) and every op verifies from that genesis. The frames carry no space content. Known residual: a Hub can serve a valid
+  older prefix of the chain; the rollback warning of the next round (4o-b) detects it.
+- **sshd:** `AuthorizedKeysFile none`, `AuthorizedKeysCommand /usr/local/bin/sshub-team-authkeys %u`, `AuthorizedKeysCommandUser hub`,
+  `AuthenticationMethods publickey`, `MaxStartups 30:30:100`, `LoginGraceTime 20`, `MaxAuthTries 2`, `AllowUsers hub`, no forwarding.
+- **Container:** ARGs `CARGO_PROFILE` (default `release`) and `CARGO_FEATURES` (default empty); `EXPOSE 2222`; the entrypoint creates the host key and
+  never an `authorized_keys`.
+- **Strings:** invite link `sshub-invite:1:<b64url>` = `{"hub":"host:port","hub_fp":hex64,"hub_device":hex16,"genesis":hex64,"team":hex16,"approver":
+  "any"|hex16,"invite":hex16,"ssh_seed":hex64}`; claim `sshub-claim:1:<b64url>` = `{"hub":"host:port","hub_fp":hex64,"hub_device":hex16,"ssh_seed":
+  hex64,"code":hex64}`. `hub_fp` is the SHA-256 of the SSH host key blob (hex, what `ssh-keygen -lf` prints).
+- **Goodbye stub:** a removed device's key is rendered as a `team-goodbye` line that prints the fixed text from `goodbye/<device>.txt` and exits.
+
+### 4r. Client surface
+
+Headless verbs (resolved before the profile is opened), `--json` on each; exit 0 ok, 1 refusal or failure, 2 usage. Refusals read
+`Can't <action>: <reason>. <who can change it>. <the one command>.` on stderr; internal words are banned by a lint. Verbs: `team create`, `invite`,
+`approve`, `join`, `add-device`, `recovery new|use|replace`, `status`, `list`, `members`, `role`, `remove`, `leave`, `forget`, `owner-transfer`, `policy`,
+`space create|copy`, `publish`, `unpublish`, `review`, `export-roster`, `hub-rekey`, `sync-now [--team T]`; Hub processes `team-hub init|backup|restore`,
+`team-serve`, `team-goodbye`, `team-claim-serve`. `team status` verdicts: `Up to date`, `Hub unreachable since <time>: nothing to do, you can keep
+working`, `You were removed from <team> by <admin> on <date>: run sshub team forget <team>`, `Update needed: sshub <version>: <command>`; JSON verdict
+`up_to_date|hub_unreachable|removed|update_needed`. Stage 1 spaces are hosts only (`creds: none`); a request for saved passwords is refused with a
+plain-words message.
+
+### 4s. e2e hooks
+
+Only with `--features e2e-hooks` (never in a release build):
+
+- `SSHUB_E2E_CLOCK_OFFSET_SECS`: added by `store::now_ts`.
+- `SSHUB_E2E_TEAM_FORMAT`: overrides `TEAM_FORMAT`.
+- `SSHUB_E2E_RENDER_DELAY_MS` and `SSHUB_E2E_CRASH_AFTER_COMMIT=render`: Hub side, a slow round and a crash between the DB commit and the render. They
+  are read from `<profile root>/team-hub/e2e-hooks.env` (`KEY=VALUE`, only `SSHUB_E2E_*` keys) at the start of every Hub forced command, never through
+  sshd.
+- **Forger** (feature `team-test-forger`; absent from `--help`; `sshub team-forge` otherwise answers `sshub: unknown command`):
+  `team-forge key --team <hex16> --out FILE` (writes the team device key as a 0600 file), `team-forge sign SPEC.json [--out FILE] [--ingest]`,
+  `team-forge ingest-op FILE --team <hex16> --domain <hex16>`. SPEC: `{"signer":{"team"}|{"file"},"domain","seq","lamport","prev","epoch","ts","tip","db",
+  "body"}`; `null` seq, lamport, prev and ts take the chain tip plus one, max lamport plus one, the tip hash and `store::now_ts()`; explicit values are
+  signed as given even when invalid (backdated lamport, op above a cut, wrong domain, equivocation). `sign` prints `{canonical,signature,op_hash,device,
+  seq}`; `ingest-op` goes through the ordinary `sync_ingest` and `team_settle` and prints `{"outcome","state","reason"}`, exit 0 for any outcome.

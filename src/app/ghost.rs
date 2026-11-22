@@ -13,7 +13,10 @@ use crate::suggestions::{LocalSuggestions, SuggestionContext, SuggestionProvider
 
 /// Cached per-host persisted history for the ghost context:
 /// `((host id, opt-in flag, per-host limit), rows)`. `None` is cold.
-pub(crate) type GhostHostCache = Option<((Option<i64>, bool, usize), Vec<HistoryEntry>)>;
+pub(crate) type GhostHostCache = Option<(
+    (Option<crate::credentials::PersonalHostId>, bool, usize),
+    Vec<HistoryEntry>,
+)>;
 
 /// Minimum typed characters before a ghost may appear. A single character
 /// matches nearly everything and the ghost would only add noise.
@@ -69,7 +72,10 @@ impl App {
         if cold {
             let rows = if enabled {
                 match host_id {
-                    Some(id) => self.store.command_history(id, limit).unwrap_or_default(),
+                    Some(id) => self
+                        .store
+                        .command_history(id.row_id(), limit)
+                        .unwrap_or_default(),
                     None => Vec::new(),
                 }
             } else {

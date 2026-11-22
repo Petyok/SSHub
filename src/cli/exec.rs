@@ -17,10 +17,14 @@ use serde::Serialize;
 use crate::app::{
     prepare_cli_connect_argv, resolve_pending_secret, resolved_session_argv, session_argv_for_entry,
 };
-use crate::cli::context::CliContext;
+use crate::cli::context::{qualified_name, CliContext, HostTarget};
+use crate::cli::host::unresolved_text;
 use crate::cli::parse::{self, OutputFormat};
 use crate::session::askpass::AskpassSecret;
 use crate::session_transport::SessionTransport;
+use crate::team::connect::{self, Decision};
+use crate::team::view::SharedHost;
+use crate::team::words;
 
 /// What `timeout(1)` exits with when it kills the child; mirrored so a script
 /// can treat `sshub exec --timeout` the same way it treats `timeout`.
@@ -88,71 +92,116 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         parse::usage("exec requires a command: sshub exec <host> -- <command>");
     }
 
-    let entry = ctx.host_by_name(&name)?.clone();
-    let resolved = match entry.managed() {
-        Some(m) => Some(ctx.store.resolve_connection(m)?),
-        None => None,
-    };
-    let effective_transport = resolved
-        .as_ref()
-        .map(|r| r.transport)
-        .unwrap_or_else(|| entry.session_transport());
-    // mosh has no one-shot command mode: `mosh host -- cmd` opens an interactive
-    // session anyway, which for a script means a hang, not an error.
-    if matches!(effective_transport, SessionTransport::Mosh) {
-        anyhow::bail!(
-            "host '{name}' uses the mosh transport, which cannot run a one-shot command — \
-             use `sshub connect {name}`, or switch the host to the ssh transport"
-        );
+    let target = ctx.resolve_host(&name, false);
+    if let Some(text) = unresolved_text("exec", &target, &name) {
+        eprintln!("{text}");
+        return Ok(1);
     }
-
-    let host_name = entry.name().to_string();
-    let effective_identity = resolved.as_ref().and_then(|r| r.identity.as_ref());
-    ctx.ensure_unlocked_for(
-        &host_name,
-        entry.managed(),
-        effective_identity,
-        resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
-    )?;
-    let (pending_secret, credential_diag) =
-        resolve_pending_secret(&entry, effective_identity, ctx.password_store());
-    if verbose {
-        eprintln!("sshub: {credential_diag}");
-    }
-    // The jump hosts' own stored passwords: a hop that asks is answered with
-    // its own, never with the destination's.
-    let hops = crate::app::hop_secrets(
-        &ctx.store,
-        &ctx.hosts,
-        ctx.password_store(),
-        resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
-    );
-    let base_argv = match (entry.managed(), resolved.as_ref()) {
-        (Some(m), Some(r)) => resolved_session_argv(m, r),
-        _ => session_argv_for_entry(&entry),
-    };
-    let argv = exec_argv(
-        prepare_cli_connect_argv(base_argv, pending_secret.is_some(), verbose),
-        entry.ssh_host().remote_command.as_deref(),
-        &command,
-        tty,
-        // BatchMode also switches off the askpass helper, so it can only go in
-        // when there is no staged secret to hand over. Without a secret exec
-        // must never sit on a prompt: ssh reads those from /dev/tty, so
-        // redirecting stdin does not save a script from hanging forever.
-        pending_secret.is_none() && hops.is_empty(),
-    );
-
-    let mut askpass_guard = None;
-    let mut extra_env: Vec<(String, String)> = Vec::new();
-    if pending_secret.is_some() || !hops.is_empty() {
-        if let Ok(exe) = crate::session::askpass::helper_exe() {
-            if let Ok(guard) = AskpassSecret::staged(pending_secret.as_ref(), &hops) {
-                extra_env = guard.env(&exe);
-                askpass_guard = Some(guard);
+    let (argv, extra_env, askpass_guard, host_name, username) = match target {
+        HostTarget::Shared(h) => {
+            // No secret store, no askpass, no personal row: only `team::connect`.
+            if let Err(text) = exec_gate(&name, &h) {
+                eprintln!("{text}");
+                return Ok(1);
             }
+            let argv = exec_argv(
+                connect::argv(&h),
+                h.fields.remote_command.as_deref(),
+                &command,
+                tty,
+                true,
+            );
+            (
+                argv,
+                Vec::new(),
+                None::<AskpassSecret>,
+                qualified_name(&h),
+                h.fields.username.clone(),
+            )
         }
-    }
+        other => {
+            let entry = match other {
+                HostTarget::Personal(entry) => entry.clone(),
+                _ => ctx.host_by_name(&name)?.clone(),
+            };
+            let resolved = match entry.managed() {
+                Some(m) => Some(ctx.store.resolve_connection(m)?),
+                None => None,
+            };
+            let effective_transport = resolved
+                .as_ref()
+                .map(|r| r.transport)
+                .unwrap_or_else(|| entry.session_transport());
+            // mosh has no one-shot command mode: `mosh host -- cmd` opens an interactive
+            // session anyway, which for a script means a hang, not an error.
+            if matches!(effective_transport, SessionTransport::Mosh) {
+                anyhow::bail!(
+                    "host '{name}' uses the mosh transport, which cannot run a one-shot command — \
+                     use `sshub connect {name}`, or switch the host to the ssh transport"
+                );
+            }
+
+            let host_name = entry.name().to_string();
+            let effective_identity = resolved.as_ref().and_then(|r| r.identity.as_ref());
+            ctx.ensure_unlocked_for(
+                &host_name,
+                entry.managed(),
+                effective_identity,
+                resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+            )?;
+            let (pending_secret, credential_diag) =
+                resolve_pending_secret(&entry, effective_identity, ctx.password_store());
+            if verbose {
+                eprintln!("sshub: {credential_diag}");
+            }
+            // The jump hosts' own stored passwords: a hop that asks is answered with
+            // its own, never with the destination's.
+            let hops = crate::app::hop_secrets(
+                &ctx.store,
+                &ctx.hosts,
+                ctx.password_store(),
+                resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+            );
+            let base_argv = match (entry.managed(), resolved.as_ref()) {
+                (Some(m), Some(r)) => resolved_session_argv(m, r),
+                _ => session_argv_for_entry(&entry),
+            };
+            let argv = exec_argv(
+                prepare_cli_connect_argv(base_argv, pending_secret.is_some(), verbose),
+                entry.ssh_host().remote_command.as_deref(),
+                &command,
+                tty,
+                // BatchMode also switches off the askpass helper, so it can only go in
+                // when there is no staged secret to hand over. Without a secret exec
+                // must never sit on a prompt: ssh reads those from /dev/tty, so
+                // redirecting stdin does not save a script from hanging forever.
+                pending_secret.is_none() && hops.is_empty(),
+            );
+
+            let mut askpass_guard = None;
+            let mut extra_env: Vec<(String, String)> = Vec::new();
+            if pending_secret.is_some() || !hops.is_empty() {
+                if let Ok(exe) = crate::session::askpass::helper_exe() {
+                    if let Ok(guard) = AskpassSecret::staged(pending_secret.as_ref(), &hops) {
+                        extra_env = guard.env(&exe);
+                        askpass_guard = Some(guard);
+                    }
+                }
+            }
+            // Legacy ssh_config hosts have no managed record, so fall back to the
+            // resolved SshHost rather than logging username=None.
+            let ssh = entry.ssh_host();
+            let username = entry
+                .managed()
+                .and_then(|m| {
+                    m.username
+                        .clone()
+                        .or_else(|| m.identity.as_ref().and_then(|i| i.username.clone()))
+                })
+                .or(ssh.user);
+            (argv, extra_env, askpass_guard, host_name, username)
+        }
+    };
 
     let json = matches!(fmt, OutputFormat::Json);
     let program = argv.first().context("empty exec argv")?;
@@ -177,18 +226,6 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     if timeout.is_some() {
         spawn_group(&mut cmd);
     }
-
-    // Legacy ssh_config hosts have no managed record, so fall back to the
-    // resolved SshHost rather than logging username=None.
-    let ssh = entry.ssh_host();
-    let username = entry
-        .managed()
-        .and_then(|m| {
-            m.username
-                .clone()
-                .or_else(|| m.identity.as_ref().and_then(|i| i.username.clone()))
-        })
-        .or(ssh.user);
 
     let started = Instant::now();
     let mut child = match cmd.spawn() {
@@ -271,6 +308,42 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
 
     drop(askpass_guard);
     Ok(exit_code)
+}
+
+/// A shared host runs a command only by its qualified name and only when
+/// `team::connect` would send without asking: exec never prompts.
+pub(crate) fn exec_gate(typed: &str, h: &SharedHost) -> Result<(), String> {
+    let q = qualified_name(h);
+    if !typed.contains('/') {
+        let tail = format!("Use {q}.");
+        return Err(words::cant(
+            &format!("run on {typed}"),
+            "team servers are addressed as <space>/<name>",
+            &[tail.as_str()],
+        ));
+    }
+    let action = format!("run on {q}");
+    let open = format!("Open it once in a terminal with sshub connect {q}.");
+    if h.fields.transport.as_deref() == Some("mosh") {
+        return Err(words::cant(
+            &action,
+            "it uses the mosh transport, which cannot run a one-shot command",
+            &[open.as_str()],
+        ));
+    }
+    match connect::decide(h) {
+        Decision::Send => Ok(()),
+        Decision::PromptFirstUse(_) => Err(words::cant(
+            &action,
+            "it has no saved fingerprint yet",
+            &[open.as_str()],
+        )),
+        Decision::PromptBinding(_) => Err(words::cant(
+            &action,
+            "the team changed where it points and needs your confirmation",
+            &[open.as_str()],
+        )),
+    }
 }
 
 /// Split argv at the first `--`: everything before it is ours, everything after

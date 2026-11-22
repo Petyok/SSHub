@@ -591,6 +591,9 @@ fn version_unknown_peer_and_impersonation_are_refused() {
                 nonce: [1; 32],
                 eph: [2; 32],
                 checkpoint: None,
+                domain: None,
+                team_format: None,
+                domain_min_format: None,
             };
             let r = s
                 .send(&SyncMsg::Hello(hello))
@@ -619,6 +622,9 @@ fn version_unknown_peer_and_impersonation_are_refused() {
             nonce: [1; 32],
             eph: [2; 32],
             checkpoint: None,
+            domain: None,
+            team_format: None,
+            domain_min_format: None,
         };
         let _ = s.send(&SyncMsg::Hello(hello));
         let msg = s.tr.labelled("auth", CLIENT);
@@ -1824,4 +1830,620 @@ fn rv3_two_unpromoted_mirrors_sign_for_a_device_that_was_away() {
         !adopted && evil.is_none(),
         "adopted={adopted}; evil host applied without review={evil:?}"
     );
+}
+
+/// Team Hub F0: the three new `Hello` fields are skipped when absent, so a personal Hello (which the
+/// auth transcript absorbs) is byte-identical to the one built at 238183c; a team Hello adds them after
+/// `checkpoint`, and a Hello from an older build (no such keys) still parses.
+#[test]
+fn hello_personal_json_unchanged() {
+    let mut h = Hello {
+        proto: 1,
+        min_proto: 1,
+        device_id: "0011223344556677".into(),
+        nonce: [1; 32],
+        eph: [2; 32],
+        checkpoint: None,
+        domain: None,
+        team_format: None,
+        domain_min_format: None,
+    };
+    let golden = format!(
+        "{{\"proto\":1,\"min_proto\":1,\"device_id\":\"0011223344556677\",\"nonce\":\"{}\",\"eph\":\"{}\",\"checkpoint\":null}}",
+        "01".repeat(32),
+        "02".repeat(32)
+    );
+    assert_eq!(serde_json::to_string(&h).unwrap(), golden);
+    let frame = serde_json::to_value(SyncMsg::Hello(h.clone())).unwrap();
+    let o = frame.as_object().unwrap();
+    assert!(
+        !o.contains_key("domain")
+            && !o.contains_key("team_format")
+            && !o.contains_key("domain_min_format")
+    );
+    assert_eq!(serde_json::from_str::<Hello>(&golden).unwrap(), h);
+
+    h.domain = Some("aabbccddeeff0011".into());
+    h.team_format = Some(1);
+    h.domain_min_format = Some(1);
+    let team = serde_json::to_string(&h).unwrap();
+    assert!(team.ends_with(
+        ",\"checkpoint\":null,\"domain\":\"aabbccddeeff0011\",\"team_format\":1,\"domain_min_format\":1}"
+    ));
+    assert_eq!(serde_json::from_str::<Hello>(&team).unwrap(), h);
+}
+
+/// Plan 3.15 item 3: `TeamSeen.formats` is skipped when empty and round-trips when set.
+#[test]
+fn team_seen_formats_skipped_when_empty() {
+    let empty = SyncMsg::TeamSeen {
+        records: vec![],
+        formats: vec![],
+    };
+    assert_eq!(
+        serde_json::to_string(&empty).unwrap(),
+        "{\"t\":\"team_seen\",\"records\":[]}"
+    );
+    let full = SyncMsg::TeamSeen {
+        records: vec![],
+        formats: vec![DeviceFormat {
+            device: "0011223344556677".into(),
+            format: 1,
+            at: 5,
+        }],
+    };
+    let s = serde_json::to_string(&full).unwrap();
+    assert!(s.ends_with("\"formats\":[{\"device\":\"0011223344556677\",\"format\":1,\"at\":5}]}"));
+    assert_eq!(serde_json::from_str::<SyncMsg>(&s).unwrap(), full);
+    assert_eq!(
+        serde_json::from_str::<SyncMsg>("{\"t\":\"team_seen\",\"records\":[]}").unwrap(),
+        empty
+    );
+}
+
+// ---------------------------------------------------------------- team rounds (P2)
+
+use std::cell::Cell;
+use std::sync::Mutex;
+
+thread_local! {
+    /// Calls of `ring_epilogue` on this thread: a team round must not make one.
+    pub(crate) static EPILOGUES: Cell<usize> = const { Cell::new(0) };
+}
+
+const TEAM: DomainId = DomainId([0x42; 8]);
+
+fn team_dev_ring() -> Vec<Dev> {
+    let d = ring(2);
+    for x in &d {
+        set_domain(x, TEAM);
+    }
+    d
+}
+
+fn set_domain(d: &Dev, dom: DomainId) {
+    d.store
+        .with_conn(|c| {
+            crate::team::migrate_team::migrate_team(c)?;
+            for (k, v) in [("domain", dom.hex()), ("domain_kind", "share".into())] {
+                c.execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![k, v.as_bytes()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[derive(Default)]
+struct Sink {
+    offer: Vec<WireSeen>,
+    formats: Vec<DeviceFormat>,
+    accepted: Mutex<Vec<(DeviceId, usize)>>,
+    spoke: Mutex<Vec<(DeviceId, u16)>>,
+}
+
+impl SeenSink for Sink {
+    fn offer(&self) -> Vec<WireSeen> {
+        self.offer.clone()
+    }
+    fn accept(&self, from: &DeviceId, records: Vec<WireSeen>) {
+        self.accepted
+            .lock()
+            .unwrap()
+            .push((from.clone(), records.len()));
+    }
+    fn formats(&self, _asker: &DeviceId) -> Vec<DeviceFormat> {
+        self.formats.clone()
+    }
+    fn record_format(&self, device: &DeviceId, format: u16) {
+        self.spoke.lock().unwrap().push((device.clone(), format));
+    }
+}
+
+fn seen_rec(d: &Dev) -> WireSeen {
+    WireSeen {
+        device: d.did.clone(),
+        counter: 1,
+        ts: 5,
+        heads: vec![],
+        sig: [7; 64],
+    }
+}
+
+fn rd<'a>(id: DomainId, fmt: u16, min: u16, seen: Option<&'a dyn SeenSink>) -> RoundDomain<'a> {
+    RoundDomain {
+        id,
+        kind: DomainKind::Share,
+        team_format: fmt,
+        min_format: min,
+        seen,
+        accept_revoked_peer: None,
+    }
+}
+
+/// One team round over a pipe pair. The server's domain is built on its thread (a sink need not be `Sync`).
+fn team_round(
+    c: &Dev,
+    cdom: &RoundDomain<'_>,
+    s: &Dev,
+    sdom: impl FnOnce() -> RoundDomain<'static> + Send,
+) -> Pair {
+    let (mut cl, mut sl) = pipe_pair();
+    std::thread::scope(|sc| {
+        let h = sc.spawn(move || {
+            let d = sdom();
+            run_sync_serve_in(&s.store, &s.id, &mut sl, &d)
+        });
+        let r = run_round_in(&mut cl, &c.store, &c.id, &s.did, cdom);
+        drop(cl);
+        (r, h.join().unwrap())
+    })
+}
+
+fn team_err(r: &Result<RoundSummary>) -> Option<TeamRoundError> {
+    r.as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<TeamRoundError>().copied())
+}
+
+#[test]
+fn round_team_hello_missing_domain_refused() {
+    let d = team_dev_ring();
+    // A personal client against a team server.
+    let (cl, mut sl) = pipe_pair();
+    let (c, s) = (&d[0], &d[1]);
+    let (cr, sr) = {
+        let mut cl = cl;
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_sync_serve_in(&s.store, &s.id, &mut sl, &rd(TEAM, 1, 1, None)));
+            let r = run_round(&mut cl, &c.store, &c.id, &s.did);
+            drop(cl);
+            (r, h.join().unwrap())
+        })
+    };
+    assert_eq!(team_err(&sr), Some(TeamRoundError::NoDomain), "{sr:?}");
+    assert!(cr.is_err());
+    // A team client against a personal server: refused as a mismatch, and nothing moved.
+    let (mut cl, mut sl) = pipe_pair();
+    let (cr, sr) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| run_sync_serve(&s.store, &s.id, &mut sl));
+        let r = run_round_in(&mut cl, &c.store, &c.id, &s.did, &rd(TEAM, 1, 1, None));
+        drop(cl);
+        (r, h.join().unwrap())
+    });
+    assert_eq!(
+        team_err(&sr),
+        Some(TeamRoundError::DomainMismatch),
+        "{sr:?}"
+    );
+    assert!(cr.is_err());
+}
+
+#[test]
+fn round_team_domain_swap_breaks_auth() {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let (cl, mut sl) = pipe_pair();
+    // The wire rewrites the domain of the client's Hello.
+    let mut cl = cl.with_hook(|v| {
+        if v["t"] == "hello" {
+            v["domain"] = json!(DomainId([9; 8]).hex());
+        }
+        true
+    });
+    let (cr, sr) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| run_sync_serve_in(&s.store, &s.id, &mut sl, &rd(TEAM, 1, 1, None)));
+        let r = run_round_in(&mut cl, &c.store, &c.id, &s.did, &rd(TEAM, 1, 1, None));
+        drop(cl);
+        (r, h.join().unwrap())
+    });
+    assert_eq!(
+        team_err(&sr),
+        Some(TeamRoundError::DomainMismatch),
+        "{sr:?}"
+    );
+    assert!(cr.is_err());
+    // The same rewrite on a database of another domain than the round names is refused before any frame.
+    let other = Dev::new();
+    set_domain(&other, DomainId([9; 8]));
+    let (mut cl, _sl) = pipe_pair();
+    let r = run_round_in(
+        &mut cl,
+        &other.store,
+        &other.id,
+        &s.did,
+        &rd(TEAM, 1, 1, None),
+    );
+    assert_eq!(team_err(&r), Some(TeamRoundError::DomainMismatch));
+}
+
+#[test]
+fn round_format_below_min_refused_after_auth() {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let sink = Sink::default();
+    let (mut cl, mut sl) = pipe_pair();
+    let sent = sl.counter();
+    let (cr, sr) = std::thread::scope(|sc| {
+        let h =
+            sc.spawn(|| run_sync_serve_in(&s.store, &s.id, &mut sl, &rd(TEAM, 2, 2, Some(&sink))));
+        let r = run_round_in(&mut cl, &c.store, &c.id, &s.did, &rd(TEAM, 1, 1, None));
+        drop(cl);
+        (r, h.join().unwrap())
+    });
+    assert_eq!(
+        team_err(&sr),
+        Some(TeamRoundError::FormatTooOld { min: 2 }),
+        "{sr:?}"
+    );
+    assert_eq!(
+        team_err(&cr),
+        Some(TeamRoundError::FormatTooOld { min: 2 }),
+        "{cr:?}"
+    );
+    // Hello, Auth, then the Bye: the refusal came after Auth, and the Hub learned the format spoken.
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    assert_eq!(*sink.spoke.lock().unwrap(), vec![(c.did.clone(), 1)]);
+    // At the minimum the same pair works.
+    let (cr, sr) = team_round(c, &rd(TEAM, 2, 1, None), s, || rd(TEAM, 2, 2, None));
+    ok((cr, sr));
+}
+
+fn every_frame() -> Vec<(SyncMsg, bool)> {
+    use crate::sync::enroll::{Confirm, EnrollHello, Reveal};
+    let dev = || "0011223344556677".to_string();
+    vec![
+        (
+            SyncMsg::Hello(Hello {
+                proto: 1,
+                min_proto: 1,
+                device_id: dev(),
+                nonce: [0; 32],
+                eph: [0; 32],
+                checkpoint: None,
+                domain: None,
+                team_format: None,
+                domain_min_format: None,
+            }),
+            true,
+        ),
+        (SyncMsg::Auth { sig: [0; 64] }, true),
+        (
+            SyncMsg::Prove {
+                epoch: None,
+                mac: [0; 32],
+            },
+            true,
+        ),
+        (SyncMsg::Heads(HeadsMsg::default()), true),
+        (
+            SyncMsg::WantTail {
+                device_id: dev(),
+                after_seq: 0,
+            },
+            true,
+        ),
+        (
+            SyncMsg::Tail {
+                device_id: dev(),
+                ops: vec![],
+            },
+            true,
+        ),
+        (
+            SyncMsg::Pruned {
+                device_id: dev(),
+                floor_seq: 1,
+            },
+            false,
+        ),
+        (
+            SyncMsg::WantCheckpoint {
+                hash: [0; 32],
+                offset: 0,
+            },
+            false,
+        ),
+        (
+            SyncMsg::CheckpointChunk {
+                hash: [0; 32],
+                offset: 0,
+                total: 0,
+                data: vec![],
+            },
+            false,
+        ),
+        (
+            SyncMsg::ShareRequest {
+                host_uid: [0; 16],
+                request_id: 1,
+                eph: [0; 32],
+                epoch: 1,
+            },
+            false,
+        ),
+        (
+            SyncMsg::ShareGranted {
+                request_id: 1,
+                sealed: vec![],
+            },
+            false,
+        ),
+        (
+            SyncMsg::ShareDeferred {
+                request_id: 1,
+                reason: "r".into(),
+            },
+            false,
+        ),
+        (SyncMsg::EndWants, true),
+        (SyncMsg::Finish { mac: [0; 32] }, true),
+        (SyncMsg::Ack { mac: [0; 32] }, true),
+        (
+            SyncMsg::EnrollHello(EnrollHello {
+                ring: None,
+                screen: false,
+            }),
+            false,
+        ),
+        (SyncMsg::EnrollCommit { commit: [0; 32] }, false),
+        (
+            SyncMsg::EnrollReveal(Reveal {
+                ed25519_pub: [0; 32],
+                x25519_pub: [0; 32],
+                mlkem_pub: vec![],
+                eph: [0; 32],
+                nonce: [0; 32],
+                name: "n".into(),
+                attended: false,
+            }),
+            false,
+        ),
+        (
+            SyncMsg::EnrollConfirm(Confirm {
+                ok: true,
+                screen: false,
+                sig: [0; 64],
+            }),
+            false,
+        ),
+        (
+            SyncMsg::EnrollAnchor {
+                offset: 0,
+                total: 0,
+                data: vec![],
+            },
+            false,
+        ),
+        (SyncMsg::EnrollAnchorDone { hash: [0; 32] }, false),
+        (SyncMsg::Bye { reason: "x".into() }, true),
+        (
+            SyncMsg::TeamSeen {
+                records: vec![],
+                formats: vec![],
+            },
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn round_team_frames_allow_list_is_exhaustive() {
+    let frames = every_frame();
+    let names: std::collections::BTreeSet<_> = frames.iter().map(|(m, _)| m.name()).collect();
+    assert_eq!(frames.len(), 23);
+    assert_eq!(names.len(), 23, "one sample per SyncMsg variant");
+    for (m, want) in &frames {
+        assert_eq!(team_frame_allowed(m), *want, "{}", m.name());
+    }
+    // On the wire: a refused frame in a team round ends it with NotAllowed.
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let (mut cl, mut sl) = pipe_pair();
+    let dom = rd(TEAM, 1, 1, None);
+    let sr = std::thread::scope(|sc| {
+        let h = sc.spawn(|| run_sync_serve_in(&s.store, &s.id, &mut sl, &rd(TEAM, 1, 1, None)));
+        let mut sess = Session::new(&mut cl, true).in_domain(Some(&dom));
+        let _ = handshake(&mut sess, &c.store, &c.id, Some(&s.did), &mut None);
+        let _ = sess.send(&SyncMsg::WantCheckpoint {
+            hash: [1; 32],
+            offset: 0,
+        });
+        drop(sess);
+        drop(cl);
+        h.join().unwrap()
+    });
+    assert_eq!(team_err(&sr), Some(TeamRoundError::NotAllowed), "{sr:?}");
+}
+
+#[test]
+fn round_team_skips_screen_and_driver() {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let before = EPILOGUES.with(Cell::get);
+    let (cr, sr) = team_round(c, &rd(TEAM, 1, 1, None), s, || rd(TEAM, 1, 1, None));
+    ok((cr, sr));
+    assert_eq!(
+        EPILOGUES.with(Cell::get),
+        before,
+        "a team round never runs the ring epilogue"
+    );
+    // The personal round does, once.
+    let p = ring(2);
+    ok(round(&p[0], &p[1]));
+    assert_eq!(EPILOGUES.with(Cell::get), before + 1);
+}
+
+fn set_status(on: &Dev, of: &Dev, status: &str) {
+    on.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE sync_devices SET status = ?2 WHERE device_id = ?1",
+                rusqlite::params![of.did, status],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A team round where one side holds the other's row with `status`; `pick` names the exception on that side.
+/// `server_judges`: the Hub (server) holds the client's row as `status` instead of the client holding the server's.
+fn round_vs_status(
+    status: &str,
+    server_judges: bool,
+    pick: impl FnOnce(&Dev) -> Option<DeviceId>,
+) -> Result<RoundSummary> {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let mut cdom = rd(TEAM, 1, 1, None);
+    if server_judges {
+        set_status(s, c, status);
+        let accept = pick(c);
+        let r = team_round(c, &cdom, s, move || {
+            let mut sd = rd(TEAM, 1, 1, None);
+            sd.accept_revoked_peer = accept;
+            sd
+        });
+        r.1
+    } else {
+        set_status(c, s, status);
+        cdom.accept_revoked_peer = pick(s);
+        team_round(c, &cdom, s, || rd(TEAM, 1, 1, None)).0
+    }
+}
+
+#[test]
+fn round_team_accept_revoked_peer_only_for_the_named_revoked_peer() {
+    let other = Dev::new().did;
+    for server in [false, true] {
+        let side = if server { "server" } else { "client" };
+        assert!(
+            round_vs_status("revoked", server, |_| None).is_err(),
+            "{side}: no exception"
+        );
+        assert!(
+            round_vs_status("revoked", server, |p| Some(p.did.clone())).is_ok(),
+            "{side}: the named revoked peer passes"
+        );
+        assert!(
+            round_vs_status("revoked", server, |_| Some(other.clone())).is_err(),
+            "{side}: another id named"
+        );
+        assert!(
+            round_vs_status("compromised", server, |p| Some(p.did.clone())).is_err(),
+            "{side}: a compromised peer never passes"
+        );
+    }
+}
+
+#[test]
+fn round_team_no_pair_state() {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    s.append_host();
+    for _ in 0..2 {
+        let (cs, ss) = ok(team_round(c, &rd(TEAM, 1, 1, None), s, || {
+            rd(TEAM, 1, 1, None)
+        }));
+        assert!(!cs.epoch_advanced && !ss.epoch_advanced);
+        assert!(
+            c.pair(s).is_none() && s.pair(c).is_none(),
+            "no sync_pair row in a team DB"
+        );
+        // The Hub's heads reach the client for the rollback warning.
+        assert!(
+            cs.peer_heads
+                .iter()
+                .any(|(dev, seq, _)| *dev == s.did && *seq == 1),
+            "{:?}",
+            cs.peer_heads
+        );
+    }
+    // The Hub DB is replaced (restore): the same identity on a fresh database; the member needs no action.
+    let fresh = Dev::with(s.id.clone());
+    fresh.trust(c);
+    fresh
+        .store
+        .sync_register_device(
+            &s.id.public(),
+            "self",
+            DeviceRole::Holder,
+            Attendance::Attended,
+            DeviceKind::Terminal,
+            VerifiedBy::Sas,
+        )
+        .unwrap();
+    set_domain(&fresh, TEAM);
+    ok(team_round(c, &rd(TEAM, 1, 1, None), &fresh, || {
+        rd(TEAM, 1, 1, None)
+    }));
+    assert!(c.pair(&fresh).is_none() && fresh.pair(c).is_none());
+}
+
+#[test]
+fn round_team_seen_records_and_formats_flow_to_the_right_side() {
+    let d = team_dev_ring();
+    let (c, s) = (&d[0], &d[1]);
+    let csink = Sink {
+        offer: vec![seen_rec(c)],
+        ..Default::default()
+    };
+    let fmt = DeviceFormat {
+        device: c.did.clone(),
+        format: 1,
+        at: 9,
+    };
+    let ssink = Sink {
+        offer: vec![seen_rec(s), seen_rec(s)],
+        formats: vec![fmt.clone()],
+        ..Default::default()
+    };
+    let (cr, sr) = {
+        let (mut cl, mut sl) = pipe_pair();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                run_sync_serve_in(&s.store, &s.id, &mut sl, &rd(TEAM, 1, 1, Some(&ssink)))
+            });
+            let r = run_round_in(
+                &mut cl,
+                &c.store,
+                &c.id,
+                &s.did,
+                &rd(TEAM, 1, 1, Some(&csink)),
+            );
+            drop(cl);
+            (r, h.join().unwrap())
+        })
+    };
+    let (cs, _ss) = ok((cr, sr));
+    assert_eq!(*ssink.accepted.lock().unwrap(), vec![(c.did.clone(), 1)]);
+    assert_eq!(*csink.accepted.lock().unwrap(), vec![(s.did.clone(), 2)]);
+    assert_eq!(cs.formats, vec![fmt], "the Hub's formats reach the client");
+    // Without a sink both sides still exchange one empty TeamSeen and the formats stay empty.
+    let (cs, _) = ok(team_round(c, &rd(TEAM, 1, 1, None), s, || {
+        rd(TEAM, 1, 1, None)
+    }));
+    assert!(cs.formats.is_empty());
 }

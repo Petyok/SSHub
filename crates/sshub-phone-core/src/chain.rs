@@ -74,6 +74,7 @@ pub fn append(
         prev_hash: last.map_or([0; 32], |e| e.hash32()),
         timestamp: now,
         epoch,
+        domain: None,
         alg: ALG_CURRENT,
         body,
         signature: [0; 64],

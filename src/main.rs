@@ -71,6 +71,16 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    // Team verbs and the Hub's forced-command entry points (`team-serve` owns
+    // stdout for frames): headless, before the TUI and `CliContext`.
+    if let Some(cmd) = args
+        .first()
+        .filter(|c| sshub::cli::team_cmd::is_team_command(c))
+    {
+        let code = sshub::cli::team_cmd::run(cmd, &args[1..], || resolve_cli_profile(&startup))?;
+        std::process::exit(code);
+    }
+
     if let Some(cmd) = args.first() {
         if sshub::cli::is_subcommand(cmd) {
             let code = run_cli(&startup, &args)?;
@@ -252,7 +262,7 @@ THEMES (headless; no database):
 
 HOST SYNC (headless; encrypted peer-to-peer over ssh):
     sshub sync-join <host>                   Join the ring of the device at <host>
-    sshub sync-now [<device>] [--format plain|json]   Sync with ring devices
+    sshub sync-now [<device>] [--team <id|name>] [--format plain|json]   Sync with ring devices or a team
     sshub sync-status [--format plain|json]  Ring devices, pending changes, credential mode
     sshub sync-review [--approve <id> | --reject <id>] [--format plain|json]   Review pending changes
     sshub sync-revoke <device> | sync-role <device> holder|mirror | sync-approve <op-id>

@@ -249,7 +249,7 @@ fn migrating_writes_replicated_credentials_and_remove_local_deletes_the_copies()
     let mut new = crate::store::NewHost::launcher("web", "web.example");
     new.has_password = true;
     let host = r[0].store.create_host(&new).unwrap().id;
-    let key = crate::credentials::host_key(host);
+    let key = crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(host));
     let cheap = Argon2Profile {
         mem_kib: 8,
         iters: 1,

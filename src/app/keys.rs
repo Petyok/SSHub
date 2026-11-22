@@ -1306,7 +1306,10 @@ impl App {
                         DeleteHostOutcome::Deleted => {
                             let credential_cleanup = self
                                 .password_store
-                                .delete(&crate::credentials::host_key(id))
+                                // personal-only: keyring entry of a personal row
+                                .delete(&crate::credentials::host_key(
+                                    crate::credentials::PersonalHostId::from_row(id),
+                                ))
                                 .err();
                             self.host_notice = Some(format!("Host '{name}' deleted"));
                             if let Some(err) = credential_cleanup {
@@ -1328,7 +1331,10 @@ impl App {
                         crate::store::DeleteIdentityOutcome::Deleted => {
                             let credential_cleanup = self
                                 .password_store
-                                .delete(&crate::credentials::identity_key(id))
+                                // personal-only: keyring entry of a personal row
+                                .delete(&crate::credentials::identity_key(
+                                    crate::credentials::PersonalIdentityId::from_row(id),
+                                ))
                                 .err();
                             self.identity_notice = Some(format!("Identity '{name}' deleted"));
                             if let Some(err) = credential_cleanup {

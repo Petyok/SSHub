@@ -11,5 +11,6 @@ pub mod oplog;
 pub mod serde_hex;
 pub mod share_release;
 pub mod snapshot;
+pub mod team;
 pub mod uid;
 pub mod wire;

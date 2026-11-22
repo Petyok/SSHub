@@ -312,6 +312,7 @@ pub fn paper_reenroll_preimage(requester: &DeviceId, body: &OpBody) -> Vec<u8> {
         prev_hash: [0; 32],
         timestamp: 0,
         epoch: 0,
+        domain: None,
         alg: ALG_CURRENT,
         body,
         signature: [0; 64],

@@ -163,7 +163,7 @@ fn synced_host(f: &Fixture) -> String {
         },
     )
     .unwrap();
-    host_key(host.id)
+    host_key(host.personal_id())
 }
 
 fn type_and_enter(app: &mut App, text: &str) {
@@ -257,7 +257,7 @@ fn saving_a_password_in_a_ring_replicates_it_and_never_stores_it_locally() {
         .store
         .create_host(&crate::store::NewHost::launcher("web", "10.0.0.1"))
         .unwrap();
-    let key = host_key(host.id);
+    let key = host_key(host.personal_id());
 
     f.app.password_store.set(&key, "s3cret").unwrap();
     assert_eq!(
@@ -312,10 +312,12 @@ fn without_a_ring_secrets_stay_in_the_local_store() {
         .store
         .create_host(&crate::store::NewHost::launcher("web", "10.0.0.1"))
         .unwrap();
-    app.password_store.set(&host_key(host.id), "local").unwrap();
+    app.password_store
+        .set(&host_key(host.personal_id()), "local")
+        .unwrap();
     assert_eq!(
         file_secrets(&paths)
-            .get(&host_key(host.id))
+            .get(&host_key(host.personal_id()))
             .unwrap()
             .as_deref(),
         Some("local")
@@ -343,9 +345,12 @@ fn an_identitys_key_bytes_replicate_with_its_passphrase() {
         .unwrap();
     f.app
         .password_store
-        .set(&crate::credentials::identity_key(identity.id), "pass")
+        .set(
+            &crate::credentials::identity_key(identity.personal_id()),
+            "pass",
+        )
         .unwrap();
-    f.app.replicate_identity_key(identity.id);
+    f.app.replicate_identity_key(identity.personal_id());
     assert!(
         f.app.identity_notice.is_none(),
         "{:?}",
@@ -436,7 +441,7 @@ fn moving_local_secrets_into_the_ring_keeps_them_until_asked_to_remove() {
         .store
         .create_host(&crate::store::NewHost::launcher("web", "10.0.0.1"))
         .unwrap();
-    let skey = host_key(host.id);
+    let skey = host_key(host.personal_id());
     f.app
         .store
         .update_host(

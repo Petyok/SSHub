@@ -1058,7 +1058,8 @@ fn share_request(
         emit(out, a.json, "warning", plain(&w), json!({"warning": w}));
     }
     let unlocker = super::unlock::unlocker_with(&ctx, Box::new(GivenShare(share)))?;
-    let key = crate::credentials::host_key(host.id);
+    // personal-only: keyring entry of a personal row
+    let key = crate::credentials::host_key(host.personal_id());
     crate::credentials::ensure_unlocked(&[crate::credentials::SecretRef::Key(key)], &unlocker)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     emit(

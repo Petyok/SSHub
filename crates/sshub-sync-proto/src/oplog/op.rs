@@ -346,6 +346,9 @@ pub enum OpBody {
     CheckpointSign {
         proposal_hash: [u8; 32],
     },
+    /// Team Hub operation (SSHub #81): the one body variant of every team domain. Its shape,
+    /// canonical bytes and static rules live in [`crate::team`].
+    Team(crate::team::TeamOp),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -356,6 +359,9 @@ pub struct Op {
     pub prev_hash: [u8; 32],
     pub timestamp: i64,
     pub epoch: u64,
+    /// Team domain the op is signed into (8 bytes, written as 16 hex between `epoch` and `alg`);
+    /// `None` on the personal ring, where it is not written at all so personal bytes are unchanged.
+    pub domain: Option<[u8; 8]>,
     pub alg: AlgTag,
     pub body: OpBody,
     pub signature: [u8; 64],

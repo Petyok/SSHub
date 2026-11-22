@@ -151,6 +151,17 @@ pub fn validate_body(body: &OpBody) -> std::result::Result<(), String> {
             }
             Ok(())
         }
+        OpBody::Team(t) => {
+            use sshub_sync_proto::team::static_rules;
+            static_rules::check_op(t).map_err(|why| format!("refused team op: {why}"))?;
+            let parts = static_rules::parts(t);
+            parts.names.iter().try_for_each(|n| name_ok("name", n))?;
+            parts.lines.iter().try_for_each(|(what, s)| line(what, s))?;
+            parts.keys.iter().try_for_each(|k| {
+                k.validate()
+                    .map_err(|e| format!("invalid team device key: {e}"))
+            })
+        }
         OpBody::PhoneHandover { new_phone, name } => {
             line("device name", name)?;
             new_phone
@@ -254,6 +265,10 @@ fn validate_ids(body: &OpBody) -> std::result::Result<(), String> {
             liveness.iter().try_for_each(|h| device_id_ok(&h.device_id))
         }
         OpBody::HeadAttest { device_id, .. } => one(device_id),
+        OpBody::Team(t) => sshub_sync_proto::team::static_rules::parts(t)
+            .devices
+            .into_iter()
+            .try_for_each(device_id_ok),
         // No device id in these. Listed one by one on purpose: a new OpBody variant does not compile
         // until someone decides here whether it carries a device id that needs a shape rule.
         OpBody::HostUpsert { .. }
@@ -493,16 +508,44 @@ impl View {
     }
 }
 
+/// Team domains (design 5.2): an op held for review ('pending' / 'tier') because it carries a field of the
+/// effective tuple still lets the entity exist with its tier A fields; only the tuple fields (and `group_uids`,
+/// `parent_uid`, which can change the effective tuple) wait for the human. The lists are design 5.2's tier A
+/// text: host `name, label, address, port, username, notes, tags, os_icon, identity_uid`; group `name,
+/// default_username, default_port, default_identity_uid`. The held (tuple) fields: host `forward_agent,
+/// remote_command, environment, transport, proxy_jump`; group `default_proxy_jump, default_transport,
+/// default_forward_agent`.
+fn held_split(kind: EntityKind) -> (&'static str, &'static str) {
+    match kind {
+        EntityKind::Host => (
+            "'_','name','label','address','port','username','notes','tags','os_icon','identity_uid'",
+            "'forward_agent','remote_command','environment','transport','proxy_jump'",
+        ),
+        EntityKind::Group => (
+            "'_','name','default_username','default_port','default_identity_uid'",
+            "'default_proxy_jump','default_transport','default_forward_agent'",
+        ),
+        // identities carry no tuple field: a held identity op stays whole
+        EntityKind::Identity => ("'-'", "'-'"),
+    }
+}
+
 pub fn effective_view(conn: &Connection, kind: EntityKind, uid: &Uid) -> Result<View> {
     let mut view = View::default();
-    let mut stmt = conn.prepare_cached(
+    let team = crate::sync::domain_gate::kind_of(conn)?.0
+        != crate::sync::domain_gate::DomainKind::Personal;
+    let (safe, danger) = held_split(kind);
+    let sql = format!(
         "SELECT f.field, f.value, f.lamport, f.device_id
          FROM sync_fields f LEFT JOIN sync_ops o ON o.op_hash = f.op_hash
          WHERE f.kind = ?1 AND f.uid = ?2
-           AND (o.state IN ('applied','approved') OR f.op_hash = zeroblob(32))
-         ORDER BY f.lamport, f.device_id, f.seq",
-    )?;
-    let rows = stmt.query_map(params![kind.as_str(), &uid[..]], |r| {
+           AND (o.state IN ('applied','approved') OR f.op_hash = zeroblob(32)
+                OR (?3 AND o.state = 'pending' AND o.reason = 'tier' AND f.field IN ({safe})
+                    AND EXISTS (SELECT 1 FROM sync_fields d WHERE d.op_hash = f.op_hash AND d.field IN ({danger}))))
+         ORDER BY f.lamport, f.device_id, f.seq"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![kind.as_str(), &uid[..], team], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,

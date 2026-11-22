@@ -22,18 +22,18 @@ use crate::uid::{uid_from_hex, uid_hex, Uid};
 
 // ---------------------------------------------------------------- encoding
 
-struct Obj<'a> {
+pub(crate) struct Obj<'a> {
     b: &'a mut Vec<u8>,
     n: usize,
 }
 
 impl<'a> Obj<'a> {
-    fn new(b: &'a mut Vec<u8>) -> Self {
+    pub(crate) fn new(b: &'a mut Vec<u8>) -> Self {
         b.push(b'{');
         Self { b, n: 0 }
     }
 
-    fn key(&mut self, k: &str) -> &mut Vec<u8> {
+    pub(crate) fn key(&mut self, k: &str) -> &mut Vec<u8> {
         if self.n > 0 {
             self.b.push(b',');
         }
@@ -43,12 +43,12 @@ impl<'a> Obj<'a> {
         self.b
     }
 
-    fn end(self) {
+    pub(crate) fn end(self) {
         self.b.push(b'}');
     }
 }
 
-fn string(b: &mut Vec<u8>, s: &str) {
+pub(crate) fn string(b: &mut Vec<u8>, s: &str) {
     serde_json::to_writer(&mut *b, s).expect("string serialises");
 }
 
@@ -57,12 +57,12 @@ fn value(b: &mut Vec<u8>, v: &Value) {
 }
 
 /// `Vec<u8>` fields: base64 string, standard alphabet, padded.
-fn b64(b: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn b64(b: &mut Vec<u8>, bytes: &[u8]) {
     string(b, &b64_encode(bytes));
 }
 
 /// Fixed 32-byte fields: lowercase hex string.
-fn hex32(b: &mut Vec<u8>, bytes: &[u8; 32]) {
+pub(crate) fn hex32(b: &mut Vec<u8>, bytes: &[u8; 32]) {
     string(b, &hex_lower(bytes));
 }
 
@@ -77,7 +77,7 @@ fn small_arr(b: &mut Vec<u8>, bytes: &[u8]) {
     b.push(b']');
 }
 
-fn uid_str(b: &mut Vec<u8>, u: &Uid) {
+pub(crate) fn uid_str(b: &mut Vec<u8>, u: &Uid) {
     string(b, &uid_hex(u));
 }
 
@@ -167,12 +167,27 @@ pub fn body_name(body: &OpBody) -> &'static str {
         OpBody::PhoneHandover { .. } => "PhoneHandover",
         OpBody::CheckpointPropose { .. } => "CheckpointPropose",
         OpBody::CheckpointSign { .. } => "CheckpointSign",
+        OpBody::Team(_) => "Team",
+    }
+}
+
+/// The `sync_ops.kind` column of a body: the variant name, except that a team op is named by its
+/// `TeamOp` variant (`MemberAdd`, ...), not by the codec's body key `"Team"` (stage 1 plan 3.15 item 8).
+pub fn kind_column(body: &OpBody) -> &'static str {
+    match body {
+        OpBody::Team(t) => t.kind(),
+        other => body_name(other),
     }
 }
 
 fn body(b: &mut Vec<u8>, body: &OpBody) {
     let mut outer = Obj::new(b);
     let b = outer.key(body_name(body));
+    if let OpBody::Team(t) = body {
+        crate::team::canonical::encode(t, b);
+        outer.end();
+        return;
+    }
     let mut o = Obj::new(b);
     match body {
         OpBody::HostUpsert { host_uid, fields } => {
@@ -543,6 +558,7 @@ fn body(b: &mut Vec<u8>, body: &OpBody) {
             write!(o.key("seq"), "{seq}").expect("vec write");
             hex32(o.key("chain_hash"), chain_hash);
         }
+        OpBody::Team(_) => unreachable!("team bodies are encoded before the match"),
     }
     o.end();
     outer.end();
@@ -579,13 +595,16 @@ pub fn encode_op(op: &Op) -> Vec<u8> {
     string(o.key("prev_hash"), &hex_lower(&op.prev_hash));
     write!(o.key("timestamp"), "{}", op.timestamp).expect("vec write");
     write!(o.key("epoch"), "{}", op.epoch).expect("vec write");
+    if let Some(d) = &op.domain {
+        string(o.key("domain"), &hex_lower(d));
+    }
     alg(o.key("alg"), op.alg);
     body(o.key("body"), &op.body);
     o.end();
     b
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -706,6 +725,18 @@ pub fn decode_op(bytes: &[u8], signature: [u8; 64]) -> Result<Op> {
         timestamp: get_i64(m, "timestamp")?,
         epoch: get_u64(m, "epoch")?,
         alg: { get_alg(m, "alg")? },
+        domain: match m.get("domain") {
+            None => None,
+            Some(v) => {
+                let s = str_of(v, "domain")?;
+                Some(
+                    crate::team::DomainId::parse(&s)
+                        .map_err(|e| anyhow!("domain: {e}"))?
+                        .0,
+                )
+            }
+        },
+        // `domain` sits between `epoch` and `alg` in the bytes; the strict re-encode below refuses it anywhere else.
         body: decode_body(get(m, "body")?)?,
         signature,
     };
@@ -716,37 +747,37 @@ pub fn decode_op(bytes: &[u8], signature: [u8; 64]) -> Result<Op> {
     Ok(op)
 }
 
-fn as_obj(v: &Value) -> Result<&Map<String, Value>> {
+pub(crate) fn as_obj(v: &Value) -> Result<&Map<String, Value>> {
     v.as_object().ok_or_else(|| anyhow!("expected an object"))
 }
 
-fn get<'a>(m: &'a Map<String, Value>, k: &str) -> Result<&'a Value> {
+pub(crate) fn get<'a>(m: &'a Map<String, Value>, k: &str) -> Result<&'a Value> {
     m.get(k).ok_or_else(|| anyhow!("missing field {k}"))
 }
 
-fn get_string(m: &Map<String, Value>, k: &str) -> Result<String> {
+pub(crate) fn get_string(m: &Map<String, Value>, k: &str) -> Result<String> {
     str_of(get(m, k)?, k)
 }
 
-fn str_of(v: &Value, k: &str) -> Result<String> {
+pub(crate) fn str_of(v: &Value, k: &str) -> Result<String> {
     v.as_str()
         .map(String::from)
         .ok_or_else(|| anyhow!("{k} must be a string"))
 }
 
-fn get_u64(m: &Map<String, Value>, k: &str) -> Result<u64> {
+pub(crate) fn get_u64(m: &Map<String, Value>, k: &str) -> Result<u64> {
     get(m, k)?
         .as_u64()
         .ok_or_else(|| anyhow!("{k} must be an unsigned integer"))
 }
 
-fn get_i64(m: &Map<String, Value>, k: &str) -> Result<i64> {
+pub(crate) fn get_i64(m: &Map<String, Value>, k: &str) -> Result<i64> {
     get(m, k)?
         .as_i64()
         .ok_or_else(|| anyhow!("{k} must be an integer"))
 }
 
-fn get_bool(m: &Map<String, Value>, k: &str) -> Result<bool> {
+pub(crate) fn get_bool(m: &Map<String, Value>, k: &str) -> Result<bool> {
     get(m, k)?
         .as_bool()
         .ok_or_else(|| anyhow!("{k} must be a boolean"))
@@ -762,11 +793,11 @@ fn bytes_of(v: &Value, k: &str) -> Result<Vec<u8>> {
     .ok_or_else(|| anyhow!("{k} is not valid base64"))
 }
 
-fn get_bytes(m: &Map<String, Value>, k: &str) -> Result<Vec<u8>> {
+pub(crate) fn get_bytes(m: &Map<String, Value>, k: &str) -> Result<Vec<u8>> {
     bytes_of(get(m, k)?, k)
 }
 
-fn get_32(m: &Map<String, Value>, k: &str) -> Result<[u8; 32]> {
+pub(crate) fn get_32(m: &Map<String, Value>, k: &str) -> Result<[u8; 32]> {
     let h = get_string(m, k)?;
     ensure!(
         h.len() == 64
@@ -831,7 +862,7 @@ fn uid_of(v: &Value, k: &str) -> Result<Uid> {
     .ok_or_else(|| anyhow!("{k} must be 32 lowercase hex characters"))
 }
 
-fn get_uid(m: &Map<String, Value>, k: &str) -> Result<Uid> {
+pub(crate) fn get_uid(m: &Map<String, Value>, k: &str) -> Result<Uid> {
     uid_of(get(m, k)?, k)
 }
 
@@ -847,7 +878,7 @@ fn strings_of(v: &Value, k: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn get_array<'a>(m: &'a Map<String, Value>, k: &str) -> Result<&'a Vec<Value>> {
+pub(crate) fn get_array<'a>(m: &'a Map<String, Value>, k: &str) -> Result<&'a Vec<Value>> {
     get(m, k)?
         .as_array()
         .ok_or_else(|| anyhow!("{k} must be an array"))
@@ -1188,6 +1219,7 @@ fn decode_body(v: &Value) -> Result<OpBody> {
             seq: get_u64(m, "seq")?,
             chain_hash: get_32(m, "chain_hash")?,
         },
+        "Team" => OpBody::Team(crate::team::canonical::decode(inner)?),
         other => bail!("unknown op body {other}"),
     })
 }

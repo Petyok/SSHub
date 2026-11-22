@@ -228,7 +228,10 @@ pub fn migrate_local_secrets(
         for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
             let (rid, uid) = r?;
             out.push(Row {
-                key: crate::credentials::host_key(rid),
+                // personal-only: synced credentials belong to personal rows
+                key: crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(
+                    rid,
+                )),
                 uid: uid.try_into().map_err(|_| anyhow!("host uid"))?,
                 key_path: None,
             });
@@ -245,7 +248,10 @@ pub fn migrate_local_secrets(
         })? {
             let (rid, uid, key_path) = r?;
             out.push(Row {
-                key: crate::credentials::identity_key(rid),
+                // personal-only: synced credentials belong to personal rows
+                key: crate::credentials::identity_key(
+                    crate::credentials::PersonalIdentityId::from_row(rid),
+                ),
                 uid: uid.try_into().map_err(|_| anyhow!("identity uid"))?,
                 key_path,
             });

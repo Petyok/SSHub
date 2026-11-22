@@ -46,6 +46,7 @@ fn cases() -> Vec<(&'static str, Op)> {
         prev_hash: [seq as u8; 32],
         timestamp,
         epoch,
+        domain: None,
         alg: ALG_CURRENT,
         body,
         signature: [0; 64],

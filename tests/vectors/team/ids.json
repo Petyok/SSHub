@@ -1,0 +1,37 @@
+{
+  "meta": {
+    "note": "Regression vectors of the id derivations (plan 3.2): BLAKE3 of the domain-separated preimage, first 8 bytes. Device ids enter a preimage as their 8 decoded bytes.",
+    "regenerate": "SSHUB_EMIT_VECTORS=1 cargo test -p sshub-sync-proto team::"
+  },
+  "vectors": [
+    {
+      "id": "team",
+      "nonce": "22222222222222222222222222222222",
+      "out": "f34d969365138374",
+      "owner_ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "id": "share",
+      "nonce": "33333333333333333333333333333333",
+      "out": "0c12e4f11d18dee6",
+      "team": "f34d969365138374"
+    },
+    {
+      "first_device_ed25519": "4444444444444444444444444444444444444444444444444444444444444444",
+      "id": "member",
+      "out": "6c5f0ba3676d9f79",
+      "team": "f34d969365138374"
+    },
+    {
+      "device": "5555555555555555",
+      "id": "uid_tag",
+      "out": "d29223cf3fcf97d3"
+    },
+    {
+      "device": "5555555555555555",
+      "id": "creator_uid",
+      "out": "d29223cf3fcf97d39c64022fe36cefae",
+      "seq": 9
+    }
+  ]
+}

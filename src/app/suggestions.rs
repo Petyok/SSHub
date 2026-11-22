@@ -75,7 +75,7 @@ impl App {
             && self
                 .store
                 .record_command(
-                    host_id,
+                    host_id.map(|id| id.row_id()),
                     &command,
                     self.config.command_history.max_entries_per_host,
                 )

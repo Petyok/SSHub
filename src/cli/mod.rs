@@ -17,6 +17,7 @@ pub mod sync_cmd;
 pub mod sync_phone_ble;
 pub mod sync_phone_cmd;
 pub mod sync_repair;
+pub mod team_cmd;
 pub mod theme;
 pub mod transfer;
 pub mod tunnel;

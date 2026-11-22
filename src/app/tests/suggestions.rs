@@ -309,7 +309,8 @@ fn persistence_is_opt_in_managed_only_and_disabling_keeps_rows() {
     // there exactly when the opt-in says so, and disabling must keep them.
     let mut app = fixture(true);
     let id = managed_host(&mut app, "db");
-    app.active_session_mut().unwrap().meta.host_id = Some(id);
+    app.active_session_mut().unwrap().meta.host_id =
+        Some(crate::credentials::PersonalHostId::from_row(id));
     app.config.command_history.enabled = true;
     submit(&mut app, "pwd");
     assert_eq!(
@@ -538,7 +539,8 @@ fn settings_clear_selected_host_session_and_all_scopes_independently() {
     let id_a = managed_host(&mut app, "a");
     let id_b = managed_host(&mut app, "b");
     app.config.command_history.enabled = true;
-    app.active_session_mut().unwrap().meta.host_id = Some(id_a);
+    app.active_session_mut().unwrap().meta.host_id =
+        Some(crate::credentials::PersonalHostId::from_row(id_a));
     submit(&mut app, "pwd");
     app.store.record_command(Some(id_b), "uptime", 100).unwrap();
     // Session scope: clears the live tab only, persisted rows survive.

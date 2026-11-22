@@ -339,7 +339,7 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
         (&target, "dest-1-pw"),
     ] {
         secrets
-            .set(&crate::credentials::host_key(host.id), pw)
+            .set(&crate::credentials::host_key(host.personal_id()), pw)
             .unwrap();
     }
     let mut app = app;
@@ -361,7 +361,7 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
         .collect();
     let key = |id| {
         [crate::credentials::SecretRef::Key(
-            crate::credentials::host_key(id),
+            crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(id)),
         )]
     };
     assert_eq!(
@@ -396,7 +396,7 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
         .collect();
     let lb2_cred = crate::session::hop_auth::find(&creds, "ops@192.0.2.12's password: ").unwrap();
     assert_eq!(lb2_cred.name, "hop-2");
-    assert_eq!(lb2_cred.host_id, Some(lb2.id));
+    assert_eq!(lb2_cred.host_id, Some(lb2.personal_id()));
     assert_eq!(
         lb2_cred.secret(PromptClass::Password).unwrap().value(),
         "hop-2-pw"

@@ -196,7 +196,7 @@ fn a_completed_export_writes_the_open_credentials_and_lists_the_locked_ones() {
         .create_host(&crate::store::NewHost::launcher("db", "10.0.0.2"))
         .unwrap();
     FilePasswordStore::new(r.paths.credentials_file())
-        .set(&host_key(row.id), "s3cret")
+        .set(&host_key(row.personal_id()), "s3cret")
         .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
