@@ -2000,3 +2000,201 @@ fn a_recovered_device_gets_its_spaces_after_an_admin_adds_it() {
     let sh = domain::open_share(&d.paths, &w.team, &share, &roster).unwrap();
     assert!(sh.list_hosts().unwrap().iter().any(|h| h.name == "keep1"));
 }
+
+#[test]
+fn a_device_admitted_only_by_the_self_add_rule_is_taken_nothing_but_its_own_addition() {
+    use crate::sync::protocol::tests::pipe_pair;
+    use serde_json::json;
+    let me = DeviceIdentity::generate();
+    let other_dev = DeviceIdentity::generate();
+    let dev = me.public().device_id();
+    let dom = DomainId([7; 8]);
+    let member = |d: &DeviceIdentity| ShareMember {
+        member: DomainId([1; 8]),
+        device: d.public(),
+        name: "x".into(),
+        role: Role::Admin,
+        invite: None,
+    };
+    let add = |members: Vec<ShareMember>| {
+        OpBody::Team(TeamOp::ShareMemberAdd {
+            share: dom,
+            members,
+            history: HistoryMode::Full,
+            baseline: [0; 32],
+            rotate: None,
+            pending_rewrap: vec![],
+            history_links: vec![],
+            grants: vec![],
+            basis: GrantRef {
+                op: [3; 32],
+                device: dev.clone(),
+            },
+        })
+    };
+    let tail = |body: OpBody, device: &DeviceId| {
+        let mut op = crate::sync::oplog::Op {
+            device_id: device.clone(),
+            seq: 1,
+            lamport: 1,
+            epoch: 0,
+            prev_hash: [0; 32],
+            timestamp: 1,
+            alg: crate::sync::crypto::ALG_CURRENT,
+            body,
+            signature: [0; 64],
+            domain: Some(dom.0),
+        };
+        op.signature = me.sign(&op.canonical_bytes());
+        json!({"t": "tail", "device_id": device, "ops": [{
+            "canonical": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, op.canonical_bytes()),
+            "sig": hex::encode(op.signature),
+        }]})
+    };
+    let hello = json!({"t": "hello", "device_id": dev, "domain": dom.hex()});
+    let cases: Vec<(OpBody, DeviceId, bool)> = vec![
+        (add(vec![member(&me)]), dev.clone(), true),
+        // names another device: not a self-add
+        (add(vec![member(&other_dev)]), dev.clone(), false),
+        // names itself and another: not THE self-add
+        (
+            add(vec![member(&me), member(&other_dev)]),
+            dev.clone(),
+            false,
+        ),
+        // anything else
+        (
+            OpBody::Team(TeamOp::InviteRevoke {
+                invite: DomainId([2; 8]),
+            }),
+            dev.clone(),
+            false,
+        ),
+        // a self-add signed in another device's name
+        (
+            add(vec![member(&me)]),
+            "ffffffffffffffff".to_string(),
+            false,
+        ),
+    ];
+    for (body, device, taken) in cases {
+        let (mut a, mut b) = pipe_pair();
+        a.send(&hello).unwrap();
+        a.send(&tail(body, &device)).unwrap();
+        let mut guard = crate::team::hub::LineGuard::new(&mut b, &dev, dom);
+        guard.only_self_add = true;
+        assert!(guard.recv().is_ok());
+        assert_eq!(guard.recv().is_ok(), taken);
+        if !taken {
+            let v = a.recv().unwrap();
+            assert_eq!(v["t"], "bye", "{v}");
+        }
+    }
+}
+
+#[test]
+fn a_solo_owner_on_a_new_machine_rejoins_the_space_through_the_hub() {
+    use crate::team::hub::{admit, Admit};
+    use crate::team::recovery::{register, self_add_spaces, use_phrase_local, UseOpts};
+    let w = world(1);
+    let share = w.add_space("main");
+    {
+        let roster = w.owner.roster(&w.team);
+        let sh = domain::open_share(&w.owner.paths, &w.team, &share, &roster).unwrap();
+        add_host(&sh, &w.owner.id, "keep1");
+    }
+    // a writer who is no space admin and no owner
+    let (stranger, _) = w.add_member("s", Role::Writer, 81);
+    let phrase: Vec<String> = [
+        "abacus",
+        "abdomen",
+        "abdominal",
+        "abide",
+        "abiding",
+        "ability",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let owner_member = ids::member_id(&w.team, &w.owner.id.public().ed25519_pub);
+    register(&w.owner.paths, &w.owner.secrets, &w.team, &phrase).unwrap();
+    let hub = LocalHub::of(&w);
+    let t = now();
+    *hub.asker.lock().unwrap() = w.owner.dev();
+    round(&w, &w.owner, &hub, t);
+    w.sync_copy(&stranger, false);
+
+    // the owner's only device is lost; the new machine uses the phrase, the old device is cut
+    let n = Node::new();
+    w.sync_copy(&n, false);
+    let old = w.owner.dev();
+    let (used, rec) = use_phrase_local(
+        &n.paths,
+        &n.secrets,
+        &w.team,
+        &owner_member,
+        &phrase,
+        &UseOpts {
+            cut: vec![old],
+            new_phrase: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(used.new_device, n.dev());
+    *hub.asker.lock().unwrap() = rec.public().device_id();
+    let pushed = client::round_over(&n.paths, &w.team, &rec, t + 10, &hub).unwrap();
+    assert!(pushed.roster.is_ok(), "{:?}", pushed.roster);
+
+    // the Hub's decision for the new device on the space, and for a device that is not eligible
+    assert_eq!(
+        admit(&hub.paths, &n.dev(), &share).unwrap(),
+        Admit::SelfAdd { team: w.team }
+    );
+    assert!(matches!(
+        admit(&hub.paths, &stranger.dev(), &share).unwrap(),
+        Admit::Refused(_)
+    ));
+
+    // rejoin_spaces, step by step through the in-process Hub: read round, self-add, push round
+    *hub.asker.lock().unwrap() = n.dev();
+    let read = client::round_over(&n.paths, &w.team, &n.id, t + 20, &hub).unwrap();
+    assert!(read.roster.is_ok(), "{:?}", read.roster);
+    assert!(
+        read.per_space.iter().any(|(s, r)| *s == share && r.is_ok()),
+        "the space was read: {:?}",
+        read.per_space
+    );
+    assert!(self_add_spaces(&n.paths, &n.id, &w.team, &n.dev()).unwrap());
+    let push = client::round_over(&n.paths, &w.team, &n.id, t + 30, &hub).unwrap();
+    assert!(
+        push.per_space.iter().any(|(s, r)| *s == share && r.is_ok()),
+        "{:?}",
+        push.per_space
+    );
+
+    // the Hub applied it: the new device is a live space member there now, and the normal path admits it
+    let hub_share = hub.store(&share);
+    assert!(roster::space_members(&hub_share).unwrap().iter().any(|r| {
+        r.device == n.dev() && r.role == Role::Admin && r.state == roster::MemberState::Active
+    }));
+    assert_eq!(
+        admit(&hub.paths, &n.dev(), &share).unwrap(),
+        Admit::Ok {
+            team: w.team,
+            kind: DomainKind::Share
+        }
+    );
+    // and it lists the host
+    let n_roster = n.roster(&w.team);
+    let n_share = domain::open_share(&n.paths, &w.team, &share, &n_roster).unwrap();
+    assert!(n_share
+        .list_hosts()
+        .unwrap()
+        .iter()
+        .any(|h| h.name == "keep1"));
+
+    // a device that is not eligible is still refused for the space, silently
+    *hub.asker.lock().unwrap() = stranger.dev();
+    let r = round(&w, &stranger, &hub, t + 40);
+    assert!(r.per_space.is_empty(), "{:?}", r.per_space);
+}

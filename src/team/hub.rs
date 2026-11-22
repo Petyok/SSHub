@@ -118,6 +118,9 @@ pub(crate) struct LineGuard<'a, L: SyncLink> {
     pub(crate) team_format: Option<u16>,
     /// A device in the recovery-veto door: of all the ops it sends only its own `RecoveryReject` is taken.
     pub(crate) only_recovery_reject: bool,
+    /// A device admitted to a space only by the Q8 rule (listed owner/admin device of a space admin, not yet
+    /// in the space log): of all the ops it sends only its own self-naming `ShareMemberAdd` is taken.
+    pub(crate) only_self_add: bool,
 }
 
 impl<'a, L: SyncLink> LineGuard<'a, L> {
@@ -129,6 +132,7 @@ impl<'a, L: SyncLink> LineGuard<'a, L> {
             checked: false,
             team_format: None,
             only_recovery_reject: false,
+            only_self_add: false,
         }
     }
 
@@ -146,14 +150,26 @@ impl<'a, L: SyncLink> LineGuard<'a, L> {
         ops.iter().all(|w| {
             Op::from_canonical(&w.canonical, w.sig).is_ok_and(|op| {
                 op.device_id == self.device
-                    && matches!(op.body, OpBody::Team(TeamOp::RecoveryReject { .. }))
+                    && match &op.body {
+                        OpBody::Team(TeamOp::RecoveryReject { .. }) => self.only_recovery_reject,
+                        OpBody::Team(TeamOp::ShareMemberAdd { members, .. }) => {
+                            self.only_self_add
+                                && members.len() == 1
+                                && members[0].device.device_id() == self.device
+                        }
+                        _ => false,
+                    }
             })
         })
     }
 
     fn veto_filter(&mut self, v: &Value) -> Result<()> {
-        if self.only_recovery_reject && !self.tail_allowed(v) {
-            let why = "only a RecoveryReject is taken from a device its recovery cut";
+        if (self.only_recovery_reject || self.only_self_add) && !self.tail_allowed(v) {
+            let why = if self.only_self_add {
+                "only its own addition to the space is taken from a device that is not in the space yet"
+            } else {
+                "only a RecoveryReject is taken from a device its recovery cut"
+            };
             let _ = self.inner.send(&bye(why));
             bail!("round ended: {why}");
         }
@@ -225,6 +241,12 @@ pub(crate) enum Admit {
     Veto {
         team: TeamId,
     },
+    /// A SPACE round for a device the roster lists as an active owner/admin that is not in the space log yet,
+    /// while its member is an active admin of the space (Q8): it may read the space and push its own
+    /// self-naming `ShareMemberAdd`, and nothing else.
+    SelfAdd {
+        team: TeamId,
+    },
     Refused(&'static str),
 }
 
@@ -273,6 +295,28 @@ fn is_admin_of_empty(
     ))
 }
 
+fn register_roster_device(
+    share: &crate::store::LauncherStore,
+    roster_db: &crate::store::LauncherStore,
+    device: &str,
+) -> Result<()> {
+    use crate::sync::oplog::{Attendance, DeviceKind, DeviceRole, VerifiedBy};
+    let row = roster_db
+        .sync_devices()?
+        .into_iter()
+        .find(|d| d.id == device)
+        .context("the roster has no key for this device")?;
+    share.sync_register_device(
+        &row.public,
+        &row.name,
+        DeviceRole::Holder,
+        Attendance::Attended,
+        DeviceKind::Terminal,
+        VerifiedBy::Sas,
+    )?;
+    Ok(())
+}
+
 /// Device D may open domain S only if D is an active member (or the relay) of the roster for the
 /// roster domain, or of the share log's members for a share domain. A refusal creates no file.
 pub(crate) fn admit(paths: &ProfilePaths, device: &str, dom: &DomainId) -> Result<Admit> {
@@ -306,7 +350,10 @@ pub(crate) fn admit(paths: &ProfilePaths, device: &str, dom: &DomainId) -> Resul
             return Ok(Admit::Refused("no such space"));
         }
     }
-    let share = domain::open(paths, &team, dom, DomainKind::Share)?;
+    // `open_share` (not a raw open) so the space database holds the CURRENT `share_roster_devices` before
+    // anything is decided: the roster writer runs after a roster settle, and a roster round and a space
+    // round of one device are separate Hub processes.
+    let share = domain::open_share(paths, &team, dom, &roster_db)?;
     Ok(
         if is_live(&share, device)?
             || is_creator_of_empty(&share, device)?
@@ -316,6 +363,8 @@ pub(crate) fn admit(paths: &ProfilePaths, device: &str, dom: &DomainId) -> Resul
                 team,
                 kind: DomainKind::Share,
             }
+        } else if roster::share_self_add_eligible(&roster_db, &share, &device.to_string())? {
+            Admit::SelfAdd { team }
         } else {
             Admit::Refused(NOT_SPACE_MEMBER)
         },
@@ -369,9 +418,10 @@ pub(crate) fn serve_domain<L: SyncLink>(
     dom: &DomainId,
     link: &mut L,
 ) -> Result<bool> {
-    let (team, kind, veto) = match admit(paths, device, dom)? {
-        Admit::Ok { team, kind } => (team, kind, false),
-        Admit::Veto { team } => (team, DomainKind::Roster, true),
+    let (team, kind, veto, self_add) = match admit(paths, device, dom)? {
+        Admit::Ok { team, kind } => (team, kind, false, false),
+        Admit::Veto { team } => (team, DomainKind::Roster, true, false),
+        Admit::SelfAdd { team } => (team, DomainKind::Share, false, true),
         Admit::Refused(why) => {
             quota::log_reject(dom, device, why);
             link.send(&bye(why))?;
@@ -384,6 +434,16 @@ pub(crate) fn serve_domain<L: SyncLink>(
         return Ok(false);
     }
     let store = domain::open(paths, &team, dom, kind)?;
+    if self_add {
+        // The handshake authenticates the peer from the space log's own device table, which does not hold a
+        // device that is not in the space yet: put its roster key there for this round (the settle of its
+        // own self-add then owns the row).
+        register_roster_device(
+            &store,
+            &domain::open(paths, &team, &team, DomainKind::Roster)?,
+            device,
+        )?;
+    }
     let roster_db = match kind {
         DomainKind::Roster => None,
         DomainKind::Share => Some(domain::open(paths, &team, &team, DomainKind::Roster)?),
@@ -411,6 +471,7 @@ pub(crate) fn serve_domain<L: SyncLink>(
     if veto {
         guard.only_recovery_reject = true;
     }
+    guard.only_self_add = self_add;
     // The protocol function of the team path; never `run_sync_serve_notify` (it mails on Red ops).
     e2e_event(
         paths,
