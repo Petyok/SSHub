@@ -899,26 +899,6 @@ pub fn remove_device(
     )
 }
 
-/// The roster's ACTIVE owner and admin devices as the share authority's local input (`sync_meta
-/// share_roster_devices`, JSON `[[device, member_hex16, role]]`): only a restored owner or admin device can add
-/// itself to a space (Q8). Written into a share database by whoever holds both databases (this device after a
-/// recovery, the engine and the Hub after a roster settle).
-pub fn write_share_roster_devices(roster: &LauncherStore, share: &LauncherStore) -> Result<()> {
-    let rows: Vec<(String, String, String)> = members(roster)?
-        .into_iter()
-        .filter(|m| m.state == MemberState::Active && matches!(m.role, Role::Owner | Role::Admin))
-        .map(|m| (m.device, m.member.hex(), m.role.as_str().to_string()))
-        .collect();
-    let json = serde_json::to_string(&rows)?;
-    share.with_conn(|c| {
-        c.execute(
-            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('share_roster_devices', ?1)",
-            [json.as_bytes()],
-        )?;
-        Ok(())
-    })
-}
-
 /// True when `device` may open a round on this space to add ITSELF (Q8): it is an active owner or admin device in
 /// the roster, not yet in the space log, and its member is an active admin of the space through another device.
 /// The Hub admits such a device for the space (read and push) and accepts exactly its one self-signed

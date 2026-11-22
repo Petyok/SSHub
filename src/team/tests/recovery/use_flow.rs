@@ -514,6 +514,14 @@ fn solo_owner_recovery_rejoins_the_space_by_itself() {
         share_t.get_host_by_name("keep1").unwrap().is_some(),
         "and holds the host"
     );
-    // delivery to the Hub (admit exception, ingest of the unknown-author self-add) is lanes H and P; the e2e 103f
-    // covers it end to end
+    // delivery: a Hub-like copy of the space (machine A's store) learns the roster first (its settle writes the
+    // `share_roster_devices` input into the space), then ingests the unknown author's self-add through the real
+    // ingest path: it is applied there too, with no other admin involved
+    pull(&w.roster_a, &roster_t);
+    let share_copy = domain::open(&w.pa, &w.team, &w.share, DomainKind::Share).unwrap();
+    pull(&share_copy, &share_t);
+    assert!(
+        in_space(&share_copy),
+        "the self-add is applied on a second store"
+    );
 }

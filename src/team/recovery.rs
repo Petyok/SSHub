@@ -280,7 +280,6 @@ pub(crate) fn self_add_spaces(
         let Ok(sdb) = domain::open_share(paths, team, &sp.share, &roster_db) else {
             continue;
         };
-        roster::write_share_roster_devices(&roster_db, &sdb)?;
         if !roster::share_self_add_eligible(&roster_db, &sdb, device)? {
             continue;
         }
