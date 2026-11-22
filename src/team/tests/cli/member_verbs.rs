@@ -767,3 +767,23 @@ fn a_failed_round_is_said_plainly_and_the_verb_still_succeeds() {
         json!({"ops": [], "delivered": true})
     );
 }
+
+#[test]
+fn publish_json_carries_delivered_like_the_other_verbs() {
+    use crate::cli::team_cmd::delivery_of;
+    let items = [("db1".to_string(), [1u8; 16], None)];
+    let base = space::published_json(&items);
+    let bad = delivery_of(&failed_round("offline: no route")).json(base.clone());
+    assert_eq!(bad["delivered"], false);
+    assert_eq!(bad["published"], base["published"]);
+    let ok = delivery_of(&Ok(crate::team::client::TeamRoundReport {
+        team: DomainId([1; 8]),
+        per_space: Vec::new(),
+        roster: Ok(Default::default()),
+        hub_reachable: true,
+        update_needed: None,
+        rollback: None,
+    }))
+    .json(base);
+    assert_eq!(ok["delivered"], true);
+}

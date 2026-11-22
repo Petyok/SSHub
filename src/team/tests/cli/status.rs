@@ -876,3 +876,35 @@ fn a_member_device_in_no_space_is_told_how_to_get_one() {
     // an admin sees every space and is never told this
     assert!(status_of(&paths, BORIS).0.team.unwrap().notices.is_empty());
 }
+
+#[test]
+fn status_says_a_recovery_phrase_is_not_on_the_hub_until_a_round_pushes_it() {
+    use crate::team::status::{recovery_pending_text, set_recovery_pending};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(dir.path(), false);
+    // the last good round was at NOW - 10 (see last_round)
+    last_round(&paths, true, true, None, None, None);
+    let text = recovery_pending_text(&TEAM);
+    assert_eq!(
+        text,
+        "Your recovery phrase is saved on this computer but has not reached the Hub yet, so it cannot be used to recover until it does. It goes out with your next sync: sshub team sync-now --team 0101010101010101."
+            .replace("sshub team sync-now", "sshub sync-now")
+    );
+    assert!(crate::team::words::is_clean(&text).is_ok(), "{text}");
+    // nothing recorded: nothing said
+    let notes = |paths: &ProfilePaths| status_of(paths, PAVEL).0.team.unwrap().notices;
+    assert!(notes(&paths).is_empty());
+    // saved after the last good round: said, until a good round runs after it
+    set_recovery_pending(&paths, &TEAM, Some(NOW)).unwrap();
+    assert_eq!(notes(&paths), std::slice::from_ref(&text));
+    // a round that completed well AFTER the registration has pushed it
+    set_recovery_pending(&paths, &TEAM, Some(NOW - 100)).unwrap();
+    assert!(notes(&paths).is_empty());
+    // a failed round after it does not
+    set_recovery_pending(&paths, &TEAM, Some(NOW - 100)).unwrap();
+    last_round(&paths, false, true, None, None, None);
+    assert_eq!(notes(&paths), [text]);
+    // cleared
+    set_recovery_pending(&paths, &TEAM, None).unwrap();
+    assert!(notes(&paths).is_empty());
+}
