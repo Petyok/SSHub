@@ -405,6 +405,10 @@ pub(crate) fn team_settle(
         team_name_collisions(conn, now, &mut touched)?;
     }
     authority::update_local_tables(conn, now)?;
+    if kind == crate::sync::domain_gate::DomainKind::Roster {
+        // every space of the team learns the roster's active devices (Q8 self-add input)
+        crate::team::domain::publish_roster_devices(conn)?;
+    }
     crate::sync::apply::reproject(conn, &touched)
 }
 

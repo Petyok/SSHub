@@ -1086,3 +1086,208 @@ fn share_genesis_is_accepted_after_another_members_op() {
     );
     assert_eq!(r.hash(), s.w.hash(), "same state as the sender");
 }
+
+// -------------------------------------------------------------------------- Q8: roster devices, self-add
+
+fn set_meta(r: &LauncherStore, key: &str, value: &str) {
+    r.with_conn(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?1, ?2)",
+            params![key, value.as_bytes()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn get_meta(r: &LauncherStore, key: &str) -> Option<String> {
+    r.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            params![key],
+            |x| x.get::<_, Vec<u8>>(0),
+        )
+        .ok())
+    })
+    .unwrap()
+    .map(|b| String::from_utf8(b).unwrap())
+}
+
+/// After a roster settles, EVERY space database beside it carries the roster's active devices
+/// (`team_settle` -> `domain::publish_roster_devices`): the owner and the added writer, not the relay.
+#[test]
+fn roster_settle_writes_share_roster_devices_into_every_space() {
+    let (mut roster, owner) = W::roster(Preset::Small);
+    let writer = roster.actor("writer");
+    roster.add_member(&owner, &writer, Role::Writer);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let team = roster.team;
+    let (s1, s2) = (DomainId([0x11; 8]), DomainId([0x22; 8]));
+    let spaces: Vec<LauncherStore> = [s1, s2]
+        .iter()
+        .map(|s| {
+            crate::team::domain::open(
+                &paths,
+                &team,
+                s,
+                crate::sync::domain_gate::DomainKind::Share,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(get_meta(&spaces[0], "share_roster_devices").is_none());
+    let disk = crate::team::domain::open(
+        &paths,
+        &team,
+        &team,
+        crate::sync::domain_gate::DomainKind::Roster,
+    )
+    .unwrap();
+    // one chunk: the settle at its end writes the meta
+    let ops = in_order(&roster.all_ops());
+    // the round's own pass loop: the owner's later ops wait one pass for the genesis settle
+    let mut sum = crate::sync::protocol::RoundSummary::default();
+    crate::sync::protocol::ingest_ops(&disk, ops, &mut sum).unwrap();
+    assert_eq!(sum.rejected, 0, "{:?}", sum.reject_reasons);
+    let want: Vec<(String, String, String)> = {
+        let mut v = vec![
+            (
+                owner.device(),
+                roster.member_of(&owner).hex(),
+                "owner".to_string(),
+            ),
+            (
+                writer.device(),
+                roster.member_of(&writer).hex(),
+                "writer".to_string(),
+            ),
+        ];
+        v.sort();
+        v
+    };
+    for sp in &spaces {
+        let got = get_meta(sp, "share_roster_devices").expect("written into every space");
+        let got: Vec<(String, String, String)> = serde_json::from_str(&got).unwrap();
+        assert_eq!(got, want);
+    }
+    // a cut writer leaves the list at the next settle
+    let cut = roster.cut_member(&owner, &writer);
+    disk.sync_ingest(cut).unwrap();
+    let got: Vec<(String, String, String)> =
+        serde_json::from_str(&get_meta(&spaces[1], "share_roster_devices").unwrap()).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, owner.device());
+}
+
+fn self_add(s: &mut Share, who: &Actor, members: Vec<ShareMember>, grants: Vec<Grant>) -> Op {
+    let basis = s.w.grant(&s.admin);
+    s.w.op(
+        who,
+        TeamOp::ShareMemberAdd {
+            share: s.w.domain,
+            members,
+            history: HistoryMode::Full,
+            baseline: [0u8; 32],
+            rotate: None,
+            pending_rewrap: Vec::new(),
+            history_links: Vec::new(),
+            grants,
+            basis,
+        },
+    )
+}
+
+fn me(who: &Actor, role: Role) -> ShareMember {
+    ShareMember {
+        member: ids::member_id(&DomainId([9; 8]), &who.public().ed25519_pub),
+        device: who.public(),
+        name: who.name.clone(),
+        role,
+        invite: None,
+    }
+}
+
+/// The self-add shape reaches the authority instead of being refused as an unknown author: only that exact
+/// shape, only when `share_roster_devices` lists the signer.
+#[test]
+fn self_add_of_a_listed_device_reaches_the_authority() {
+    let mut s = share();
+    let o2 = s.w.actor("o2");
+    let other = s.w.actor("other");
+    let r = s.w.replay(&[], 1);
+    ingest_all(&r.store, &s.w.all_ops());
+    let listed = |who: &Actor| {
+        format!(
+            "[[\"{}\",\"{}\",\"owner\"]]",
+            who.device(),
+            "0909090909090909"
+        )
+    };
+    let gap = |o: IngestOutcome| match o {
+        IngestOutcome::Rejected(m) => m.starts_with("gap: unknown author"),
+        _ => false,
+    };
+
+    // 1. no list: refused as an unknown author, nothing stored
+    let op = self_add(&mut s, &o2, vec![me(&o2, Role::Admin)], vec![]);
+    assert!(gap(r.store.sync_ingest(op.clone()).unwrap()));
+    assert!(
+        !r.store
+            .with_conn(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_ops WHERE op_hash = ?1)",
+                params![&op.hash()[..]],
+                |x| x.get::<_, bool>(0)
+            )?))
+            .unwrap(),
+        "a refused op is not stored"
+    );
+
+    // 2. a list that names a different device: still refused
+    set_meta(&r.store, "share_roster_devices", &listed(&other));
+    assert!(gap(r.store.sync_ingest(op.clone()).unwrap()));
+
+    // 3. the list names the signer: the op is stored and the authority judges it (here it is NOT valid because
+    //    the authority rule of lane A may not be merged; either way it is stored, not a gap)
+    set_meta(&r.store, "share_roster_devices", &listed(&o2));
+    let out = r.store.sync_ingest(op.clone()).unwrap();
+    assert!(!gap(out), "listed signer must reach the authority");
+    assert!(r
+        .store
+        .with_conn(|c| Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_ops WHERE op_hash = ?1)",
+            params![&op.hash()[..]],
+            |x| x.get::<_, bool>(0)
+        )?))
+        .unwrap());
+
+    // 4. the shape is bounded: two members, a member that is not the signer, or grants, never pass
+    let mut s2 = share();
+    let o3 = s2.w.actor("o3");
+    let r2 = s2.w.replay(&[], 1);
+    ingest_all(&r2.store, &s2.w.all_ops());
+    set_meta(&r2.store, "share_roster_devices", &listed(&o3));
+    for (label, members, grants) in [
+        (
+            "two members",
+            vec![me(&o3, Role::Admin), me(&other, Role::Writer)],
+            vec![],
+        ),
+        (
+            "names another device",
+            vec![me(&other, Role::Admin)],
+            vec![],
+        ),
+        (
+            "carries grants",
+            vec![me(&o3, Role::Admin)],
+            vec![Grant {
+                device: o3.device(),
+                wrapped: vec![1],
+            }],
+        ),
+    ] {
+        let op = self_add(&mut s2, &o3, members, grants);
+        assert!(gap(r2.store.sync_ingest(op).unwrap()), "{label}");
+    }
+}
