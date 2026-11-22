@@ -261,15 +261,28 @@ pub(crate) fn new_json(
     })
 }
 
-pub(crate) fn use_json(device: &str, cuts: &[String], new_phrase: bool) -> serde_json::Value {
+pub(crate) fn use_json(
+    device: &str,
+    cuts: &[String],
+    new_phrase: bool,
+    rejoin: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "device": device,
         "cut": cuts,
         "new_phrase": if new_phrase { "saved" } else { "none" },
+        // always present: null when the spaces were rejoined (or there were none)
+        "rejoin": rejoin,
     })
 }
 
-pub(crate) fn render_use(device: &str, cuts: &[String], new_phrase: bool) -> String {
+pub(crate) fn render_use(
+    device: &str,
+    cuts: &[String],
+    new_phrase: bool,
+    rejoin: Option<&str>,
+    team: &TeamId,
+) -> String {
     let mut out = format!("This computer is now a device of the team ({device}).");
     for c in cuts {
         out.push_str(&format!("\nRemoved device {c}."));
@@ -279,6 +292,13 @@ pub(crate) fn render_use(device: &str, cuts: &[String], new_phrase: bool) -> Str
     } else {
         "\nThe old phrase no longer works and no new phrase was saved."
     });
+    if let Some(why) = rejoin {
+        out.push_str(&format!(
+            "\nRecovered, but the spaces could not be rejoined yet ({}). Your next sync retries it: sshub sync-now --team {}.",
+            crate::team::words::humanize(why).trim_end_matches('.'),
+            team.hex()
+        ));
+    }
     out
 }
 
@@ -426,9 +446,17 @@ fn run_use(ctx: &Ctx, u: &UseArgs, json: bool) -> Result<i32> {
     let saved = fresh.is_some();
     let r = use_phrase(ctx, c, &words, &u.cuts, fresh).map_err(fail)?;
     if json {
-        print_json(&use_json(&r.new_device, &u.cuts, saved))?;
+        print_json(&use_json(
+            &r.new_device,
+            &u.cuts,
+            saved,
+            r.rejoin.as_deref(),
+        ))?;
     } else {
-        println!("{}", render_use(&r.new_device, &u.cuts, saved));
+        println!(
+            "{}",
+            render_use(&r.new_device, &u.cuts, saved, r.rejoin.as_deref(), &c.team)
+        );
     }
     Ok(0)
 }
