@@ -19,6 +19,7 @@ check "team-a has the team and the space main" "tp team-a team list | grep -q ac
 for h in web1 db1 api1; do add_host team-a $h; done
 show "team-a publishes three hosts into main" tp team-a team publish web1 db1 api1 --space main --json
 check "three hosts were published" "[ \"\$(printf '%s' '$LAST_OUT' | pjq '.published | length')\" = 3 ]"
+check "the Hub took the publish (delivered is true)" "printf '%s' '$LAST_OUT' | pjq -e '.delivered == true' >/dev/null"
 
 team_invite team-a bea writer --space main
 team_join team-b "$LINK" team-a bea
