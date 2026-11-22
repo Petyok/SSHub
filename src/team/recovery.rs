@@ -116,6 +116,10 @@ fn op_profile() -> TeamArgon2 {
 pub struct RecoveryUse {
     pub new_device: DeviceId,
     pub new_phrase: Option<Vec<String>>,
+    /// Why the restored device could not rejoin its member's spaces yet (the roster half is committed and the
+    /// phrase is burned either way): `None` when it did, or when there was nothing to rejoin. The
+    /// rejoin is not retried automatically; the caller shows the text.
+    pub rejoin: Option<String>,
 }
 
 /// What `use_phrase_with` does beyond adding the new device.
@@ -182,9 +186,64 @@ pub fn use_phrase_with(
     phrase: &[String],
     opts: &UseOpts,
 ) -> Result<RecoveryUse> {
-    let (used, rec) = use_phrase_local(paths, store, team, member, phrase, opts)?;
+    let (mut used, rec) = use_phrase_local(paths, store, team, member, phrase, opts)?;
     publish_use(paths, team, &rec)?;
+    // A restored owner or admin device (no other admin existed) re-enters its member's spaces by itself (Q8); a
+    // held writer waits for a space admin (`roster::space_device_add`).
+    let roster_db = domain::open(paths, team, team, DomainKind::Roster)?;
+    let restored = roster::members(&roster_db)?.iter().any(|m| {
+        m.device == used.new_device
+            && m.state == roster::MemberState::Active
+            && matches!(
+                m.role,
+                sshub_sync_proto::team::Role::Owner | sshub_sync_proto::team::Role::Admin
+            )
+    });
+    if restored {
+        // the use itself succeeded (roster half committed, phrase burned): a failed rejoin is reported, not raised
+        used.rejoin = rejoin_spaces(paths, store, team, &used.new_device)
+            .err()
+            .map(|e| format!("{e:#}"));
+    }
     Ok(used)
+}
+
+/// The restored device signs, in every space its member administers, the one `ShareMemberAdd` that names only
+/// itself (the authority accepts it because the roster lists the device as an active owner or admin device of a
+/// member that is a space admin through another device), and delivers it: a round to read the space, the append,
+/// a round to push it. Needs the Hub to admit the device for that one step (lane H, `share_self_add_eligible`).
+fn rejoin_spaces(
+    paths: &ProfilePaths,
+    store: &dyn PasswordStore,
+    team: &TeamId,
+    device: &DeviceId,
+) -> Result<()> {
+    use crate::team::client::{round_over, SshHub};
+    let new = domain::identity(paths, store, team)?;
+    let round = || -> Result<()> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::team::agent::with_key(&new, |agent| {
+            round_over(
+                paths,
+                team,
+                &new,
+                crate::store::now_ts(),
+                &SshHub {
+                    agent,
+                    cancel: &cancel,
+                },
+            )
+        })
+        .map(|_| ())
+    };
+    // 1. read: the spaces' logs reach this machine
+    round()?;
+    let added = self_add_spaces(paths, &new, team, device)?;
+    // 2. push
+    if added {
+        round()?;
+    }
+    Ok(())
 }
 
 /// One roster round as the recovery device: its ops (add, cuts, replace) reach the Hub.
@@ -207,6 +266,61 @@ fn publish_use(paths: &ProfilePaths, team: &TeamId, rec: &DeviceIdentity) -> Res
         Ok(_) => Ok(()),
         Err(why) => bail!("the Hub did not take the recovery: {why}"),
     }
+}
+
+/// The signing half of `rejoin_spaces` (no network): the one self-signed `ShareMemberAdd` in every space the
+/// member administers. True when at least one was appended.
+pub(crate) fn self_add_spaces(
+    paths: &ProfilePaths,
+    new: &DeviceIdentity,
+    team: &TeamId,
+    device: &DeviceId,
+) -> Result<bool> {
+    use sshub_sync_proto::team::{HistoryMode, Role, ShareMember};
+    let roster_db = domain::open(paths, team, team, DomainKind::Roster)?;
+    let me = roster::members(&roster_db)?
+        .into_iter()
+        .find(|m| m.device == *device)
+        .ok_or_else(|| anyhow::anyhow!("the recovered device is not in the roster"))?;
+    let mut added = false;
+    for sp in roster::spaces(&roster_db)? {
+        let Ok(sdb) = domain::open_share(paths, team, &sp.share, &roster_db) else {
+            continue;
+        };
+        if !roster::share_self_add_eligible(&roster_db, &sdb, device)? {
+            continue;
+        }
+        let rows = roster::space_members(&sdb)?;
+        let Some(other) = rows.iter().find(|r| {
+            r.member == me.member && r.role == Role::Admin && r.state == roster::MemberState::Active
+        }) else {
+            continue;
+        };
+        let basis = crate::team::invite::signer_basis(&sdb, &other.device)?;
+        roster::append(
+            &sdb,
+            new,
+            OpBody::Team(TeamOp::ShareMemberAdd {
+                share: sp.share,
+                members: vec![ShareMember {
+                    member: me.member,
+                    device: new.public(),
+                    name: me.name.clone(),
+                    role: Role::Admin,
+                    invite: None,
+                }],
+                history: HistoryMode::Full,
+                baseline: sdb.sync_state_hash()?,
+                rotate: None,
+                pending_rewrap: Vec::new(),
+                history_links: Vec::new(),
+                grants: Vec::new(),
+                basis,
+            }),
+        )?;
+        added = true;
+    }
+    Ok(added)
 }
 
 /// The local half of the use: every op judged and appended on this machine, signed by the recovery device.
@@ -286,6 +400,7 @@ pub(crate) fn use_phrase_local(
         RecoveryUse {
             new_device: new.public().device_id(),
             new_phrase,
+            rejoin: None,
         },
         rec,
     ))

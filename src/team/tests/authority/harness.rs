@@ -544,32 +544,39 @@ impl W {
 
     /// A fresh world with the same domain, team, kind and relay, fed `order` in slices of `chunk` (one settle
     /// per slice).
+    /// A `sync_meta` row (what `open_share` and the engine write for the share authority's local inputs).
+    pub fn set_meta(&self, key: &str, value: &[u8]) {
+        self.store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )?;
+                Ok(())
+            })
+            .expect("set meta");
+    }
+
     pub fn replay(&self, order: &[Op], chunk: usize) -> W {
         let mut w = W::fresh(self.kind, self.domain, self.team, self.relay.clone());
         w.lamport = self.lamport;
         w.clock = self.clock;
         w.chains = self.chains.clone();
-        let creator: Option<Vec<u8>> = self
-            .store
-            .with_conn(|c| {
-                Ok(c.query_row(
-                    "SELECT value FROM sync_meta WHERE key = 'share_creator'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?)
-            })
-            .expect("read share_creator");
-        if let Some(v) = creator {
-            w.store
+        for key in ["share_creator", "share_roster_devices"] {
+            let v: Option<Vec<u8>> = self
+                .store
                 .with_conn(|c| {
-                    c.execute(
-                        "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('share_creator', ?1)",
-                        params![v],
-                    )?;
-                    Ok(())
+                    Ok(
+                        c.query_row("SELECT value FROM sync_meta WHERE key = ?1", [key], |r| {
+                            r.get(0)
+                        })
+                        .optional()?,
+                    )
                 })
-                .expect("copy share_creator");
+                .expect("read meta");
+            if let Some(v) = v {
+                w.set_meta(key, &v);
+            }
         }
         for part in order.chunks(chunk.max(1)) {
             w.feed(part);

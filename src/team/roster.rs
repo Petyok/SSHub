@@ -899,6 +899,31 @@ pub fn remove_device(
     )
 }
 
+/// True when `device` may open a round on this space to add ITSELF (Q8): it is an active owner or admin device in
+/// the roster, not yet in the space log, and its member is an active admin of the space through another device.
+/// The Hub admits such a device for the space (read and push) and accepts exactly its one self-signed
+/// `ShareMemberAdd`; nothing else.
+pub fn share_self_add_eligible(
+    roster: &LauncherStore,
+    share: &LauncherStore,
+    device: &DeviceId,
+) -> Result<bool> {
+    let Some(row) = members(roster)?
+        .into_iter()
+        .find(|m| m.device == *device && m.state == MemberState::Active)
+    else {
+        return Ok(false);
+    };
+    if !matches!(row.role, Role::Owner | Role::Admin) {
+        return Ok(false);
+    }
+    let rows = space_members(share)?;
+    Ok(!rows.iter().any(|r| r.device == *device)
+        && rows.iter().any(|r| {
+            r.member == row.member && r.state == MemberState::Active && r.role == Role::Admin
+        }))
+}
+
 /// `team space add-device <device>`: a space admin adds a device of a member to every space that member is in.
 /// A device joins a space only through a `ShareMemberAdd` in that space's own log (the log is self-contained), so
 /// a device added to the roster alone (a recovery-added device, whose role is held at writer) has no spaces until

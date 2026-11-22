@@ -44,6 +44,11 @@ pub(crate) struct Ctx {
     /// A share's creator device (`sync_meta share_creator`, set by `open_share` from the applied roster
     /// `ShareCreate`; the second local input besides fork evidence). `None` in a roster or when unset.
     pub creator: Option<DeviceId>,
+    /// The roster's active devices with their member and role (`sync_meta share_roster_devices`, written from the
+    /// roster by the engine and the Hub: the third local input besides fork evidence and `share_creator`). Only the
+    /// self-signed `ShareMemberAdd` of a restored owner or admin device reads it; empty in a roster log and when
+    /// the key is missing (the rule then never fires).
+    pub roster_devices: HashMap<DeviceId, (MemberId, Role)>,
 }
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -55,6 +60,20 @@ fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?;
     v.map(|b| String::from_utf8(b).map_err(|_| anyhow!("sync_meta {key} is not text")))
         .transpose()
+}
+
+/// `[[device, member_hex16, role], ...]`; an entry that does not parse is dropped (fail closed).
+pub(crate) fn parse_roster_devices(text: Option<&str>) -> HashMap<DeviceId, (MemberId, Role)> {
+    let mut out = HashMap::new();
+    let Some(Ok(rows)) = text.map(serde_json::from_str::<Vec<(String, String, String)>>) else {
+        return out;
+    };
+    for (d, m, r) in rows {
+        if let (Ok(m), Some(r)) = (DomainId::parse(&m), Role::parse(&r)) {
+            out.insert(d, (m, r));
+        }
+    }
+    out
 }
 
 impl Ctx {
@@ -144,6 +163,11 @@ impl Ctx {
                 meta(conn, "share_creator")?
             } else {
                 None
+            },
+            roster_devices: if kind == DomainKind::Share {
+                parse_roster_devices(meta(conn, "share_roster_devices")?.as_deref())
+            } else {
+                HashMap::new()
             },
         })
     }
@@ -538,13 +562,17 @@ fn collect_defs(ctx: &Ctx, r: &Rec, t: &TeamOp, out: &mut Vec<GDef>) {
             registrar: via_recovery.then(|| signer.clone()),
         }),
         TeamOp::ShareMemberAdd { members, basis, .. } => {
+            // a restored device adding itself (Q8) is strictly junior to the member's other devices
+            let self_add = ctx.kind == DomainKind::Share
+                && members.len() == 1
+                && members[0].device.device_id() == *signer;
             for m in members {
                 out.push(GDef {
                     op: r.hash,
                     device: m.device.device_id(),
                     role: m.role,
                     base: Some(gref(basis)),
-                    add: 1,
+                    add: if self_add { 2 } else { 1 },
                     fixed: None,
                     member: m.member,
                     public: Some((m.device.clone(), m.name.clone())),

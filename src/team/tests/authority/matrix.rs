@@ -674,8 +674,13 @@ impl Run {
                 let mut members = Vec::new();
                 for e in f.get("members").and_then(Value::as_array).expect("members") {
                     let who = e[0].as_str().expect("actor");
+                    // an optional third element names the member the device belongs to (default: its own)
+                    let member = match e.get(2).and_then(Value::as_str) {
+                        Some(of) => self.member(of),
+                        None => self.member(who),
+                    };
                     members.push(ShareMember {
-                        member: self.member(who),
+                        member,
                         device: self.pubkey(who),
                         name: who.trim_start_matches('@').to_string(),
                         role: role_of_str(e[1].as_str().expect("role")),
@@ -887,6 +892,21 @@ impl Run {
             self.w.decide(&op, false);
             self.w.settle_now();
         } else if s.get("settle").is_some() {
+            self.w.settle_now();
+        } else if let Some(rd) = s.get("roster_devices") {
+            // the roster's active devices as the engine writes them into the share (Q8 input)
+            let mut rows = Vec::new();
+            for (dev, v) in rd.as_object().expect("roster_devices object") {
+                let (member, role) = (v[0].as_str().unwrap(), v[1].as_str().unwrap());
+                self.ensure(dev);
+                let d = self.device(dev);
+                let mem = self.member(member);
+                rows.push((d, mem.hex(), role.to_string()));
+            }
+            self.w.set_meta(
+                "share_roster_devices",
+                serde_json::to_string(&rows).unwrap().as_bytes(),
+            );
             self.w.settle_now();
         } else if let Some(c) = s.get("check") {
             return self.check_on(&self.w, c);
