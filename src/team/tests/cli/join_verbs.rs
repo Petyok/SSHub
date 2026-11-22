@@ -438,7 +438,7 @@ fn recover_errors_read_like_the_other_hub_errors() {
     let text = recover_reason("team-hub:2222", &format!("Can't recover: {raw}"));
     assert_eq!(
         text,
-        "the Hub at team-hub:2222 refused the recovery key (the peer closed the connection; ssh said: hub@team-hub: Permission denied (publickey).)"
+        "the Hub at team-hub:2222 refused the recovery key (the peer closed the connection; ssh said: hub@team-hub: Permission denied (publickey))"
     );
     let full = crate::team::words::cant("recover", &text, &["Check the phrase and the card."]);
     assert_eq!(full.matches("Can't recover").count(), 1, "{full}");

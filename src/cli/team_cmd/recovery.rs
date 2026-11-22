@@ -430,6 +430,7 @@ pub(crate) fn recover_reason(hub: &str, text: &str) -> String {
     }
     if t.starts_with("offline: ") || t.starts_with("failed: ") {
         let why = crate::team::bootstrap::plain_transport(t);
+        let why = why.trim_end_matches('.');
         return if why.contains("Permission denied") {
             format!("the Hub at {hub} refused the recovery key ({why})")
         } else {
