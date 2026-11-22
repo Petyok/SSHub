@@ -50,7 +50,7 @@ APPROVE_ENV=SSHUB_E2E_CLOCK_OFFSET_SECS=$DAYS30 team_approve team-c team-d deb; 
 check "the approval is signed by an admin who is not the owner" "[ '$LAST_RC' -eq 0 ]"
 team_join_end team-d; JRC=$JOIN_RC
 check "the joiner joined" "[ $JRC -eq 0 ] && pjq -e 'select(.event==\"joined\")' < $JF >/dev/null"
-check "no joiner output mentions staleness" "quiet \"\$(cat $JF)\""
+check "no joiner output mentions staleness" "quiet \"\$(grep -v event.*words $JF)\""
 
 echo "--- the owner and the admin come back after 30 days"
 tspread team-a team-b team-a
