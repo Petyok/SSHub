@@ -363,6 +363,12 @@ fn run_new(ctx: &Ctx, args: &[String], json: bool) -> Result<i32> {
     tty::phrase_screen(&phrase)?;
     engine::register(&ctx.paths, ctx.secrets(), &team, &phrase)?;
     let d = super::deliver(ctx, &team);
+    // the registration is what the Hub must have before the phrase is any use
+    let _ = crate::team::status::set_recovery_pending(
+        &ctx.paths,
+        &team,
+        (!d.delivered()).then(|| ctx.now()),
+    );
     let (card, member) = my_card(ctx, &team)?;
     let card = card_encode(&card);
     if json {

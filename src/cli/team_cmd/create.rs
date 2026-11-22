@@ -129,13 +129,14 @@ pub(crate) fn create_json(
     team: &TeamId,
     space: &ShareId,
     name: &str,
-    saved: bool,
+    recovery: &str,
 ) -> serde_json::Value {
     serde_json::json!({
         "team": team.hex(),
         "space": space.hex(),
         "name": name,
-        "recovery": if saved { "saved" } else { "skipped" },
+        // "saved" (on the Hub), "pending" (saved here, not on the Hub yet) or "skipped"
+        "recovery": recovery,
     })
 }
 
@@ -160,9 +161,14 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<i32> {
     if !json {
         println!("{}", created_text(&a.name));
     }
-    let saved = if offers_phrase(tty::is_tty(), a.no_recovery) {
+    let recovery = if offers_phrase(tty::is_tty(), a.no_recovery) {
         match offer_phrase(ctx, &team) {
-            Ok(()) => true,
+            Ok(true) => "saved",
+            Ok(false) => {
+                // The team exists and the phrase is saved here; only the Hub has not got it yet.
+                eprintln!("{}", crate::team::status::recovery_pending_text(&team));
+                "pending"
+            }
             Err(e) => {
                 // The team exists and stays; only the phrase was not saved.
                 let text = match e.downcast_ref::<Refusal>() {
@@ -178,26 +184,36 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<i32> {
                     "The team was created and nothing else changed. Run sshub team recovery new to try again."
                 );
                 if json {
-                    print_json(&create_json(&team, &space, &a.name, false))?;
+                    print_json(&create_json(&team, &space, &a.name, "skipped"))?;
                 }
                 return Ok(1);
             }
         }
     } else {
         eprintln!("{NO_PHRASE_WARNING}");
-        false
+        "skipped"
     };
     if json {
-        print_json(&create_json(&team, &space, &a.name, saved))?;
+        print_json(&create_json(&team, &space, &a.name, recovery))?;
     }
     Ok(0)
 }
 
 /// The screen of 3.15 2a, then the registration; the phrase leaves this
-/// function only into the register call.
-fn offer_phrase(ctx: &Ctx, team: &TeamId) -> Result<()> {
+/// function only into the register call. `Ok(true)`: the Hub has the registration (a round
+/// followed it); `Ok(false)`: saved here only, and `team status` says so until a round pushes it.
+fn offer_phrase(ctx: &Ctx, team: &TeamId) -> Result<bool> {
     let phrase = engine::generate_phrase();
     tty::phrase_screen(&phrase)?;
     engine::register(&ctx.paths, ctx.secrets(), team, &phrase)?;
-    Ok(())
+    Ok(register_delivered(ctx, team))
+}
+
+/// Push a registration just made, and remember whether it reached the Hub. The failure line is
+/// the caller's (it has its own words); nothing is printed here.
+pub(crate) fn register_delivered(ctx: &Ctx, team: &TeamId) -> bool {
+    let d = super::delivery_of(&crate::team::client::round(&ctx.paths, team));
+    let at = if d.delivered() { None } else { Some(ctx.now()) };
+    let _ = crate::team::status::set_recovery_pending(&ctx.paths, team, at);
+    d.delivered()
 }

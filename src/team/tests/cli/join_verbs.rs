@@ -110,7 +110,7 @@ fn recovery_card_roundtrip() {
 
 #[test]
 fn create_json_shape_skipped_recovery() {
-    let v = create_json(&id(1), &id(2), "Acme", false);
+    let v = create_json(&id(1), &id(2), "Acme", "skipped");
     assert_eq!(
         v,
         serde_json::json!({
@@ -118,8 +118,12 @@ fn create_json_shape_skipped_recovery() {
         })
     );
     assert_eq!(
-        create_json(&id(1), &id(2), "Acme", true)["recovery"],
+        create_json(&id(1), &id(2), "Acme", "saved")["recovery"],
         "saved"
+    );
+    assert_eq!(
+        create_json(&id(1), &id(2), "Acme", "pending")["recovery"],
+        "pending"
     );
     assert!(name_refusal("a/b")
         .unwrap()
