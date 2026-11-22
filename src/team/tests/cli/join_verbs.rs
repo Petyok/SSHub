@@ -13,7 +13,7 @@ use crate::cli::team_cmd::invite::{
 };
 use crate::cli::team_cmd::recovery::{
     card_encode, card_parse, memory_gate, new_gate, parse, parse_mem_available, parse_phrase,
-    use_gate, Card, Cmd,
+    render_use, use_gate, use_json, Card, Cmd,
 };
 use crate::cli::team_cmd::tty;
 
@@ -393,4 +393,41 @@ fn recovery_reject_is_parsed_with_team_and_json_and_no_other_flags() {
             || parse(&s(&["reject", "--bogus"])).is_err()
     );
     assert!(parse(&s(&["reject", "--bogus"])).is_err());
+}
+
+#[test]
+fn recovery_use_reports_a_failed_rejoin_and_json_always_has_the_key() {
+    let team = DomainId([1; 8]);
+    let cuts = vec!["aaaaaaaaaaaaaaaa".to_string()];
+    // rejoined (or nothing to rejoin): no extra line, `"rejoin": null`
+    let ok = render_use("bbbbbbbbbbbbbbbb", &cuts, true, None, &team);
+    assert!(!ok.contains("Recovered, but"), "{ok}");
+    assert_eq!(
+        use_json("bbbbbbbbbbbbbbbb", &cuts, true, None)["rejoin"],
+        serde_json::Value::Null
+    );
+    // failed rejoin: the contract line with the sync command, exit stays 0 (the caller returns Ok)
+    let bad = render_use(
+        "bbbbbbbbbbbbbbbb",
+        &cuts,
+        false,
+        Some("the Hub did not answer"),
+        &team,
+    );
+    assert!(
+        bad.ends_with("Recovered, but the spaces could not be rejoined yet (the Hub did not answer). Your next sync retries it: sshub sync-now --team 0101010101010101."),
+        "{bad}"
+    );
+    assert!(crate::team::words::is_clean(&bad).is_ok(), "{bad}");
+    let j = use_json(
+        "bbbbbbbbbbbbbbbb",
+        &cuts,
+        false,
+        Some("the Hub did not answer"),
+    );
+    assert_eq!(j["rejoin"], "the Hub did not answer");
+    assert_eq!(j["new_phrase"], "none");
+    // a raw reason code in the text never reaches the line
+    let raw = render_use("b", &[], true, Some("team-void:cosign-later"), &team);
+    assert!(!raw.contains("team-void"), "{raw}");
 }
