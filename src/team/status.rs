@@ -246,7 +246,13 @@ pub fn collect_for(
             devices,
             last_admin_report: last_admin_report(&store, &admins, now)?,
             admin_lines,
-            notices: notices(&store, &members, device, hosts_is_empty)?,
+            notices: {
+                let mut n = notices(&store, &members, device, hosts_is_empty)?;
+                if recovery_pending(paths, team) {
+                    n.push(recovery_pending_text(team));
+                }
+                n
+            },
             receipts,
             rollback,
         }),
@@ -292,6 +298,49 @@ pub(crate) fn stub_facts(stub: &str) -> Option<(String, i64)> {
         .ok()?;
     let by = line.split_once("admin=\"")?.1.split('"').next()?;
     (!by.is_empty()).then(|| (by.to_string(), at))
+}
+
+/// `<team dir>/recovery-pending`: the time a recovery phrase was saved here without the Hub having
+/// got the registration (the round after it failed). A later round that completed well, after that
+/// time, has pushed it; `team status` says so until then.
+fn pending_path(paths: &ProfilePaths, team: &TeamId) -> std::path::PathBuf {
+    domain::team_dir(paths, team).join("recovery-pending")
+}
+
+/// Record (`at = Some`) or clear (`None`) that the registration has not reached the Hub.
+pub fn set_recovery_pending(paths: &ProfilePaths, team: &TeamId, at: Option<i64>) -> Result<()> {
+    let path = pending_path(paths, team);
+    match at {
+        Some(t) => std::fs::write(&path, t.to_string())?,
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
+/// The sentence shown while the registration is not on the Hub.
+pub fn recovery_pending_text(team: &TeamId) -> String {
+    format!(
+        "Your recovery phrase is saved on this computer but has not reached the Hub yet, so it cannot be used to recover until it does. It goes out with your next sync: sshub sync-now --team {}.",
+        team.hex()
+    )
+}
+
+/// Still pending: the flag exists and no round completed well after it was set.
+fn recovery_pending(paths: &ProfilePaths, team: &TeamId) -> bool {
+    let Some(since) = std::fs::read_to_string(pending_path(paths, team))
+        .ok()
+        .and_then(|t| t.trim().parse::<i64>().ok())
+    else {
+        return false;
+    };
+    !client::last_round(paths, team)
+        .ok()
+        .flatten()
+        .is_some_and(|l| l.ok && l.at >= since)
 }
 
 /// What this device must be told about itself (plan 3.15): a cut signed by a recovery that names

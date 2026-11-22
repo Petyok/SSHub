@@ -2294,3 +2294,69 @@ fn a_failed_rejoin_heals_in_the_next_plain_sync_round() {
     client::round_over(&n.paths, &w.team, &n.id, t + 40, &hub).unwrap();
     assert_eq!(mine(&hub.store(&share)), 1, "no second self-add");
 }
+
+#[test]
+fn a_recovery_registration_reaches_the_hub_and_its_keys_only_with_a_roster_round() {
+    // The e2e sequence of Q8: a solo owner creates the team (the claim door delivers the genesis), registers a
+    // recovery phrase, publishes a host, then loses the device. Measured here, each step:
+    use crate::team::hub::{admit, Admit};
+    use crate::team::recovery::{derive, register};
+    let w = world(1);
+    let share = w.add_space("main");
+    let hub = LocalHub::of(&w); // what the claim door left on the Hub: the genesis and the space
+    crate::team::authkeys::render(&hub.paths).unwrap();
+    let phrase: Vec<String> = [
+        "abacus",
+        "abdomen",
+        "abdominal",
+        "abide",
+        "abiding",
+        "ability",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let owner_member = ids::member_id(&w.team, &w.owner.id.public().ed25519_pub);
+    // `team create` offers the phrase: register appends locally (lane C's create verb does not deliver)
+    register(&w.owner.paths, &w.owner.secrets, &w.team, &phrase).unwrap();
+    // `team publish`: a host op in the space, local
+    {
+        let roster = w.owner.roster(&w.team);
+        let sh = domain::open_share(&w.owner.paths, &w.team, &share, &roster).unwrap();
+        add_host(&sh, &w.owner.id, "keep1");
+    }
+    let rec = derive(&w.team, &owner_member, &phrase).unwrap();
+    let rec_dev = rec.public().device_id();
+    let rendered = || {
+        std::fs::read_to_string(
+            crate::team::authkeys::hub_dir(&hub.paths).join("authorized_keys.rendered"),
+        )
+        .unwrap()
+    };
+
+    // (a) measured: the Hub holds no registration yet, so the recovery key has no line and cannot log in
+    assert!(matches!(
+        admit(&hub.paths, &rec_dev, &w.team).unwrap(),
+        Admit::Refused(_)
+    ));
+    assert!(
+        !rendered().contains(&rec_dev),
+        "no key line for the recovery device"
+    );
+
+    // (b) and (c) measured: one ROSTER round of the owner delivers it; the Hub renders after the commit and
+    // the renderer lists the recovery device
+    *hub.asker.lock().unwrap() = w.owner.dev();
+    assert!(round(&w, &w.owner, &hub, now()).roster.is_ok());
+    assert!(
+        rendered().contains(&format!("team-serve --device {rec_dev}")),
+        "the commit re-rendered, with the recovery key"
+    );
+    assert_eq!(
+        admit(&hub.paths, &rec_dev, &w.team).unwrap(),
+        Admit::Ok {
+            team: w.team,
+            kind: DomainKind::Roster
+        }
+    );
+}

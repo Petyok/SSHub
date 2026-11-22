@@ -297,6 +297,7 @@ fn publish_cmd(ctx: &Ctx, args: &[String]) -> Result<i32> {
         hosts.push(host);
     }
     let mut done = Vec::new();
+    let mut changed = false;
     for host in &hosts {
         let out = publish::publish(
             &ctx.paths,
@@ -320,10 +321,17 @@ fn publish_cmd(ctx: &Ctx, args: &[String]) -> Result<i32> {
                 println!("{line}");
             }
         }
+        changed |= !out.unchanged;
         done.push((out.host, out.uid, out.pin));
     }
+    // What was published only counts once the Hub has it: one round, through the shared helper.
+    let d = if changed {
+        super::deliver(ctx, &team)
+    } else {
+        super::Delivery::default()
+    };
     if p.json() {
-        print_json(&published_json(&done))?;
+        print_json(&d.json(published_json(&done)))?;
     }
     Ok(0)
 }
