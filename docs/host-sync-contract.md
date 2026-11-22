@@ -1792,7 +1792,13 @@ carries a team table and never sees a team op.
   `body_tier(Team(_))` is Green; the content tier of a team op comes only from `review::tier_of` inside the settle. `kind_of(conn)` reads the meta keys
   below; a database without them is Personal.
 - **sync_meta keys** (set by `domain::open`, which refuses a file whose meta differs): `domain` (hex16), `domain_kind` (`roster` or `share`), `team` (hex16);
-  a share also holds `genesis` = the hash of the roster `ShareCreate` it was opened from.
+  a share also holds `genesis` = the hash of the roster `ShareCreate` it was opened from, `share_creator` = the device that signed it, and
+  `share_roster_devices` (below).
+- **Share roster devices (non-op input).** `share_roster_devices` is JSON `[[device_hex16, member_hex16, role]]`, sorted by device: the roster's active devices
+  (state `active`, not held, not cut, not the relay, not a recovery key) with their role. It is written into EVERY `share-*.db` beside the roster by
+  `domain::publish_roster_devices`, which `team_settle` calls after each roster settle (so on a client and on the Hub alike), and by `domain::open_share`
+  at open. It is an input of the authority function like `share_creator`, not an op; a missing or malformed value means the self-add rule below never
+  fires (fail closed).
 - **Files.** `<profile root>/teams/<team hex16>/roster.db` and `share-<hex16>.db`, mode 0600, WAL, `busy_timeout` 30 s; device key `device.key` in the same
   directory (passphrase entry `team-key:<hex16>`); the Hub identity is `<profile root>/team-hub/device.key` (entry `team-hub-key`). Domain API:
   `team_dir`, `open`, `open_share` (the only way to create or first-open a share; refuses unless the roster holds the same `ShareCreate` Applied; it
@@ -1813,7 +1819,11 @@ carries a team table and never sees a team op.
   reason `team-unsettled`, then `team_settle` runs once per chunk that inserted a row. Outcomes: wrong domain `Rejected("domain mismatch")`; a body the gate
   refuses `Rejected("not allowed here")`; unknown author `Rejected("gap: unknown author")` (retried, not stored); over a per-device or per-member quota
   `Rejected("over quota")`; domain at its cap `Rejected("domain full")`. Void bytes count against the quotas (numbers in 4p). A final Void state reports
-  as progress (stored), Pending as pending.
+  as progress (stored), Pending as pending. **Self-add exception (solo-owner recovery):** in a share log a `ShareMemberAdd` from a device not yet known there
+  is not refused as an unknown author when it has exactly this shape: one member, that member's device is the signer, no `rotate`, no `pending_rewrap`, no
+  `history_links`, no `grants`, and `share_roster_devices` lists the signer. The signer's key comes from the op itself, the op is stored
+  `pending/team-unsettled`, and the authority decides whether it is valid (only a device the roster lists as owner or admin of a member who is already a
+  share admin can add itself, as that role). Every other op from an unknown signer stays `gap: unknown author`.
 - **Local append** (team path of `append_local_on`): no `register`; refuse unless the signer is an active member or relay row (or the genesis creator of an
   empty log); stamp `domain` from `sync_meta`; refuse with `allowed` BEFORE signing; insert as `pending/team-unsettled`, settle, never force `Approved`, so a
   reader's op is stored Void and the chain stays contiguous. `sync_append_local_with` and `sync_append_local_batch_with` assign the seqs inside the one

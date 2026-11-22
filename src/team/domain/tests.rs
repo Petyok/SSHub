@@ -190,6 +190,17 @@ fn open_share_needs_an_applied_share_create_in_the_roster() {
         })
         .unwrap();
     assert_eq!(creator, signer.as_bytes());
+    // a freshly opened space already carries the roster's active devices (none in this roster)
+    let listed: Vec<u8> = space
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM sync_meta WHERE key = 'share_roster_devices'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(listed, b"[]");
     // a share opened raw has no creator, so its genesis stays void
     let raw = open(&p2, &team, &tid(9), DomainKind::Share).unwrap();
     let none: i64 = raw
