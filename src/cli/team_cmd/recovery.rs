@@ -420,6 +420,41 @@ fn run_replace(ctx: &Ctx, args: &[String], no_new_phrase: bool, json: bool) -> R
     Ok(0)
 }
 
+/// The reason of a failed `team recovery use` in plain words: the doubled `Can't recover:` goes, and
+/// an ssh failure reads like the other Hub errors (`the Hub at <addr> refused the recovery key
+/// (ssh said: ...)`), never `offline: ... | exit Some(255)`.
+pub(crate) fn recover_reason(hub: &str, text: &str) -> String {
+    let mut t = text.trim();
+    while let Some(rest) = t.strip_prefix("Can't recover: ") {
+        t = rest.trim();
+    }
+    if t.starts_with("offline: ") || t.starts_with("failed: ") {
+        let why = crate::team::bootstrap::plain_transport(t);
+        return if why.contains("Permission denied") {
+            format!("the Hub at {hub} refused the recovery key ({why})")
+        } else {
+            format!("the Hub at {hub} could not be reached ({why})")
+        };
+    }
+    t.trim_end_matches('.').to_string()
+}
+
+/// Run `f`; when it fails on a machine that had no copy of the team before, take back the team
+/// directory and the key entry it made, so a failed use never leaves a half-joined team.
+pub(crate) fn leave_nothing_behind<T>(
+    paths: &crate::profile::ProfilePaths,
+    store: &dyn crate::credentials::PasswordStore,
+    team: &TeamId,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let had_team = !domain::list(paths, team)?.is_empty();
+    let out = f();
+    if out.is_err() && !had_team {
+        let _ = domain::forget(paths, store, team);
+    }
+    out
+}
+
 fn run_use(ctx: &Ctx, u: &UseArgs, json: bool) -> Result<i32> {
     use_gate(tty::is_tty(), free_memory_bytes()).map_err(refuse)?;
     let line = tty::read_line_noecho("Recovery phrase (six words):")?;
@@ -435,16 +470,23 @@ fn run_use(ctx: &Ctx, u: &UseArgs, json: bool) -> Result<i32> {
     let fail = |e: anyhow::Error| {
         refuse(cant(
             "recover",
-            &format!("{e:#}"),
+            &recover_reason(&c.hub, &format!("{e:#}")),
             &["Check the phrase and the card."],
         ))
     };
-    // A machine that has no copy of the team yet fetches and verifies the member list first.
-    if domain::list(&ctx.paths, &c.team)?.is_empty() {
-        attach_hub(ctx, c, &words).map_err(fail)?;
-    }
+    // A failed use leaves nothing behind: a machine that had no copy of the team before gets its
+    // directory and key entry taken back, whichever step failed.
     let saved = fresh.is_some();
-    let r = use_phrase(ctx, c, &words, &u.cuts, fresh).map_err(fail)?;
+    let r = match leave_nothing_behind(&ctx.paths, ctx.secrets(), &c.team, || {
+        // A machine that has no copy of the team yet fetches and verifies the member list first.
+        if domain::list(&ctx.paths, &c.team)?.is_empty() {
+            attach_hub(ctx, c, &words)?;
+        }
+        use_phrase(ctx, c, &words, &u.cuts, fresh.clone())
+    }) {
+        Ok(r) => r,
+        Err(e) => return Err(fail(e)),
+    };
     if json {
         print_json(&use_json(
             &r.new_device,

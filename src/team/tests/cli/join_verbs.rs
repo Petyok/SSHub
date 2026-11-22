@@ -12,8 +12,8 @@ use crate::cli::team_cmd::invite::{
     parse_approve, parse_invite, refused_event, union_spaces, words_event, ApproveFail,
 };
 use crate::cli::team_cmd::recovery::{
-    card_encode, card_parse, memory_gate, new_gate, parse, parse_mem_available, parse_phrase,
-    render_use, use_gate, use_json, Card, Cmd,
+    card_encode, card_parse, leave_nothing_behind, memory_gate, new_gate, parse,
+    parse_mem_available, parse_phrase, recover_reason, render_use, use_gate, use_json, Card, Cmd,
 };
 use crate::cli::team_cmd::tty;
 
@@ -430,4 +430,83 @@ fn recovery_use_reports_a_failed_rejoin_and_json_always_has_the_key() {
     // a raw reason code in the text never reaches the line
     let raw = render_use("b", &[], true, Some("team-void:cosign-later"), &team);
     assert!(!raw.contains("team-void"), "{raw}");
+}
+
+#[test]
+fn recover_errors_read_like_the_other_hub_errors() {
+    let raw = "Can't recover: offline: the peer closed the connection | ssh stderr: hub@team-hub: Permission denied (publickey). | exit Some(255)";
+    let text = recover_reason("team-hub:2222", &format!("Can't recover: {raw}"));
+    assert_eq!(
+        text,
+        "the Hub at team-hub:2222 refused the recovery key (the peer closed the connection; ssh said: hub@team-hub: Permission denied (publickey).)"
+    );
+    let full = crate::team::words::cant("recover", &text, &["Check the phrase and the card."]);
+    assert_eq!(full.matches("Can't recover").count(), 1, "{full}");
+    assert!(
+        !full.contains("offline") && !full.contains("exit Some"),
+        "{full}"
+    );
+    let down = recover_reason("h:1", "offline: bad frame from the peer | exit Some(0)");
+    assert_eq!(
+        down,
+        "the Hub at h:1 could not be reached (bad frame from the peer)"
+    );
+    // another reason keeps its words, without a trailing dot
+    assert_eq!(
+        recover_reason("h:1", "the card is damaged."),
+        "the card is damaged"
+    );
+}
+
+#[test]
+fn a_failed_use_leaves_no_team_behind_but_a_success_or_an_old_team_stays() {
+    use crate::credentials::{FilePasswordStore, PasswordStore};
+    let team = DomainId([7; 8]);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = crate::profile::ProfilePaths {
+        data_root: dir.path().to_path_buf(),
+        id: "t".into(),
+        name: "t".into(),
+        root: dir.path().to_path_buf(),
+        config_file: dir.path().join("config.toml"),
+        ssh_config: dir.path().join("ssh_config"),
+        compat: true,
+    };
+    let creds = dir.path().join("credentials.json");
+    let store = FilePasswordStore::new(creds.clone());
+    let key = format!("team-key:{}", team.hex());
+    let half_join = || -> anyhow::Result<()> {
+        // what a use does before it fails: a team directory with a device key
+        crate::team::domain::identity(&paths, &store, &team)?;
+        anyhow::bail!("the Hub refused the recovery key")
+    };
+    let r = leave_nothing_behind(&paths, &store, &team, half_join);
+    assert!(r.is_err());
+    assert!(
+        !crate::team::domain::team_dir(&paths, &team).exists(),
+        "directory taken back"
+    );
+    assert_eq!(store.get(&key).unwrap(), None, "key entry taken back");
+    // a success keeps what it made
+    let ok = leave_nothing_behind(&paths, &store, &team, || {
+        crate::team::domain::identity(&paths, &store, &team)?;
+        crate::team::domain::open(
+            &paths,
+            &team,
+            &team,
+            crate::sync::domain_gate::DomainKind::Roster,
+        )?;
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert!(crate::team::domain::team_dir(&paths, &team).exists());
+    // a machine that already had the team keeps it when a later use fails
+    let r2 = leave_nothing_behind(&paths, &store, &team, || -> anyhow::Result<()> {
+        anyhow::bail!("again")
+    });
+    assert!(r2.is_err());
+    assert!(
+        crate::team::domain::team_dir(&paths, &team).exists(),
+        "an existing team is not forgotten"
+    );
 }
