@@ -2164,7 +2164,9 @@ fn a_solo_owner_on_a_new_machine_rejoins_the_space_through_the_hub() {
         "the space was read: {:?}",
         read.per_space
     );
-    assert!(self_add_spaces(&n.paths, &n.id, &w.team, &n.dev()).unwrap());
+    // the read round already signed and pushed the add (the heal in round_over): the explicit signing step of
+    // `rejoin_spaces` finds nothing left to do
+    assert!(!self_add_spaces(&n.paths, &n.id, &w.team, &n.dev()).unwrap());
     let push = client::round_over(&n.paths, &w.team, &n.id, t + 30, &hub).unwrap();
     assert!(
         push.per_space.iter().any(|(s, r)| *s == share && r.is_ok()),
@@ -2197,4 +2199,98 @@ fn a_solo_owner_on_a_new_machine_rejoins_the_space_through_the_hub() {
     *hub.asker.lock().unwrap() = stranger.dev();
     let r = round(&w, &stranger, &hub, t + 40);
     assert!(r.per_space.is_empty(), "{:?}", r.per_space);
+}
+
+#[test]
+fn a_failed_rejoin_heals_in_the_next_plain_sync_round() {
+    use crate::team::recovery::{register, use_phrase_local, UseOpts};
+    let w = world(1);
+    let share = w.add_space("main");
+    {
+        let roster = w.owner.roster(&w.team);
+        let sh = domain::open_share(&w.owner.paths, &w.team, &share, &roster).unwrap();
+        add_host(&sh, &w.owner.id, "keep1");
+    }
+    let phrase: Vec<String> = [
+        "abacus",
+        "abdomen",
+        "abdominal",
+        "abide",
+        "abiding",
+        "ability",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let owner_member = ids::member_id(&w.team, &w.owner.id.public().ed25519_pub);
+    register(&w.owner.paths, &w.owner.secrets, &w.team, &phrase).unwrap();
+    let hub = LocalHub::of(&w);
+    let t = now();
+    *hub.asker.lock().unwrap() = w.owner.dev();
+    round(&w, &w.owner, &hub, t);
+    let n = Node::new();
+    w.sync_copy(&n, false);
+    let (_, rec) = use_phrase_local(
+        &n.paths,
+        &n.secrets,
+        &w.team,
+        &owner_member,
+        &phrase,
+        &UseOpts {
+            cut: vec![w.owner.dev()],
+            new_phrase: None,
+        },
+    )
+    .unwrap();
+    *hub.asker.lock().unwrap() = rec.public().device_id();
+    assert!(client::round_over(&n.paths, &w.team, &rec, t + 10, &hub)
+        .unwrap()
+        .roster
+        .is_ok());
+
+    // the rejoin's own rounds fail: the Hub is down
+    *hub.asker.lock().unwrap() = n.dev();
+    hub.offline.store(true, Ordering::SeqCst);
+    assert!(client::round_over(&n.paths, &w.team, &n.id, t + 20, &hub)
+        .unwrap()
+        .roster
+        .is_err());
+    hub.offline.store(false, Ordering::SeqCst);
+
+    // the next PLAIN round (no recovery verb) reads the space, signs the self-add and pushes it
+    let r = client::round_over(&n.paths, &w.team, &n.id, t + 30, &hub).unwrap();
+    assert!(r.roster.is_ok(), "{:?}", r.roster);
+    assert!(
+        r.per_space.iter().any(|(s, x)| *s == share && x.is_ok()),
+        "{:?}",
+        r.per_space
+    );
+    let in_space = |db: &LauncherStore| {
+        roster::space_members(db).unwrap().into_iter().any(|m| {
+            m.device == n.dev() && m.role == Role::Admin && m.state == roster::MemberState::Active
+        })
+    };
+    assert!(in_space(&hub.store(&share)), "the Hub has the self-add");
+    let n_roster = n.roster(&w.team);
+    let n_share = domain::open_share(&n.paths, &w.team, &share, &n_roster).unwrap();
+    assert!(n_share
+        .list_hosts()
+        .unwrap()
+        .iter()
+        .any(|h| h.name == "keep1"));
+
+    // idempotent: another round adds nothing
+    let mine = |db: &LauncherStore| -> i64 {
+        db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM sync_ops WHERE device_id = ?1 AND kind = 'ShareMemberAdd'",
+                [n.dev()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(mine(&hub.store(&share)), 1);
+    client::round_over(&n.paths, &w.team, &n.id, t + 40, &hub).unwrap();
+    assert_eq!(mine(&hub.store(&share)), 1, "no second self-add");
 }

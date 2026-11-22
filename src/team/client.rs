@@ -653,7 +653,22 @@ fn round_with(
                 Ok(s)
             });
             let out = match opened {
-                Ok(store) => go(&store, *share, DomainKind::Share)?,
+                Ok(store) => {
+                    let mut out = go(&store, *share, DomainKind::Share)?;
+                    // A restored owner/admin device that is not in this space yet (its rejoin failed or
+                    // never ran, Q8): now that the space log is read, sign its own addition (no network)
+                    // and push it in this same round. Idempotent: once the add is in the log the device
+                    // is no longer eligible.
+                    if out.result.is_ok()
+                        && self_add_pending(paths, team, id, &roster_store, &store)
+                    {
+                        let again = go(&store, *share, DomainKind::Share)?;
+                        if again.result.is_ok() {
+                            out = again;
+                        }
+                    }
+                    out
+                }
                 Err(e) => Outcome {
                     result: Err(format!("{e:#}")),
                     offline: false,
@@ -689,6 +704,33 @@ fn remove_empty_space_db(paths: &ProfilePaths, team: &TeamId, share: &ShareId) {
         let mut p = base.clone().into_os_string();
         p.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+}
+
+/// Signs the Q8 self-add when this device is eligible for this (already read) space; true when an op was
+/// appended. A failure is logged and leaves the round as it was.
+fn self_add_pending(
+    paths: &ProfilePaths,
+    team: &TeamId,
+    id: &DeviceIdentity,
+    roster_store: &LauncherStore,
+    share: &LauncherStore,
+) -> bool {
+    let me = id.public().device_id();
+    match roster::share_self_add_eligible(roster_store, share, &me) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            eprintln!("sshub: self-add not checked: {e:#}");
+            return false;
+        }
+    }
+    match crate::team::recovery::self_add_spaces(paths, id, team, &me) {
+        Ok(added) => added,
+        Err(e) => {
+            eprintln!("sshub: could not add this device to the space: {e:#}");
+            false
+        }
     }
 }
 
