@@ -50,7 +50,8 @@ impl App {
             };
 
             let (stored_password, secret_readable) =
-                self.stored_secret_checked(&crate::credentials::host_key(managed.id));
+                // personal-only: keyring entry of a personal row
+                self.stored_secret_checked(&crate::credentials::host_key(managed.personal_id()));
             if !secret_readable {
                 self.host_notice = Some(
                     "Could not read the stored password from your credential store —                      the field is blank, and nothing is changed unless you type one"
@@ -222,7 +223,11 @@ impl App {
             };
             let saved_name = form.name.clone();
             if host_pw_changed {
-                if let Err(e) = self.put_secret(&crate::credentials::host_key(id), &form.password) {
+                // personal-only: keyring entry of a personal row
+                if let Err(e) = self.put_secret(
+                    &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(id)),
+                    &form.password,
+                ) {
                     self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
                 }
             }
@@ -324,7 +329,11 @@ impl App {
         let saved_name = name.to_string();
         if let Some(id) = form.id {
             if host_pw_changed {
-                if let Err(e) = self.put_secret(&crate::credentials::host_key(id), &form.password) {
+                // personal-only: keyring entry of a personal row
+                if let Err(e) = self.put_secret(
+                    &crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(id)),
+                    &form.password,
+                ) {
                     self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
                 }
             }
@@ -377,7 +386,11 @@ impl App {
             self.store.set_host_groups(created.id, &group_ids)?;
             if host_pw_changed {
                 if let Err(e) =
-                    self.put_secret(&crate::credentials::host_key(created.id), &form.password)
+                    // personal-only: keyring entry of a personal row
+                    self.put_secret(
+                        &crate::credentials::host_key(created.personal_id()),
+                        &form.password,
+                    )
                 {
                     self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
                 }

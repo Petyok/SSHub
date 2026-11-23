@@ -43,9 +43,9 @@ pub struct HopCred {
     /// argument of the hop's own ssh process.
     pub via: String,
     /// Where a remembered password for this hop is saved.
-    pub host_id: Option<i64>,
+    pub host_id: Option<crate::credentials::PersonalHostId>,
     /// Where a remembered key passphrase is saved.
-    pub identity_id: Option<i64>,
+    pub identity_id: Option<crate::credentials::PersonalIdentityId>,
     /// The hop identity's private key, to recognise its passphrase prompt.
     pub key_path: Option<String>,
     fetch: Fetch,
@@ -58,8 +58,8 @@ impl HopCred {
         user: Option<String>,
         host: String,
         via: String,
-        host_id: Option<i64>,
-        identity_id: Option<i64>,
+        host_id: Option<crate::credentials::PersonalHostId>,
+        identity_id: Option<crate::credentials::PersonalIdentityId>,
         key_path: Option<String>,
         fetch: Fetch,
     ) -> Self {
@@ -254,7 +254,7 @@ mod tests {
             user.map(String::from),
             host.into(),
             host.into(),
-            Some(1),
+            Some(crate::credentials::PersonalHostId::for_test(1)),
             None,
             None,
             Arc::new(move |class| {

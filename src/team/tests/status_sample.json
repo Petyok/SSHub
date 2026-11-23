@@ -1,0 +1,51 @@
+{
+  "verdict": "up_to_date",
+  "since": null,
+  "team": {
+    "id": "0101010101010101",
+    "name": "Acme",
+    "role": "admin",
+    "k": 2,
+    "k_eff": 2,
+    "spaces": [
+      {
+        "id": "0303030303030303",
+        "name": "main",
+        "hosts": 3,
+        "synced": 1800000000,
+        "held": 1
+      }
+    ],
+    "devices": [
+      {
+        "id": "bbbbbbbbbbbbbbbb",
+        "name": "laptop",
+        "member": "Boris",
+        "recovery": false
+      }
+    ],
+    "last_admin_report": 1799740800,
+    "admin_lines": [
+      "Admin changes need 2 admins to agree"
+    ],
+    "receipts": [
+      {
+        "removal": "abababababababababababababababababababababababababababababababab",
+        "reported": 2,
+        "total": 3,
+        "missing": [
+          {
+            "device": "cccccccccccccccc",
+            "name": "phone",
+            "age": 259200
+          }
+        ]
+      }
+    ],
+    "rollback": {
+      "domains": [
+        "0202020202020202"
+      ]
+    }
+  }
+}

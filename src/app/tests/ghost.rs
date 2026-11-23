@@ -676,7 +676,7 @@ fn ghost_completes_from_opt_in_host_history() {
         .store
         .create_host(&crate::store::NewHost::launcher("db", "10.0.0.7"))
         .unwrap();
-    app.active_session_mut().unwrap().meta.host_id = Some(created.id);
+    app.active_session_mut().unwrap().meta.host_id = Some(created.personal_id());
     app.store
         .record_command(Some(created.id), "docker ps", 100)
         .unwrap();
@@ -691,7 +691,8 @@ fn ghost_completes_from_opt_in_host_history() {
     // …but not when the user never opted in.
     let mut app = fixture(None);
     app.config.command_history.enabled = false;
-    app.active_session_mut().unwrap().meta.host_id = Some(7);
+    app.active_session_mut().unwrap().meta.host_id =
+        Some(crate::credentials::PersonalHostId::for_test(7));
     type_text(&mut app, "do");
     assert!(
         app.ghost_match().is_none(),
@@ -710,7 +711,7 @@ fn ghost_host_cache_reloads_on_limit_change() {
         .store
         .create_host(&crate::store::NewHost::launcher("db", "10.0.0.7"))
         .unwrap();
-    app.active_session_mut().unwrap().meta.host_id = Some(created.id);
+    app.active_session_mut().unwrap().meta.host_id = Some(created.personal_id());
     app.store
         .record_command(Some(created.id), "qq old", 100)
         .unwrap();

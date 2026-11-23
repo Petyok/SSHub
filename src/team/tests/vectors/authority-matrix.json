@@ -1,0 +1,942 @@
+[
+  {"name": "genesis_is_applied_and_roots_the_chain", "setup": "solo", "steps": [],
+   "expect": [{"label": "genesis", "state": "applied"}],
+   "roles": {"owner": "owner"}, "chains": {"owner": 1}, "roster": {"owner": "active"}},
+
+  {"name": "non_member_authority_op_is_void_not_member", "setup": "small",
+   "steps": [{"op": "m1", "by": "mallory", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "m1", "state": "void", "reason": "not-member"}], "roster": {"dave": "absent"}},
+
+  {"name": "non_member_content_in_share_is_void_not_member", "setup": "share",
+   "steps": [{"op": "h1", "by": "mallory", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "x", "address": "a.example"}}}}],
+   "expect": [{"label": "h1", "state": "void", "reason": "not-member"}]},
+
+  {"name": "reader_content_in_share_is_stored_void_role", "setup": "share",
+   "steps": [
+     {"add": ["owner", "rita", "reader"], "as": "addR"},
+     {"op": "h1", "by": "rita", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "x", "address": "a.example"}}}},
+     {"op": "h2", "by": "rita", "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "y", "address": "b.example"}}}}],
+   "expect": [{"label": "addR", "state": "applied"}, {"label": "h1", "state": "void", "reason": "role"},
+              {"label": "h2", "state": "void", "reason": "role"}],
+   "roles": {"rita": "reader"}},
+
+  {"name": "writer_content_in_share_is_applied_and_foreign_edit_is_an_edit", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "web", "address": "web.example"}}}},
+     {"op": "edit", "by": "owner", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "web2"}}}}],
+   "expect": [{"label": "addW", "state": "applied"}, {"label": "h1", "state": "applied"}, {"label": "edit", "state": "applied"}]},
+
+  {"name": "content_uid_derived_from_no_op_is_void", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "foreign", "fields": {"name": "x", "address": "a.example"}}}}],
+   "expect": [{"label": "h1", "state": "void", "reason": "uid"}]},
+
+  {"name": "share_host_with_local_only_field_is_void", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "x", "address": "a.example", "has_password": true}}}}],
+   "expect": [{"label": "h1", "state": "void", "reason": "local-only-field"}]},
+
+  {"name": "share_host_name_with_slash_is_void", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "a/b", "address": "a.example"}}}}],
+   "expect": [{"label": "h1", "state": "void", "reason": "name"}]},
+
+  {"name": "writer_adding_a_member_is_void_role", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "m1", "by": "wes", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "addW", "state": "applied"}, {"label": "m1", "state": "void", "reason": "role"}]},
+
+  {"name": "memberadd_member_id_of_another_key_is_void", "setup": "small",
+   "steps": [{"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "member_of": "erin"}}}],
+   "expect": [{"label": "m1", "state": "void", "reason": "member-id"}]},
+
+  {"name": "memberadd_basis_of_another_device_is_bad_basis", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA"},
+     {"op": "m1", "by": "a1", "body": {"MemberAdd": {"who": "dave", "role": "writer", "basis": "owner"}}}],
+   "expect": [{"label": "addA", "state": "applied"}, {"label": "m1", "state": "void", "reason": "bad-basis"}]},
+
+  {"name": "memberadd_same_device_twice_one_wins", "setup": "small",
+   "steps": [
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}},
+     {"op": "m2", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "counts": [{"labels": ["m1", "m2"], "applied": 1, "void": {"duplicate-device": 1}}]},
+
+  {"name": "memberdeviceadd_into_another_member_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "alice", "writer"]},
+     {"add": ["owner", "bob", "writer"]},
+     {"op": "d1", "by": "alice", "body": {"MemberDeviceAdd": {"member": "bob", "device": "alice2"}}}],
+   "expect": [{"label": "d1", "state": "void", "reason": "not-own-member"}]},
+
+  {"name": "memberroleset_of_unknown_member_is_void", "setup": "small",
+   "steps": [{"op": "r1", "by": "owner", "body": {"MemberRoleSet": {"member": "ghost", "role": "writer", "devices": [["ghost", 0]]}}}],
+   "expect": [{"label": "r1", "state": "void", "reason": "no-such-member"}]},
+
+  {"name": "team_policy_cosign_k_needs_the_owner", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"TeamPolicySet": {"admin_cosign_k": 3}}},
+     {"op": "p2", "by": "owner", "body": {"TeamPolicySet": {"min_format": 1, "admin_cosign_k": 1}}}],
+   "expect": [{"label": "p1", "state": "void", "reason": "role"}, {"label": "p2", "state": "applied"}]},
+
+  {"name": "removed_device_void_above_its_cut_applied_below", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"op": "h2", "by": "wes", "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "two", "address": "b.example"}}}},
+     {"cut": ["owner", "wes"], "as": "cut", "last_seq": 1},
+     {"op": "h3", "by": "wes", "body": {"HostUpsert": {"uid": "h3", "fields": {"name": "three", "address": "c.example"}}}}],
+   "expect": [{"label": "cut", "state": "applied"}, {"label": "h1", "state": "applied"},
+              {"label": "h2", "state": "void", "reason": "cut"}, {"label": "h3", "state": "void", "reason": "cut"}],
+   "roster": {"wes": "cut", "owner": "active"}},
+
+  {"name": "cut_at_the_head_voids_nothing_earlier", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"op": "h2", "by": "wes", "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "two", "address": "b.example"}}}},
+     {"cut": ["owner", "wes"], "as": "cut"},
+     {"op": "h3", "by": "wes", "body": {"HostUpsert": {"uid": "h3", "fields": {"name": "three", "address": "c.example"}}}}],
+   "expect": [{"label": "cut", "state": "applied"}, {"label": "h1", "state": "applied"}, {"label": "h2", "state": "applied"},
+              {"label": "h3", "state": "void", "reason": "cut"}]},
+
+  {"name": "backdated_lamport_cannot_change_authority", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"cut": ["owner", "wes"], "as": "cut", "lamport": 1},
+     {"op": "h2", "by": "wes", "lamport": 9000000, "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "two", "address": "b.example"}}}}],
+   "expect": [{"label": "cut", "state": "applied"}, {"label": "h1", "state": "applied"},
+              {"label": "h2", "state": "void", "reason": "cut"}]},
+
+  {"name": "repromotion_after_a_cut_revives_nothing", "setup": "small",
+   "steps": [
+     {"add": ["owner", "alice", "writer"], "as": "addA"},
+     {"cut": ["owner", "alice"], "as": "cutA"},
+     {"op": "promo", "by": "owner", "body": {"MemberRoleSet": {"member": "alice", "role": "admin", "devices": [["alice", 0]]}}},
+     {"op": "late", "by": "alice", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "cutA", "state": "applied"}, {"label": "promo", "state": "void", "reason": "cut-dominates"},
+              {"label": "late", "state": "void", "reason": "cut"}],
+   "roster": {"alice": "cut"}},
+
+  {"name": "junior_cannot_cut_senior", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["a1", "a2", "admin"], "as": "addA2"},
+     {"cut": ["a2", "a1"], "as": "bad"},
+     {"cut": ["a1", "a2"], "as": "good"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "applied"},
+              {"label": "bad", "state": "void", "reason": "junior-cut-senior"}, {"label": "good", "state": "applied"}],
+   "roster": {"a1": "active", "a2": "cut"}, "chains": {"a1": 2, "a2": 3}},
+
+  {"name": "senior_admin_cuts_junior_admin", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["a1", "a2", "admin"]},
+     {"cut": ["a1", "a2"], "as": "c"}],
+   "expect": [{"label": "c", "state": "applied"}], "roster": {"a2": "cut", "a1": "active"}},
+
+  {"name": "equal_rank_admin_cut_at_k_eff_1_is_one_signature", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"cut": ["a1", "a2"], "as": "c"}],
+   "expect": [{"label": "c", "state": "applied"}], "roster": {"a2": "cut", "a1": "active"}, "chains": {"a1": 2, "a2": 2}},
+
+  {"name": "equal_rank_admins_cutting_each_other_both_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"cut": ["a1", "a2"], "as": "c1", "feed": false},
+     {"cut": ["a2", "a1"], "as": "c2", "feed": false},
+     {"feed": ["c1", "c2"]}],
+   "expect": [{"label": "c1", "state": "void", "reason": "cut-conflict"}, {"label": "c2", "state": "void", "reason": "cut-conflict"}],
+   "roster": {"a1": "active", "a2": "active"}},
+
+  {"name": "one_admin_cuts_non_admin", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"cut": ["a1", "wes"], "as": "c"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "c", "state": "applied"}],
+   "roster": {"wes": "cut", "a1": "active"}},
+
+  {"name": "admin_cannot_cut_the_owner", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"cut": ["a1", "owner"], "as": "c"}],
+   "expect": [{"label": "c", "state": "void", "reason": "cut-owner"}], "roster": {"owner": "active"}},
+
+  {"name": "owner_cuts_any_admin", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["a1", "a2", "admin"]},
+     {"cut": ["owner", "a2"], "as": "c1"},
+     {"cut": ["owner", "a1"], "as": "c2"}],
+   "expect": [{"label": "c1", "state": "applied"}, {"label": "c2", "state": "applied"}],
+   "roster": {"a1": "cut", "a2": "cut", "owner": "active"}},
+
+  {"name": "writer_cannot_cut", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"add": ["owner", "xan", "writer"]},
+     {"cut": ["wes", "xan"], "as": "c"}],
+   "expect": [{"label": "c", "state": "void", "reason": "role"}], "roster": {"xan": "active"}},
+
+  {"name": "promote_while_cut_stays_cut", "setup": "small",
+   "steps": [
+     {"add": ["owner", "bob", "admin"]},
+     {"add": ["owner", "alice", "writer"]},
+     {"cut": ["owner", "alice"], "as": "cut", "feed": false},
+     {"op": "promo", "by": "bob", "feed": false, "body": {"MemberRoleSet": {"member": "alice", "role": "admin", "devices": [["alice", 0]]}}},
+     {"feed": ["cut", "promo"]}],
+   "expect": [{"label": "cut", "state": "applied"}, {"label": "promo", "state": "void", "reason": "cut-dominates"}],
+   "roster": {"alice": "cut"}, "permute": "all"},
+
+  {"name": "held_becomes_applied_when_the_basis_arrives", "setup": "small",
+   "steps": [
+     {"add": ["owner", "alice", "admin"], "as": "addA"},
+     {"op": "rs", "by": "owner", "feed": false, "body": {"MemberRoleSet": {"member": "alice", "role": "admin", "devices": [["alice", 0]]}}},
+     {"op": "child", "by": "alice", "body": {"MemberAdd": {"who": "bob", "role": "writer", "basis": {"op": "rs", "device": "alice"}}}},
+     {"check": {"expect": [{"label": "child", "state": "pending", "reason": "team-held"}], "held": 1, "roster": {"bob": "absent"}}},
+     {"feed": ["rs"]}],
+   "expect": [{"label": "rs", "state": "applied"}, {"label": "child", "state": "applied"}],
+   "held": 0, "roster": {"bob": "active"}},
+
+  {"name": "late_cut_cascade_voids_the_subtree_of_the_cut_admin", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["a1", "b", "writer"], "as": "addB"},
+     {"add": ["a1", "c", "admin"], "as": "addC"},
+     {"op": "badd", "by": "b", "body": {"MemberDeviceAdd": {"member": "b", "device": "b2"}}},
+     {"op": "cadd", "by": "c", "body": {"MemberAdd": {"who": "d", "role": "writer"}}},
+     {"cut": ["owner", "a1"], "as": "cutA", "last_seq": 0}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "cutA", "state": "applied"},
+              {"label": "addB", "state": "void", "reason": "cut"}, {"label": "addC", "state": "void", "reason": "cut"},
+              {"label": "badd", "state": "void", "reason": "not-member"}, {"label": "cadd", "state": "void", "reason": "not-member"}],
+   "roster": {"a1": "cut", "b": "absent", "c": "absent", "d": "absent", "owner": "active"}},
+
+  {"name": "late_cut_cascade_voids_the_content_of_the_members_it_admitted", "setup": "share",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["a1", "w", "writer"], "as": "addW"},
+     {"op": "h1", "by": "w", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"cut": ["owner", "a1"], "as": "cutA", "last_seq": 0}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "cutA", "state": "applied"},
+              {"label": "addW", "state": "void", "reason": "cut"}, {"label": "h1", "state": "void", "reason": "not-member"}],
+   "roster": {"w": "absent", "a1": "cut"}},
+
+  {"name": "a_voided_cut_restores_what_it_voided", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "wes", "writer"], "as": "addW"},
+     {"cut": ["a1", "wes"], "as": "cutW", "last_seq": 0},
+     {"op": "wadd", "by": "wes", "body": {"MemberDeviceAdd": {"member": "wes", "device": "wes2"}}},
+     {"check": {"expect": [{"label": "cutW", "state": "applied"}, {"label": "wadd", "state": "void", "reason": "cut"}],
+                "roster": {"wes": "cut", "wes2": "absent"}}},
+     {"cut": ["owner", "a1"], "as": "cutA", "last_seq": 0}],
+   "expect": [{"label": "cutA", "state": "applied"}, {"label": "cutW", "state": "void", "reason": "cut"},
+              {"label": "wadd", "state": "applied"}],
+   "roster": {"wes": "active", "wes2": "active", "a1": "cut"}},
+
+  {"name": "member_cuts_his_own_junior_device", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"], "as": "addAl"},
+     {"add_device": ["al1", "al2", "al1"], "as": "addD2"},
+     {"cut": ["al1", "al2"], "only": ["al2"], "as": "c"}],
+   "expect": [{"label": "addD2", "state": "applied"}, {"label": "c", "state": "applied"}],
+   "roster": {"al2": "cut", "al1": "active"}, "chains": {"al1": 2, "al2": 3}},
+
+  {"name": "junior_device_cannot_cut_its_senior_sibling", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"], "as": "addD2"},
+     {"cut": ["al2", "al1"], "only": ["al1"], "as": "c"}],
+   "expect": [{"label": "addD2", "state": "applied"}, {"label": "c", "state": "void", "reason": "junior-cut-senior"}],
+   "roster": {"al1": "active", "al2": "active"}},
+
+  {"name": "member_leaves_by_cutting_his_own_devices", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"cut": ["al1", "al1"], "as": "leave"}],
+   "expect": [{"label": "leave", "state": "applied"}], "roster": {"al1": "cut"}},
+
+  {"name": "sole_owner_cannot_leave", "setup": "small",
+   "steps": [{"cut": ["owner", "owner"], "as": "leave"}],
+   "expect": [{"label": "leave", "state": "void", "reason": "owner-leave"}], "roster": {"owner": "active"}},
+
+  {"name": "senior_owner_device_cuts_the_junior_one", "setup": "small",
+   "steps": [
+     {"add_device": ["owner", "o2", "owner"], "as": "addO2"},
+     {"cut": ["owner", "o2"], "only": ["o2"], "as": "c"}],
+   "expect": [{"label": "addO2", "state": "applied"}, {"label": "c", "state": "applied"}],
+   "roster": {"o2": "cut", "owner": "active"}},
+
+  {"name": "junior_owner_device_cannot_cut_the_senior_one", "setup": "small",
+   "steps": [
+     {"add_device": ["owner", "o2", "owner"], "as": "addO2"},
+     {"cut": ["o2", "owner"], "only": ["owner"], "as": "c"}],
+   "expect": [{"label": "addO2", "state": "applied"}, {"label": "c", "state": "void", "reason": "junior-cut-senior"}],
+   "roster": {"owner": "active", "o2": "active"}, "roles": {"o2": "owner"}},
+
+  {"name": "demoted_admin_later_authority_ops_are_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "x1", "by": "a1", "body": {"MemberAdd": {"who": "bob", "role": "writer"}}},
+     {"op": "demote", "by": "owner", "body": {"MemberRoleSet": {"member": "a1", "role": "writer", "devices": [["a1", 1]]}}},
+     {"op": "x2", "by": "a1", "body": {"MemberAdd": {"who": "carol", "role": "writer"}}}],
+   "expect": [{"label": "x1", "state": "applied"}, {"label": "demote", "state": "applied"},
+              {"label": "x2", "state": "void", "reason": "role"}],
+   "roles": {"a1": "writer", "bob": "writer"}, "roster": {"carol": "absent"}},
+
+  {"name": "demoted_writer_keeps_his_earlier_content", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"op": "rs", "by": "owner", "body": {"MemberRoleSet": {"member": "wes", "role": "reader", "devices": [["wes", 1]]}}},
+     {"op": "h2", "by": "wes", "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "two", "address": "b.example"}}}}],
+   "expect": [{"label": "h1", "state": "applied"}, {"label": "rs", "state": "applied"},
+              {"label": "h2", "state": "void", "reason": "role"}],
+   "roles": {"wes": "reader"}},
+
+  {"name": "role_set_to_owner_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "r1", "by": "owner", "body": {"MemberRoleSet": {"member": "wes", "role": "owner", "devices": [["wes", 0]]}}}],
+   "expect": [{"label": "r1", "state": "void", "reason": "role"}], "roles": {"wes": "writer"}},
+
+  {"name": "relay_as_recipient_is_void", "setup": "share",
+   "steps": [{"op": "m", "by": "owner", "body": {"ShareMemberAdd": {"members": [["@relay", "writer"]]}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "duplicate-device"}]},
+
+  {"name": "relay_as_member_is_void", "setup": "small",
+   "steps": [{"op": "m", "by": "owner", "body": {"MemberAdd": {"who": "@relay", "role": "writer"}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "duplicate-device"}]},
+
+  {"name": "memberadd_role_owner_or_relay_is_void", "setup": "small",
+   "steps": [
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "owner"}}},
+     {"op": "m2", "by": "owner", "body": {"MemberAdd": {"who": "erin", "role": "relay"}}}],
+   "expect": [{"label": "m1", "state": "void", "reason": "role"}, {"label": "m2", "state": "void", "reason": "role"}],
+   "roster": {"dave": "absent", "erin": "absent"}},
+
+  {"name": "share_member_add_role_owner_is_void", "setup": "share",
+   "steps": [{"op": "m", "by": "owner", "body": {"ShareMemberAdd": {"members": [["wes", "owner"]]}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "role"}]},
+
+  {"name": "cap_member_4_devices_fifth_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"], "as": "d2"},
+     {"add_device": ["al1", "al3", "al1"], "as": "d3"},
+     {"add_device": ["al1", "al4", "al1"], "as": "d4"},
+     {"add_device": ["al1", "al5", "al1"], "as": "d5"}],
+   "counts": [{"labels": ["d2", "d3", "d4", "d5"], "applied": 3, "void": {"cap-member": 1}}]},
+
+  {"name": "argon2_profile_other_than_the_constant_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"op": "r", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec", "argon2": "bad"}}}],
+   "expect": [{"label": "r", "state": "void", "reason": "argon2-profile"}], "roster": {"rec": "absent"}},
+
+  {"name": "argon2_profile_of_the_constant_is_applied", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"op": "r", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}],
+   "expect": [{"label": "r", "state": "applied"}], "roster": {"rec": "active", "al1": "active"}},
+
+  {"name": "company_second_admin_is_one_signature", "setup": "company",
+   "steps": [{"add": ["owner", "a1", "admin"], "as": "addA1"}],
+   "expect": [{"label": "addA1", "state": "applied"}], "roles": {"a1": "admin"}},
+
+  {"name": "company_third_admin_by_the_owner_is_cosign_later", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "a2", "admin"], "as": "addA2"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "void", "reason": "cosign-later"}],
+   "roster": {"a2": "absent"}},
+
+  {"name": "company_three_admins_single_sig_admin_add_is_void_in_every_order", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "a2", "admin"], "as": "addA2", "feed": false},
+     {"add": ["a1", "a3", "admin"], "as": "addA3", "feed": false},
+     {"feed": ["addA2", "addA3"]}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "void", "reason": "cosign-later"},
+              {"label": "addA3", "state": "void", "reason": "cosign-later"}],
+   "roster": {"a1": "active", "a2": "absent", "a3": "absent"}, "permute": "all"},
+
+  {"name": "company_promotion_to_admin_is_cosign_later", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "p", "by": "owner", "body": {"MemberRoleSet": {"member": "wes", "role": "admin", "devices": [["wes", 0]]}}}],
+   "expect": [{"label": "p", "state": "void", "reason": "cosign-later"}], "roles": {"wes": "writer"}},
+
+  {"name": "small_team_admin_adds_are_one_signature", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "a2", "admin"], "as": "addA2"},
+     {"add": ["owner", "a3", "admin"], "as": "addA3"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "applied"}, {"label": "addA3", "state": "applied"}]},
+
+  {"name": "k_eff_is_min_of_k_and_the_other_admins", "setup": 3,
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "a2", "admin"], "as": "addA2"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "void", "reason": "cosign-later"}]},
+
+  {"name": "owner_cuts_an_admin_of_a_company_team_alone", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"cut": ["owner", "a1"], "as": "c"}],
+   "expect": [{"label": "c", "state": "applied"}], "roster": {"a1": "cut"}},
+
+  {"name": "hubkey_needs_no_cosign_on_a_company_team", "setup": "company",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "hk", "by": "a1", "body": {"HubKey": {"gen": 2, "prev": "genesis"}}}],
+   "expect": [{"label": "hk", "state": "applied"}], "hub_generation": 2},
+
+  {"name": "invite_used_once_lowest_hash_wins", "setup": "small",
+   "steps": [
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer"}}},
+     {"op": "m1", "by": "owner", "feed": false, "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1"}}},
+     {"op": "m2", "by": "owner", "feed": false, "body": {"MemberAdd": {"who": "erin", "role": "writer", "invite": "inv1"}}},
+     {"feed": ["m1", "m2"]}],
+   "expect": [{"label": "i1", "state": "applied"}],
+   "winner_is_lowest_hash": {"labels": ["m1", "m2"], "loser": "invite-used"}, "invites": {"inv1": "used"}},
+
+  {"name": "invite_with_an_approver_device_only_that_device_or_the_owner", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer", "approver": "a1"}}},
+     {"op": "i2", "by": "owner", "body": {"InviteCreate": {"invite": "inv2", "role": "writer", "approver": "a1"}}},
+     {"op": "m1", "by": "a2", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1"}}},
+     {"op": "m2", "by": "owner", "body": {"MemberAdd": {"who": "frank", "role": "writer", "invite": "inv2"}}}],
+   "expect": [{"label": "i1", "state": "applied"}, {"label": "m1", "state": "void", "reason": "not-approver"},
+              {"label": "m2", "state": "applied"}],
+   "roster": {"dave": "absent", "frank": "active"}, "invites": {"inv1": "open", "inv2": "used"}},
+
+  {"name": "memberadd_role_above_invite_is_void", "setup": "small",
+   "steps": [
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "reader"}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1"}}},
+     {"op": "m2", "by": "owner", "body": {"MemberAdd": {"who": "erin", "role": "reader", "invite": "inv1"}}}],
+   "expect": [{"label": "m1", "state": "void", "reason": "role-above-invite"}, {"label": "m2", "state": "applied"}],
+   "roster": {"dave": "absent", "erin": "active"}, "invites": {"inv1": "used"}},
+
+  {"name": "memberadd_spaces_above_invite_is_void", "setup": "small",
+   "steps": [
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer", "spaces": ["s1"]}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1", "spaces": ["s1", "s2"]}}},
+     {"op": "m2", "by": "owner", "body": {"MemberAdd": {"who": "erin", "role": "writer", "invite": "inv1", "spaces": ["s1"]}}}],
+   "expect": [{"label": "m1", "state": "void", "reason": "spaces-above-invite"}, {"label": "m2", "state": "applied"}]},
+
+  {"name": "invite_for_a_member_cannot_be_used_by_memberadd", "setup": "small",
+   "steps": [
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer", "for_member": "owner"}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1"}}}],
+   "expect": [{"label": "i1", "state": "applied"}, {"label": "m1", "state": "void", "reason": "invite-for-member"}]},
+
+  {"name": "invite_for_another_member_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer", "for_member": "a1"}}}],
+   "expect": [{"label": "i1", "state": "void", "reason": "for-member"}]},
+
+  {"name": "memberadd_for_an_unknown_invite_is_held_until_it_arrives", "setup": "small",
+   "steps": [
+     {"op": "i9", "by": "owner", "feed": false, "body": {"InviteCreate": {"invite": "inv9", "role": "writer"}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv9"}}},
+     {"check": {"expect": [{"label": "m1", "state": "pending", "reason": "team-held"}], "held": 1, "roster": {"dave": "absent"}}},
+     {"feed": ["i9"]}],
+   "expect": [{"label": "i9", "state": "applied"}, {"label": "m1", "state": "applied"}],
+   "held": 0, "roster": {"dave": "active"}},
+
+  {"name": "memberadd_with_a_void_invite_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "i1", "by": "wes", "body": {"InviteCreate": {"invite": "inv1", "role": "writer"}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "writer", "invite": "inv1"}}}],
+   "expect": [{"label": "i1", "state": "void", "reason": "role"}, {"label": "m1", "state": "void", "reason": "invite"}]},
+
+  {"name": "memberadd_within_the_invite_is_applied_and_uses_it", "setup": "small",
+   "steps": [
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer"}}},
+     {"op": "m1", "by": "owner", "body": {"MemberAdd": {"who": "dave", "role": "reader", "invite": "inv1"}}}],
+   "expect": [{"label": "i1", "state": "applied"}, {"label": "m1", "state": "applied"}],
+   "invites": {"inv1": "used"}, "roles": {"dave": "reader"}},
+
+  {"name": "hubkey_next_generation_is_applied", "setup": "small",
+   "steps": [
+     {"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}},
+     {"op": "hk3", "by": "owner", "body": {"HubKey": {"gen": 3, "prev": "hk2", "relay": "hub3"}}}],
+   "expect": [{"label": "hk2", "state": "applied"}, {"label": "hk3", "state": "applied"}], "hub_generation": 3},
+
+  {"name": "hubkey_generation_must_be_prev_plus_one", "setup": "small",
+   "steps": [{"op": "hk", "by": "owner", "body": {"HubKey": {"gen": 5, "prev": "genesis", "relay": "hub2"}}}],
+   "expect": [{"label": "hk", "state": "void", "reason": "hub-generation"}], "hub_generation": 1},
+
+  {"name": "hubkey_without_prev_in_a_roster_is_void", "setup": "small",
+   "steps": [{"op": "hk", "by": "owner", "body": {"HubKey": {"gen": 2, "relay": "hub2"}}}],
+   "expect": [{"label": "hk", "state": "void", "reason": "hub-prev"}]},
+
+  {"name": "share_hubkey_one_move_is_applied", "setup": "share",
+   "steps": [{"op": "hk1", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hub1"}}}],
+   "expect": [{"label": "hk1", "state": "applied"}]},
+
+  {"name": "share_hubkey_second_move_keeps_the_first_applied", "setup": "share", "permute": "all",
+   "steps": [
+     {"op": "hk1", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hub1"}}},
+     {"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "hk1", "relay": "hub2"}}},
+     {"op": "hk3", "by": "owner", "body": {"HubKey": {"gen": 3, "prev": "hk2", "relay": "hub3"}}}],
+   "expect": [{"label": "hk1", "state": "applied"}, {"label": "hk2", "state": "applied"}, {"label": "hk3", "state": "applied"}]},
+
+  {"name": "share_hubkey_sibling_roots_of_two_admins_are_both_void", "setup": "share", "permute": "all", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "hkA", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hubA"}}}, {"op": "hkB", "by": "a1", "body": {"HubKey": {"gen": 1, "relay": "hubB"}}}], "expect": [{"label": "hkA", "state": "void", "reason": "hub-conflict"}, {"label": "hkB", "state": "void", "reason": "hub-conflict"}]},
+
+  {"name": "hubkey_replay_of_gen2_by_the_same_admin_is_void_alone", "setup": "small", "steps": [{"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}}, {"op": "hk3", "by": "owner", "body": {"HubKey": {"gen": 3, "prev": "hk2", "relay": "hub3"}}}, {"op": "rp", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}}], "expect": [{"label": "hk2", "state": "applied"}, {"label": "hk3", "state": "applied"}, {"label": "rp", "state": "void", "reason": "hub-conflict"}], "hub_generation": 3},
+
+  {"name": "hubkey_replay_of_the_genesis_hub_after_a_move_is_void", "setup": "small", "steps": [{"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}}, {"op": "rp", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hubr"}}}], "expect": [{"label": "hk2", "state": "applied"}, {"label": "rp", "state": "void", "reason": "hub-prev"}], "hub_generation": 2},
+
+  {"name": "share_hubkey_root_replay_by_the_same_admin_is_void_alone", "setup": "share", "steps": [{"op": "hk1", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hub1"}}}, {"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "hk1", "relay": "hub2"}}}, {"op": "rp", "by": "owner", "body": {"HubKey": {"gen": 1, "relay": "hub1"}}}], "expect": [{"label": "hk1", "state": "applied"}, {"label": "hk2", "state": "applied"}, {"label": "rp", "state": "void", "reason": "hub-conflict"}]},
+
+  {"name": "hubkey_replay_of_gen2_by_another_equal_admin_leaves_the_chain", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "hk2", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}}, {"op": "hk3", "by": "owner", "body": {"HubKey": {"gen": 3, "prev": "hk2", "relay": "hub3"}}}, {"op": "rp", "by": "a1", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}}], "expect": [{"label": "hk2", "state": "applied"}, {"label": "hk3", "state": "applied"}, {"label": "rp", "state": "void", "reason": "hub-conflict"}], "hub_generation": 3},
+
+  {"name": "admin_cuts_the_owners_recovery_added_device_alone", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}, {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}}, {"cut": ["a1", "owner"], "only": ["o2"], "as": "c"}], "expect": [{"label": "viaR", "state": "applied"}, {"label": "c", "state": "applied"}], "roster": {"o2": "cut", "owner": "active"}, "roles": {"owner": "owner"}},
+
+  {"name": "admin_cuts_the_owners_recovery_device_alone", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}, {"cut": ["a1", "owner"], "only": ["rec"], "as": "c"}], "expect": [{"label": "c", "state": "applied"}], "roster": {"rec": "cut", "owner": "active"}},
+
+  {"name": "admin_cutting_the_owners_original_device_is_still_void", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}, {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}}, {"cut": ["a1", "owner"], "only": ["owner"], "as": "c"}], "expect": [{"label": "c", "state": "void", "reason": "cut-owner"}], "roster": {"owner": "active"}},
+
+  {"name": "admin_cutting_original_and_recovery_devices_together_is_void", "setup": "small", "steps": [{"add": ["owner", "a1", "admin"]}, {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}, {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}}, {"cut": ["a1", "owner"], "only": ["owner", "o2"], "as": "c"}], "expect": [{"label": "c", "state": "void", "reason": "cut-owner"}], "roster": {"owner": "active", "o2": "held"}},
+
+  {"name": "restored_owner_device_adds_itself_to_the_share", "setup": "share", "permute": "all", "steps": [{"roster_devices": {"o2": ["owner", "owner"]}}, {"op": "selfadd", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "applied"}], "roles": {"o2": "admin", "owner": "admin"}, "roster": {"o2": "active"}},
+
+  {"name": "held_writer_device_cannot_add_itself_to_a_share", "setup": "share", "steps": [{"roster_devices": {"o2": ["owner", "writer"]}}, {"op": "selfadd", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "void", "reason": "not-member"}], "roster": {"o2": "absent"}},
+
+  {"name": "device_the_roster_does_not_list_cannot_add_itself_to_a_share", "setup": "share", "steps": [{"op": "selfadd", "by": "mallory", "body": {"ShareMemberAdd": {"members": [["mallory", "admin", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "selfadd", "state": "void", "reason": "not-member"}], "roster": {"mallory": "absent"}},
+
+  {"name": "self_add_naming_another_member_or_role_is_void", "setup": "share", "steps": [{"roster_devices": {"o2": ["owner", "owner"]}}, {"op": "other", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "admin", "o2"]], "basis": {"op": "genesis", "device": "owner"}}}}, {"op": "w", "by": "o2", "body": {"ShareMemberAdd": {"members": [["o2", "writer", "owner"]], "basis": {"op": "genesis", "device": "owner"}}}}], "expect": [{"label": "other", "state": "void", "reason": "not-member"}, {"label": "w", "state": "void", "reason": "not-member"}], "roster": {"o2": "absent"}},
+
+  {"name": "hubkey_with_a_missing_prev_is_held", "setup": "small",
+   "steps": [{"op": "hk", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "missing", "relay": "hub2"}}}],
+   "expect": [{"label": "hk", "state": "pending", "reason": "team-held"}], "held": 1, "hub_generation": 1},
+
+  {"name": "hubkey_siblings_the_senior_signer_wins", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "hkO", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}},
+     {"op": "hkA", "by": "a1", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub3"}}}],
+   "expect": [{"label": "hkO", "state": "applied"}, {"label": "hkA", "state": "void", "reason": "hub-conflict"}],
+   "hub_generation": 2},
+
+  {"name": "hubkey_siblings_of_equal_rank_are_both_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "hk1", "by": "a1", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub2"}}},
+     {"op": "hk2", "by": "a2", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "hub3"}}}],
+   "expect": [{"label": "hk1", "state": "void", "reason": "hub-conflict"}, {"label": "hk2", "state": "void", "reason": "hub-conflict"}],
+   "hub_generation": 1},
+
+  {"name": "hubkey_relay_that_is_a_member_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "hk", "by": "owner", "body": {"HubKey": {"gen": 2, "prev": "genesis", "relay": "a1"}}}],
+   "expect": [{"label": "hk", "state": "void", "reason": "relay"}]},
+
+  {"name": "share_creator_is_admin_with_chain_len_1", "setup": "share",
+   "steps": [{"add": ["owner", "wes", "writer"], "as": "addW"}],
+   "expect": [{"label": "genesis", "state": "applied"}, {"label": "addW", "state": "applied"}],
+   "chains": {"owner": 1, "wes": 2}, "roles": {"owner": "admin", "wes": "writer"}},
+
+  {"name": "sharecreate_at_seq_2_is_not_genesis", "setup": "share",
+   "steps": [{"op": "g2", "by": "owner", "body": {"ShareCreate": {}}}],
+   "expect": [{"label": "g2", "state": "void", "reason": "not-genesis"}]},
+
+  {"name": "sharecreate_with_a_wrong_share_id_is_void", "setup": "share",
+   "steps": [{"op": "g", "by": "mallory", "body": {"ShareCreate": {"share": "wrong"}}}],
+   "expect": [{"label": "g", "state": "void", "reason": "share-id"}], "roster": {"mallory": "absent"}},
+
+  {"name": "non_creator_genesis_is_void_whatever_its_hash", "setup": "share", "permute": "all",
+   "steps": [
+     {"op": "g", "by": "mallory", "body": {"ShareCreate": {}}},
+     {"op": "m", "by": "mallory", "body": {"ShareMemberAdd": {"members": [["wes", "writer"]]}}}],
+   "expect": [{"label": "genesis", "state": "applied"}, {"label": "g", "state": "void", "reason": "genesis-not-creator"},
+              {"label": "m", "state": "void", "reason": "*"}],
+   "roster": {"mallory": "absent", "wes": "absent", "owner": "active"}},
+
+  {"name": "sharecreate_above_the_creators_cut_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"cut": ["owner", "a1"], "last_seq": 0, "as": "c"},
+     {"op": "s", "by": "a1", "body": {"ShareCreate": {"nonce": "n1"}}}],
+   "expect": [{"label": "c", "state": "applied"}, {"label": "s", "state": "void", "reason": "cut"}],
+   "spaces": 0},
+
+  {"name": "share_member_add_by_a_writer_is_void_role", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"add": ["wes", "xan", "writer"], "as": "addX"}],
+   "expect": [{"label": "addX", "state": "void", "reason": "role"}]},
+
+  {"name": "share_admin_adds_need_no_cosign", "setup": "share",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA1"},
+     {"add": ["owner", "a2", "admin"], "as": "addA2"},
+     {"add": ["a1", "a3", "admin"], "as": "addA3"}],
+   "expect": [{"label": "addA1", "state": "applied"}, {"label": "addA2", "state": "applied"}, {"label": "addA3", "state": "applied"}],
+   "chains": {"a1": 2, "a2": 2, "a3": 3}},
+
+  {"name": "memberadd_in_a_share_is_void_domain", "setup": "share",
+   "steps": [{"op": "m", "by": "owner", "body": {"MemberAdd": {"who": "wes", "role": "writer"}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "domain"}]},
+
+  {"name": "sharecredsenable_is_void_creds_later", "setup": "share",
+   "steps": [{"op": "c", "by": "owner", "body": {"ShareCredsEnable": {}}}],
+   "expect": [{"label": "c", "state": "void", "reason": "creds-later"}]},
+
+  {"name": "sharememberadd_with_rotate_is_void_creds_later", "setup": "share",
+   "steps": [{"op": "m", "by": "owner", "body": {"ShareMemberAdd": {"members": [["wes", "writer"]], "rotate": true}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "creds-later"}], "roster": {"wes": "absent"}},
+
+  {"name": "sharecreate_with_sealed_creds_is_void_creds_later", "setup": "small",
+   "steps": [{"op": "s", "by": "owner", "body": {"ShareCreate": {"creds": "sealed", "nonce": "n1"}}}],
+   "expect": [{"label": "s", "state": "void", "reason": "creds-later"}], "spaces": 0},
+
+  {"name": "roster_sharecreate_by_an_admin_is_applied", "setup": "small",
+   "steps": [{"op": "s", "by": "owner", "body": {"ShareCreate": {"nonce": "n1"}}}],
+   "expect": [{"label": "s", "state": "applied"}], "spaces": 1},
+
+  {"name": "roster_sharecreate_with_the_team_id_is_void", "setup": "small",
+   "steps": [{"op": "s", "by": "owner", "body": {"ShareCreate": {"nonce": "n1", "share": "team"}}}],
+   "expect": [{"label": "s", "state": "void", "reason": "share-id"}], "spaces": 0},
+
+  {"name": "roster_sharecreate_by_a_writer_is_void_role", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "s", "by": "wes", "body": {"ShareCreate": {"nonce": "n1"}}}],
+   "expect": [{"label": "s", "state": "void", "reason": "role"}], "spaces": 0},
+
+  {"name": "roster_sharecreate_same_nonce_twice_one_wins", "setup": "small",
+   "steps": [
+     {"op": "s1", "by": "owner", "body": {"ShareCreate": {"nonce": "n1"}}},
+     {"op": "s2", "by": "owner", "body": {"ShareCreate": {"nonce": "n1"}}}],
+   "counts": [{"labels": ["s1", "s2"], "applied": 1, "void": {"duplicate-share": 1}}], "spaces": 1},
+
+  {"name": "fork_evidence_voids_the_author_from_the_fork_seq", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example"}}}},
+     {"op": "h2", "by": "wes", "body": {"HostUpsert": {"uid": "h2", "fields": {"name": "two", "address": "b.example"}}}},
+     {"op": "h3", "by": "wes", "body": {"HostUpsert": {"uid": "h3", "fields": {"name": "three", "address": "c.example"}}}},
+     {"fork": ["wes", 2]}],
+   "expect": [{"label": "h1", "state": "applied"}, {"label": "h2", "state": "void", "reason": "fork"},
+              {"label": "h3", "state": "void", "reason": "fork"}]},
+
+  {"name": "op_signed_into_another_domain_is_void_domain", "setup": "small",
+   "steps": [{"op": "m", "by": "owner", "domain": "other", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "domain"}], "roster": {"dave": "absent"}},
+
+  {"name": "op_without_a_domain_in_a_team_log_is_void_domain", "setup": "small",
+   "steps": [{"op": "m", "by": "owner", "domain": "none", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "m", "state": "void", "reason": "domain"}]},
+
+  {"name": "personal_body_in_a_roster_is_void_domain", "setup": "small",
+   "steps": [{"op": "p", "by": "owner", "body": {"DeviceRevoke": {"device": "someone"}}}],
+   "expect": [{"label": "p", "state": "void", "reason": "domain"}]},
+
+  {"name": "content_in_a_roster_is_void_domain", "setup": "small",
+   "steps": [{"op": "h", "by": "owner", "body": {"HostUpsert": {"uid": "h", "fields": {"name": "x", "address": "a.example"}}}}],
+   "expect": [{"label": "h", "state": "void", "reason": "domain"}]},
+
+  {"name": "human_approval_cannot_save_a_void", "setup": "share",
+   "steps": [
+     {"add": ["owner", "rita", "reader"]},
+     {"op": "h1", "by": "rita", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "x", "address": "a.example"}}}},
+     {"approve": "h1"}],
+   "expect": [{"label": "h1", "state": "void", "reason": "role"}]},
+
+  {"name": "tier_b_host_waits_then_a_human_approval_applies_it", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "h1", "by": "wes", "body": {"HostUpsert": {"uid": "h1", "fields": {"name": "one", "address": "a.example", "forward_agent": true}}}},
+     {"check": {"expect": [{"label": "h1", "state": "pending", "reason": "tier"}]}},
+     {"approve": "h1"}],
+   "expect": [{"label": "h1", "state": "applied"}]},
+
+  {"name": "recovery_register_is_applied_for_the_fixed_profile", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}}],
+   "expect": [{"label": "reg", "state": "applied"}], "roster": {"rec": "active"}, "roles": {"rec": "writer"}},
+
+  {"name": "recovery_added_device_is_junior_and_a_sibling_cuts_it", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"], "as": "addAl"},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "al1", "device": "al2", "via_recovery": true, "basis": {"op": "addAl", "device": "al1"}}}},
+     {"cut": ["al2", "al1"], "only": ["al1"], "as": "c2"},
+     {"cut": ["al1", "al2"], "only": ["al2"], "as": "c1"}],
+   "expect": [{"label": "viaR", "state": "applied"}, {"label": "c2", "state": "void", "reason": "junior-cut-senior"},
+              {"label": "c1", "state": "applied"}],
+   "roster": {"al2": "cut", "al1": "active"}, "chains": {"al1": 2, "al2": 4}},
+
+  {"name": "recovery_cut_needs_the_target_head_at_last_seq", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"], "as": "addAl"},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "cutbad", "by": "rec", "body": {"MemberRemove": {"member": "al1", "cuts": [{"device": "al1", "last_seq": 1, "last_hash": "bad"}], "basis": {"op": "reg", "device": "rec"}}}},
+     {"op": "cutheld", "by": "rec", "body": {"MemberRemove": {"member": "al1", "cuts": [{"device": "al1", "last_seq": 9, "last_hash": "zero"}], "basis": {"op": "reg", "device": "rec"}}}},
+     {"op": "cutok", "by": "rec", "body": {"MemberRemove": {"member": "al1", "cuts": [{"device": "al1"}], "basis": {"op": "reg", "device": "rec"}}}}],
+   "expect": [{"label": "cutbad", "state": "void", "reason": "cut-head"}, {"label": "cutheld", "state": "pending", "reason": "team-held"},
+              {"label": "cutok", "state": "applied"}],
+   "roster": {"al1": "cut", "rec": "active"}},
+
+  {"name": "recovery_reject_voids_the_cut_and_restores_the_voided_ops", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "cutR", "by": "rec", "body": {"MemberRemove": {"member": "al1", "cuts": [{"device": "al1"}], "basis": {"op": "reg", "device": "rec"}}}},
+     {"op": "rej", "by": "al1", "body": {"RecoveryReject": {"cut": "cutR"}}},
+     {"op": "after", "by": "al1", "body": {"MemberDeviceAdd": {"member": "al1", "device": "al3"}}}],
+   "expect": [{"label": "cutR", "state": "void", "reason": "rejected"}, {"label": "rej", "state": "applied"},
+              {"label": "after", "state": "applied"}],
+   "roster": {"al1": "active", "al3": "active"}},
+
+  {"name": "recovery_registered_by_a_cut_device_dies_with_it", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"], "as": "addD2"},
+     {"op": "reg", "by": "al2", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "al2", "device": "alx", "via_recovery": true, "basis": {"op": "addD2", "device": "al2"}}}},
+     {"cut": ["al1", "al2"], "only": ["al2"], "as": "cutA2"}],
+   "expect": [{"label": "reg", "state": "applied"}, {"label": "cutA2", "state": "applied"},
+              {"label": "viaR", "state": "void", "reason": "cut"}],
+   "roster": {"rec": "cut", "al2": "cut", "al1": "active", "alx": "absent"}},
+
+  {"name": "admin_recovery_device_is_writer_until_k_eff", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"], "as": "addA"},
+     {"op": "reg", "by": "a1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "a1", "device": "a1n", "via_recovery": true, "basis": {"op": "addA", "device": "a1"}}}},
+     {"op": "x", "by": "a1n", "body": {"MemberAdd": {"who": "bob", "role": "writer"}}}],
+   "expect": [{"label": "viaR", "state": "applied"}, {"label": "x", "state": "void", "reason": "role"}],
+   "roles": {"a1n": "writer", "a1": "admin"}, "roster": {"a1n": "held", "bob": "absent"}},
+
+  {"name": "owner_recovery_device_is_restored_at_once_without_another_admin", "setup": "small",
+   "steps": [
+     {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}}],
+   "expect": [{"label": "viaR", "state": "applied"}], "roles": {"o2": "owner", "rec": "writer"}, "roster": {"o2": "active"}},
+
+  {"name": "owner_recovery_device_stays_a_held_writer_with_another_admin_even_when_every_older_device_is_cut", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}},
+     {"op": "cutR", "by": "rec", "body": {"MemberRemove": {"member": "owner", "cuts": [{"device": "owner"}], "basis": {"op": "reg", "device": "rec"}}}}],
+   "expect": [{"label": "viaR", "state": "applied"}, {"label": "cutR", "state": "applied"}],
+   "roles": {"o2": "writer"}, "roster": {"owner": "cut", "o2": "held"}},
+
+  {"name": "owner_recovery_while_the_live_device_rejects_the_cut_stays_writer", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "reg", "by": "owner", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "owner", "device": "o2", "via_recovery": true, "basis": {"op": "genesis", "device": "owner"}}}},
+     {"op": "cutR", "by": "rec", "body": {"MemberRemove": {"member": "owner", "cuts": [{"device": "owner"}], "basis": {"op": "reg", "device": "rec"}}}},
+     {"op": "rej", "by": "owner", "body": {"RecoveryReject": {"cut": "cutR"}}}],
+   "expect": [{"label": "cutR", "state": "void", "reason": "rejected"}, {"label": "rej", "state": "applied"}],
+   "roles": {"o2": "writer", "owner": "owner"}, "roster": {"owner": "active", "o2": "held"}},
+
+  {"name": "concurrent_recovery_registrations_senior_registrar_wins", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"]},
+     {"op": "r1", "by": "al1", "feed": false, "body": {"MemberRecoveryRegister": {"recovery": "rec1"}}},
+     {"op": "r2", "by": "al2", "feed": false, "body": {"MemberRecoveryRegister": {"recovery": "rec2"}}},
+     {"feed": ["r1", "r2"]}],
+   "expect": [{"label": "r1", "state": "applied"}, {"label": "r2", "state": "void", "reason": "recovery-conflict"}],
+   "roster": {"rec1": "active", "rec2": "absent"}},
+
+  {"name": "concurrent_recovery_registrations_of_equal_rank_are_both_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"]},
+     {"add_device": ["al1", "al3", "al1"]},
+     {"op": "r2", "by": "al2", "feed": false, "body": {"MemberRecoveryRegister": {"recovery": "rec2"}}},
+     {"op": "r3", "by": "al3", "feed": false, "body": {"MemberRecoveryRegister": {"recovery": "rec3"}}},
+     {"feed": ["r2", "r3"]}],
+   "expect": [{"label": "r2", "state": "void", "reason": "recovery-conflict"}, {"label": "r3", "state": "void", "reason": "recovery-conflict"}],
+   "roster": {"rec2": "absent", "rec3": "absent"}},
+
+  {"name": "owner_transfer_makes_the_old_owner_an_admin", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al", "writer"]},
+     {"op": "tr", "by": "owner", "body": {"OwnerTransfer": {"new_owner": "al"}}}],
+   "expect": [{"label": "tr", "state": "applied"}],
+   "roles": {"owner": "admin", "al": "owner"}, "policy_owner": "al"},
+
+  {"name": "old_owner_cannot_cut_the_new_owner_but_the_new_owner_cuts_him", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al", "writer"]},
+     {"op": "tr", "by": "owner", "body": {"OwnerTransfer": {"new_owner": "al"}}},
+     {"cut": ["owner", "al"], "as": "c"},
+     {"cut": ["al", "owner"], "as": "c2"}],
+   "expect": [{"label": "c", "state": "void", "reason": "cut-owner"}, {"label": "c2", "state": "applied"}],
+   "roster": {"al": "active", "owner": "cut"}},
+
+  {"name": "owner_transfer_by_an_admin_is_void_role", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "tr", "by": "a1", "body": {"OwnerTransfer": {"new_owner": "a1"}}}],
+   "expect": [{"label": "tr", "state": "void", "reason": "role"}], "roles": {"owner": "owner", "a1": "admin"}},
+
+  {"name": "owner_transfer_to_himself_is_void", "setup": "small",
+   "steps": [{"op": "tr", "by": "owner", "body": {"OwnerTransfer": {"new_owner": "owner"}}}],
+   "expect": [{"label": "tr", "state": "void", "reason": "new-owner"}]},
+
+  {"name": "majority_transfer_needs_two_other_admins", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"op": "p", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}}],
+   "expect": [{"label": "p", "state": "void", "reason": "few-admins"}], "roles": {"owner": "owner"}},
+
+  {"name": "majority_transfer_applies_with_two_other_admins", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "p2", "by": "a2", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "c1", "by": "a1", "body": {"OwnerTransferConfirm": {"propose": "p1"}}},
+     {"op": "c2", "by": "a2", "body": {"OwnerTransferConfirm": {"propose": "p2"}}}],
+   "expect": [{"label": "p1", "state": "applied"}, {"label": "p2", "state": "applied"},
+              {"label": "c1", "state": "applied"}, {"label": "c2", "state": "applied"}],
+   "roles": {"a1": "owner", "owner": "admin", "a2": "admin"}, "policy_owner": "a1"},
+
+  {"name": "thief_that_keeps_cancelling_blocks_every_deposition", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "x1", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p1"}}},
+     {"op": "p2", "by": "a2", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "x2", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p2"}}},
+     {"op": "c2", "by": "a1", "body": {"OwnerTransferConfirm": {"propose": "p2"}}}],
+   "expect": [{"label": "x1", "state": "applied"}, {"label": "x2", "state": "applied"},
+              {"label": "p1", "state": "void", "reason": "*"}, {"label": "p2", "state": "void", "reason": "*"},
+              {"label": "c2", "state": "void", "reason": "*"}],
+   "roles": {"owner": "owner", "a1": "admin", "a2": "admin"}, "policy_owner": "owner"},
+
+  {"name": "deposition_reverted_by_later_cancel", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "p2", "by": "a2", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "c1", "by": "a1", "body": {"OwnerTransferConfirm": {"propose": "p1"}}},
+     {"op": "c2", "by": "a2", "body": {"OwnerTransferConfirm": {"propose": "p2"}}},
+     {"op": "x", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p1"}}}],
+   "expect": [{"label": "x", "state": "applied"},
+              {"label": "p1", "state": "void", "reason": "*"}, {"label": "p2", "state": "void", "reason": "*"},
+              {"label": "c1", "state": "void", "reason": "*"}, {"label": "c2", "state": "void", "reason": "*"}],
+   "roles": {"owner": "owner", "a1": "admin", "a2": "admin"}, "policy_owner": "owner"},
+
+  {"name": "proposals_made_after_seeing_the_cancel_are_a_new_deposition", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "x", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p1"}}},
+     {"op": "p3", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "p2", "by": "a2", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "c3", "by": "a1", "body": {"OwnerTransferConfirm": {"propose": "p3"}}},
+     {"op": "c2", "by": "a2", "body": {"OwnerTransferConfirm": {"propose": "p2"}}}],
+   "expect": [{"label": "x", "state": "applied"}, {"label": "p1", "state": "void", "reason": "*"},
+              {"label": "p3", "state": "applied"}, {"label": "p2", "state": "applied"},
+              {"label": "c3", "state": "applied"}, {"label": "c2", "state": "applied"}],
+   "roles": {"a1": "owner", "owner": "admin", "a2": "admin"}, "policy_owner": "a1"},
+
+  {"name": "owner_transfer_scenario_103e_whole_sequence", "setup": "small", "steps": [{"add": ["owner", "b", "admin"]}, {"add": ["owner", "c", "admin"]}, {"add": ["owner", "d", "admin"]}, {"op": "tr", "by": "owner", "body": {"OwnerTransfer": {"new_owner": "b"}}}, {"op": "pa1", "by": "owner", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "pc1", "by": "c", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "cc1", "by": "c", "body": {"OwnerTransferConfirm": {"propose": "pc1"}}}, {"op": "pd1", "by": "d", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "cd1", "by": "d", "body": {"OwnerTransferConfirm": {"propose": "pd1"}}}, {"op": "x", "by": "b", "body": {"OwnerTransferCancel": {"propose": "pa1"}}}, {"op": "pa2", "by": "owner", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "pc2", "by": "c", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "cc2", "by": "c", "body": {"OwnerTransferConfirm": {"propose": "pc2"}}}, {"op": "pd2", "by": "d", "body": {"OwnerTransferPropose": {"new_owner": "owner", "owner_seen": [["b", "head"]]}}}, {"op": "cd2", "by": "d", "body": {"OwnerTransferConfirm": {"propose": "pd2"}}}], "expect": [{"label": "x", "state": "applied"}, {"label": "pa1", "state": "void", "reason": "*"}, {"label": "cc1", "state": "void", "reason": "*"}, {"label": "pa2", "state": "applied"}, {"label": "pc2", "state": "applied"}, {"label": "cc2", "state": "applied"}, {"label": "pd2", "state": "applied"}, {"label": "cd2", "state": "applied"}], "roles": {"owner": "owner", "b": "admin", "c": "admin", "d": "admin"}, "policy_owner": "owner"},
+
+  {"name": "cancel_not_above_the_seen_seq_is_void", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", 99]]}}},
+     {"op": "cancel", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p1"}}}],
+   "expect": [{"label": "p1", "state": "applied"}, {"label": "cancel", "state": "void", "reason": "seq"}]},
+
+  {"name": "a_valid_cancel_voids_the_propose_and_its_confirm", "setup": "small",
+   "steps": [
+     {"add": ["owner", "a1", "admin"]},
+     {"add": ["owner", "a2", "admin"]},
+     {"op": "p1", "by": "a1", "body": {"OwnerTransferPropose": {"new_owner": "a1", "owner_seen": [["owner", "head"]]}}},
+     {"op": "c1", "by": "a1", "body": {"OwnerTransferConfirm": {"propose": "p1"}}},
+     {"op": "cancel", "by": "owner", "body": {"OwnerTransferCancel": {"propose": "p1"}}}],
+   "expect": [{"label": "cancel", "state": "applied"}, {"label": "p1", "state": "void", "reason": "*"},
+              {"label": "c1", "state": "void", "reason": "*"}],
+   "roles": {"owner": "owner"}},
+
+  {"name": "exposure_ack_names_a_valid_removal", "setup": "share",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"add": ["owner", "xan", "writer"]},
+     {"cut": ["owner", "wes"], "as": "cut"},
+     {"cut": ["xan", "wes"], "as": "badcut"},
+     {"op": "ack", "by": "owner", "body": {"ExposureAck": {"removal": "cut"}}},
+     {"op": "ackMissing", "by": "owner", "body": {"ExposureAck": {"removal": "missing"}}},
+     {"op": "ackVoid", "by": "owner", "body": {"ExposureAck": {"removal": "badcut"}}}],
+   "expect": [{"label": "cut", "state": "applied"}, {"label": "badcut", "state": "void", "reason": "role"},
+              {"label": "ack", "state": "applied"}, {"label": "ackMissing", "state": "pending", "reason": "team-held"},
+              {"label": "ackVoid", "state": "void", "reason": "removal"}], "held": 1},
+
+  {"name": "exposure_ack_in_a_roster_is_void_domain", "setup": "small",
+   "steps": [{"op": "a", "by": "owner", "body": {"ExposureAck": {"removal": "genesis"}}}],
+   "expect": [{"label": "a", "state": "void", "reason": "domain"}]},
+
+  {"name": "invite_revoke_needs_an_admin_and_an_existing_invite", "setup": "small",
+   "steps": [
+     {"add": ["owner", "wes", "writer"]},
+     {"op": "i1", "by": "owner", "body": {"InviteCreate": {"invite": "inv1", "role": "writer"}}},
+     {"op": "rv1", "by": "wes", "body": {"InviteRevoke": {"invite": "inv1"}}},
+     {"op": "rv2", "by": "owner", "body": {"InviteRevoke": {"invite": "inv1"}}},
+     {"op": "rv3", "by": "owner", "body": {"InviteRevoke": {"invite": "nope"}}}],
+   "expect": [{"label": "rv1", "state": "void", "reason": "role"}, {"label": "rv2", "state": "applied"},
+              {"label": "rv3", "state": "pending", "reason": "team-held"}],
+   "invites": {"inv1": "revoked"}, "held": 1},
+
+  {"name": "teamcreate_by_another_device_is_void_team_id", "setup": "small",
+   "steps": [
+     {"op": "t", "by": "mallory", "body": {"TeamCreate": {"team": "domain"}}},
+     {"op": "m", "by": "mallory", "body": {"MemberAdd": {"who": "dave", "role": "writer"}}}],
+   "expect": [{"label": "t", "state": "void", "reason": "team-id"}, {"label": "m", "state": "void", "reason": "not-member"}],
+   "roster": {"mallory": "absent", "owner": "active"}, "roles": {"owner": "owner"}},
+
+  {"name": "use_burns_the_phrase_the_recovery_device_is_cut", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"], "as": "addAl"},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"op": "viaR", "by": "rec", "body": {"MemberDeviceAdd": {"member": "al1", "device": "al2", "via_recovery": true, "basis": {"op": "addAl", "device": "al1"}}}},
+     {"op": "burn", "by": "rec", "body": {"MemberRecoveryReplace": {"member": "al1", "basis": {"op": "reg", "device": "rec"}}}},
+     {"op": "again", "by": "rec", "body": {"MemberDeviceAdd": {"member": "al1", "device": "al3", "via_recovery": true, "basis": {"op": "addAl", "device": "al1"}}}}],
+   "expect": [{"label": "viaR", "state": "applied"}, {"label": "burn", "state": "applied"}, {"label": "again", "state": "void", "reason": "*"}],
+   "roster": {"rec": "cut", "al2": "active", "al3": "absent"}},
+
+  {"name": "recovery_counts_toward_the_member_device_cap", "setup": "small",
+   "steps": [
+     {"add": ["owner", "al1", "writer"]},
+     {"add_device": ["al1", "al2", "al1"], "as": "d2"},
+     {"add_device": ["al1", "al3", "al1"], "as": "d3"},
+     {"op": "reg", "by": "al1", "body": {"MemberRecoveryRegister": {"recovery": "rec"}}},
+     {"add_device": ["al1", "al4", "al1"], "as": "d4"}],
+   "counts": [{"labels": ["d2", "d3", "reg", "d4"], "applied": 3, "void": {"cap-member": 1}}]}
+]

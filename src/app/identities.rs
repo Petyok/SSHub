@@ -39,7 +39,9 @@ impl App {
             .iter()
             .filter_map(|identity| {
                 identity.certificate.as_ref().map(|cert| {
-                    let secret = self.stored_secret(&crate::credentials::identity_key(identity.id));
+                    // personal-only: keyring entry of a personal row
+                    let secret = self
+                        .stored_secret(&crate::credentials::identity_key(identity.personal_id()));
                     (
                         cert.to_string_lossy().into_owned(),
                         identity.private_key.clone(),
@@ -127,7 +129,8 @@ impl App {
         };
         let name = identity.name.clone();
         let cert_path = identity.certificate.clone();
-        let secret = self.stored_secret(&crate::credentials::identity_key(identity.id));
+        // personal-only: keyring entry of a personal row
+        let secret = self.stored_secret(&crate::credentials::identity_key(identity.personal_id()));
         let secret = Some(secret.as_str()).filter(|s| !s.is_empty());
         // Fresh check at action time: the cached snapshot may predate a cert
         // rotation on disk, and a stale "valid" must not bless a new file.
@@ -271,7 +274,8 @@ impl App {
     pub(crate) fn enter_identity_form(&mut self, existing: Option<&Identity>) -> Result<()> {
         let form = if let Some(identity) = existing {
             let (stored, secret_readable) =
-                self.stored_secret_checked(&crate::credentials::identity_key(identity.id));
+                // personal-only: keyring entry of a personal row
+                self.stored_secret_checked(&crate::credentials::identity_key(identity.personal_id()));
             if !secret_readable {
                 self.host_notice = Some(
                     "Could not read the stored passphrase from your credential store —                      the field is blank, and nothing is changed unless you type one"
@@ -442,9 +446,16 @@ impl App {
         };
 
         if let Some(id) = form.id {
+            let key_before = self.store.get_identity(id)?.and_then(|i| i.private_key);
             if password_changed {
                 if let Err(e) =
-                    self.put_secret(&crate::credentials::identity_key(id), &form.password)
+                    // personal-only: keyring entry of a personal row
+                    self.put_secret(
+                        &crate::credentials::identity_key(
+                            crate::credentials::PersonalIdentityId::from_row(id),
+                        ),
+                        &form.password,
+                    )
                 {
                     self.identity_notice =
                         Some(format!("Saved, but storing the passphrase failed: {e}"));
@@ -461,6 +472,9 @@ impl App {
                     ..Default::default()
                 },
             )?;
+            if key_before != self.store.get_identity(id)?.and_then(|i| i.private_key) {
+                self.replicate_identity_key(crate::credentials::PersonalIdentityId::from_row(id));
+            }
         } else {
             let sort_order = self.identities.len() as i32;
             let created = self.store.create_identity(&NewIdentity {
@@ -473,13 +487,15 @@ impl App {
             })?;
             if password_changed {
                 if let Err(e) = self.password_store.set(
-                    &crate::credentials::identity_key(created.id),
+                    // personal-only: keyring entry of a personal row
+                    &crate::credentials::identity_key(created.personal_id()),
                     &form.password,
                 ) {
                     self.identity_notice =
                         Some(format!("Saved, but storing the passphrase failed: {e}"));
                 }
             }
+            self.replicate_identity_key(created.personal_id());
         }
 
         self.mode = AppMode::Normal;

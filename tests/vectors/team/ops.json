@@ -1,0 +1,28 @@
+{
+  "meta": {
+    "note": "Hand-written expected team op bodies (the part after {\"Team\":). Built from the plan section 3 field order, not from the encoder. Inputs: cut_hash 32x0xab; host_uid 16x0x01, fp 32x0x02; propose 32x0x03; invite 0011223344556677; basis op 32x0x04 and device 0011223344556677.",
+    "test": "team::tests::hand_written_vectors_match_the_encoder"
+  },
+  "vectors": [
+    {
+      "id": "RecoveryReject",
+      "canonical": "{\"RecoveryReject\":{\"cut_hash\":\"abababababababababababababababababababababababababababababababab\"}}"
+    },
+    {
+      "id": "HostPin",
+      "canonical": "{\"HostPin\":{\"host_uid\":\"01010101010101010101010101010101\",\"fp\":\"0202020202020202020202020202020202020202020202020202020202020202\"}}"
+    },
+    {
+      "id": "OwnerTransferCancel",
+      "canonical": "{\"OwnerTransferCancel\":{\"propose\":\"0303030303030303030303030303030303030303030303030303030303030303\"}}"
+    },
+    {
+      "id": "InviteRevoke",
+      "canonical": "{\"InviteRevoke\":{\"invite\":\"0011223344556677\"}}"
+    },
+    {
+      "id": "TeamPolicySet",
+      "canonical": "{\"TeamPolicySet\":{\"min_format\":2,\"admin_cosign_k\":null,\"basis\":{\"op\":\"0404040404040404040404040404040404040404040404040404040404040404\",\"device\":\"0011223344556677\"}}}"
+    }
+  ]
+}

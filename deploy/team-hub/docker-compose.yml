@@ -1,0 +1,25 @@
+name: sshub-team-hub
+
+# Team Hub. See README.md before running it. Run from this directory:
+#   docker compose up -d --build
+# The build context is the repository root, so the image compiles the same sshub.
+# e2e: CARGO_FEATURES=e2e-hooks,team-test-forger docker compose up -d --build
+
+services:
+  team-hub:
+    build:
+      context: ../..
+      dockerfile: deploy/team-hub/Dockerfile
+      args:
+        CARGO_PROFILE: ${CARGO_PROFILE:-release}
+        CARGO_FEATURES: ${CARGO_FEATURES:-}
+    image: sshub-team-hub:local
+    restart: unless-stopped
+    ports:
+      - "${HUB_PORT:-2222}:2222"
+    volumes:
+      # The Hub's whole state: host key, Hub identity, claim hash, rendered keys, team databases.
+      - hub-data:/home/hub/.local/share/sshub
+
+volumes:
+  hub-data:

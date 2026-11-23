@@ -195,7 +195,10 @@ fn identity_with_stored_passphrase(app: &mut App, secret: &str) -> i64 {
         })
         .unwrap();
     app.password_store
-        .set(&crate::credentials::identity_key(created.id), secret)
+        .set(
+            &crate::credentials::identity_key(created.personal_id()),
+            secret,
+        )
         .unwrap();
     app.reload_identities().unwrap();
     created.id
@@ -294,7 +297,11 @@ pub(crate) fn clearing_the_passphrase_removes_it_from_the_store() {
 
     use crate::credentials::PasswordStore;
     assert_eq!(
-        secrets.get(&crate::credentials::identity_key(id)).unwrap(),
+        secrets
+            .get(&crate::credentials::identity_key(
+                crate::credentials::PersonalIdentityId::from_row(id)
+            ))
+            .unwrap(),
         None,
         "an emptied field means the secret should go"
     );
@@ -322,7 +329,11 @@ pub(crate) fn saving_an_untouched_form_keeps_the_stored_passphrase() {
 
     use crate::credentials::PasswordStore;
     assert_eq!(
-        secrets.get(&crate::credentials::identity_key(id)).unwrap(),
+        secrets
+            .get(&crate::credentials::identity_key(
+                crate::credentials::PersonalIdentityId::from_row(id)
+            ))
+            .unwrap(),
         Some("s3cret".to_string())
     );
     let saved = app
@@ -495,7 +506,10 @@ pub(crate) fn the_password_row_shows_the_reveal_bind_at_80x24() {
         })
         .unwrap();
     app.password_store
-        .set(&crate::credentials::host_key(created.id), "s3cret-pw")
+        .set(
+            &crate::credentials::host_key(created.personal_id()),
+            "s3cret-pw",
+        )
         .unwrap();
     app.reload_hosts().unwrap();
     app.enter_host_form(Some(&created), false).unwrap();

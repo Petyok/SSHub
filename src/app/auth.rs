@@ -275,7 +275,7 @@ impl App {
             .hosts
             .iter()
             .find(|h| match session.meta.host_id {
-                Some(id) => h.managed_id() == Some(id),
+                Some(id) => h.managed().map(|m| m.personal_id()) == Some(id),
                 None => h.managed_id().is_none() && h.name() == session.host_name,
             })
             .cloned();
@@ -317,7 +317,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn tick_until(app: &mut App, predicate: impl Fn(&App) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Only a bound for a hung run: a helper's request expires with its own timeout, so on a
+        // loaded machine a short bound turned a slow poll into a lost request.
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             for session in &mut app.sessions {
                 session.drain();
@@ -445,7 +447,7 @@ mod tests {
                         &token,
                         prompt,
                         None,
-                        Duration::from_secs(5),
+                        Duration::from_secs(120),
                     )
                 })
             })
@@ -523,14 +525,18 @@ mod tests {
                 true,
                 true,
                 true,
-                Some(crate::credentials::host_key(7)),
+                Some(crate::credentials::host_key(
+                    crate::credentials::PersonalHostId::from_row(7),
+                )),
             ),
             (
                 "Enter passphrase for key:",
                 true,
                 true,
                 true,
-                Some(crate::credentials::identity_key(9)),
+                Some(crate::credentials::identity_key(
+                    crate::credentials::PersonalIdentityId::from_row(9),
+                )),
             ),
             ("Verification code:", true, true, true, None),
             ("Password:", false, true, true, None),
@@ -576,8 +582,8 @@ mod tests {
             let log_path = log.path().to_owned();
             session.set_log(log);
             let mut auth = InteractiveAuth::new().unwrap();
-            auth.host_id = managed.then_some(7);
-            auth.identity_id = Some(9);
+            auth.host_id = managed.then_some(crate::credentials::PersonalHostId::for_test(7));
+            auth.identity_id = Some(crate::credentials::PersonalIdentityId::for_test(9));
             // The test process plays the destination ssh.
             auth.destination_pid = Some(std::process::id());
             let env = auth.channel_env(std::path::Path::new("unused"));
@@ -625,8 +631,10 @@ mod tests {
             app.poll_authentication();
             assert!(!app.sessions[0].is_connected());
             for key in [
-                crate::credentials::host_key(7),
-                crate::credentials::identity_key(9),
+                crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(7)),
+                crate::credentials::identity_key(crate::credentials::PersonalIdentityId::from_row(
+                    9,
+                )),
             ] {
                 assert_eq!(store.get(&key).unwrap(), None);
             }
@@ -648,8 +656,10 @@ mod tests {
             );
             assert_eq!(app.sessions[0].is_connected(), succeeds);
             for key in [
-                crate::credentials::host_key(7),
-                crate::credentials::identity_key(9),
+                crate::credentials::host_key(crate::credentials::PersonalHostId::from_row(7)),
+                crate::credentials::identity_key(crate::credentials::PersonalIdentityId::from_row(
+                    9,
+                )),
             ] {
                 assert_eq!(
                     store.get(&key).unwrap(),
@@ -739,8 +749,11 @@ mod tests {
             "remember-me never touches the row flag"
         );
         // Same helper the host form uses to persist a password.
-        app.put_secret(&crate::credentials::host_key(created.id), "saved-pw")
-            .unwrap();
+        app.put_secret(
+            &crate::credentials::host_key(created.personal_id()),
+            "saved-pw",
+        )
+        .unwrap();
         let entry = crate::app::HostEntry::Managed(created);
         // Lookup leg: the saved secret must resolve to a pending secret.
         let (pending, _diag) =
@@ -886,8 +899,8 @@ mod tests {
         .unwrap();
         let mut session = app.sessions.pop().unwrap();
         let mut auth = InteractiveAuth::new().unwrap();
-        auth.host_id = Some(7);
-        auth.identity_id = Some(9);
+        auth.host_id = Some(crate::credentials::PersonalHostId::for_test(7));
+        auth.identity_id = Some(crate::credentials::PersonalIdentityId::for_test(9));
         // The test process plays the destination ssh.
         auth.destination_pid = Some(std::process::id());
         let env = auth.channel_env(std::path::Path::new("unused"));

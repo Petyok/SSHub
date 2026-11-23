@@ -129,7 +129,7 @@ pub struct SessionMeta {
     pub proxy_jump: Option<String>,
     /// Launcher DB row id, if this is a managed host. Lets the header look
     /// up active tunnels.
-    pub host_id: Option<i64>,
+    pub host_id: Option<crate::credentials::PersonalHostId>,
 }
 
 /// One active embedded session.

@@ -136,7 +136,15 @@ fn cmd_add(ctx: &CliContext, args: &[String]) -> Result<i32> {
     })?;
 
     if let Some(pw) = password {
-        ctx.password_store().set(&identity_key(created.id), &pw)?;
+        // personal-only: keyring entry of a personal row
+        ctx.password_store()
+            .set(&identity_key(created.personal_id()), &pw)?;
+    }
+    if created.private_key.is_some() {
+        // In a ring the key bytes replicate with the credential.
+        if let Some(r) = ctx.password_store().gate().and_then(|g| g.replicator()) {
+            r.replicate_identity_key(created.personal_id())?;
+        }
     }
 
     println!("created identity '{}'", created.name);
@@ -181,16 +189,22 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<i32> {
 
     let mut has_password = identity.has_password;
     if clear_password {
-        ctx.password_store().delete(&identity_key(identity.id))?;
+        // personal-only: keyring entry of a personal row
+        ctx.password_store()
+            .delete(&identity_key(identity.personal_id()))?;
         has_password = false;
     }
     if password_stdin {
         let pw = read_password_stdin()?;
         if pw.is_empty() {
-            ctx.password_store().delete(&identity_key(identity.id))?;
+            // personal-only: keyring entry of a personal row
+            ctx.password_store()
+                .delete(&identity_key(identity.personal_id()))?;
             has_password = false;
         } else {
-            ctx.password_store().set(&identity_key(identity.id), &pw)?;
+            // personal-only: keyring entry of a personal row
+            ctx.password_store()
+                .set(&identity_key(identity.personal_id()), &pw)?;
             has_password = true;
         }
     }
@@ -210,8 +224,13 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<i32> {
             ..Default::default()
         },
     )?;
-    if updated.is_none() {
+    let Some(updated) = updated else {
         fail(&format!("identity '{name}' not found"));
+    };
+    if updated.private_key != identity.private_key {
+        if let Some(r) = ctx.password_store().gate().and_then(|g| g.replicator()) {
+            r.replicate_identity_key(updated.personal_id())?;
+        }
     }
     println!("updated identity '{name}'");
     Ok(0)
@@ -230,7 +249,11 @@ fn cmd_delete(ctx: &CliContext, args: &[String]) -> Result<i32> {
     let identity = ctx.identity_by_name(&name)?;
     match ctx.store.delete_identity(identity.id)? {
         DeleteIdentityOutcome::Deleted => {
-            if let Err(err) = ctx.password_store().delete(&identity_key(identity.id)) {
+            // personal-only: keyring entry of a personal row
+            if let Err(err) = ctx
+                .password_store()
+                .delete(&identity_key(identity.personal_id()))
+            {
                 eprintln!("warning: identity deleted but credential cleanup failed: {err}");
             }
             println!("deleted identity '{name}'");

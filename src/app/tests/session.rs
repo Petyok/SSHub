@@ -1138,7 +1138,10 @@ pub(crate) fn sharing_logs_in_with_the_hosts_stored_password_after_the_session_d
     {
         use crate::credentials::PasswordStore;
         secrets
-            .set(&crate::credentials::host_key(created.id), "host-pw")
+            .set(
+                &crate::credentials::host_key(created.personal_id()),
+                "host-pw",
+            )
             .unwrap();
     }
     let mut app = App::new_with_deps(

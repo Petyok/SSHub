@@ -41,6 +41,20 @@ impl App {
             None => None,
         };
         let effective_identity = resolved.as_ref().and_then(|r| r.identity.as_ref());
+        // Synced credentials this connection reads (host, identity, jump
+        // hops) must be open first; if not, the connect waits for the unlock.
+        let refs = connection_secret_refs(
+            &self.store,
+            &self.hosts,
+            entry.managed(),
+            effective_identity,
+            resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+        );
+        let label = entry.name().to_string();
+        let again = entry.clone();
+        if !self.preflight_unlock(refs, &label, move |app| app.connect_host_entry(again)) {
+            return Ok(());
+        }
         let (pending_secret, credential_diag): (Option<crate::session::PendingSecret>, String) =
             resolve_pending_secret(&entry, effective_identity, self.password_store.as_ref());
 
@@ -153,10 +167,10 @@ impl App {
             match crate::session::Session::spawn(config, grid, None) {
                 Ok(mut session) => {
                     if let Some(auth) = session.auth.as_mut() {
-                        auth.host_id = entry.managed_id();
+                        auth.host_id = entry.managed().map(|m| m.personal_id());
                         auth.identity_id = entry
                             .managed()
-                            .and_then(|m| m.identity.as_ref().map(|i| i.id));
+                            .and_then(|m| m.identity.as_ref().map(|i| i.personal_id()));
                         // The jump hosts' own saved credentials: a hop that asks
                         // for its password gets that host's, never this one's.
                         if let Some(jump) = resolved.as_ref().and_then(|r| r.proxy_jump.as_deref())
@@ -175,7 +189,7 @@ impl App {
                                 match crate::session_log::SessionLogWriter::open(
                                     &data_dir,
                                     &host_name,
-                                    entry.managed_id(),
+                                    entry.managed().map(|m| m.personal_id()),
                                     cfg.max_file_bytes,
                                     cfg.retention_files,
                                 ) {

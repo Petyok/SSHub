@@ -8,19 +8,20 @@ use super::askpass_channel::{Channel, Request};
 use super::auth_prompt::PromptClass;
 use super::hop_auth::{self, HopCred};
 use super::PendingSecret;
+use crate::credentials::{PersonalHostId, PersonalIdentityId};
 
 /// A destination is created only for a recognized, persistable prompt class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveTarget {
-    Host(i64),
-    Identity(i64),
+    Host(PersonalHostId),
+    Identity(PersonalIdentityId),
 }
 
 impl SaveTarget {
     pub fn for_prompt(
         class: PromptClass,
-        host: Option<i64>,
-        identity: Option<i64>,
+        host: Option<PersonalHostId>,
+        identity: Option<PersonalIdentityId>,
     ) -> Option<Self> {
         // A config alias has no durable ownership association, including for a
         // key passphrase. Never infer a destination from prompt text alone.
@@ -32,9 +33,26 @@ impl SaveTarget {
         }
     }
 
+    /// Where a remembered answer for `target` is saved. A shared host has no
+    /// personal row, so nothing is ever remembered for it.
+    pub fn for_target(
+        target: &crate::team::view::SessionTarget,
+        class: PromptClass,
+    ) -> Option<Self> {
+        match target {
+            crate::team::view::SessionTarget::Personal {
+                host_id,
+                identity_id,
+            } => Self::for_prompt(class, Some(*host_id), *identity_id),
+            crate::team::view::SessionTarget::Shared { .. } => None,
+        }
+    }
+
     pub fn key(self) -> String {
         match self {
+            // personal-only: remembered answers are saved on personal rows
             Self::Host(id) => crate::credentials::host_key(id),
+            // personal-only: remembered answers are saved on personal rows
             Self::Identity(id) => crate::credentials::identity_key(id),
         }
     }
@@ -70,8 +88,8 @@ pub struct InteractiveAuth {
     /// (hop, class) answered from storage already: a second prompt means the
     /// stored secret was wrong, and the user is asked.
     hop_answered: HashSet<(String, PromptClass)>,
-    pub host_id: Option<i64>,
-    pub identity_id: Option<i64>,
+    pub host_id: Option<PersonalHostId>,
+    pub identity_id: Option<PersonalIdentityId>,
     /// The ssh this session spawned. Only its own prompts belong to the
     /// destination: a ProxyJump hop is another ssh with the same askpass
     /// environment, so it never gets the stored secret or a remember target.
@@ -343,7 +361,7 @@ mod tests {
         const DESTINATION: u32 = 4242;
         const JUMP: u32 = 4243;
         let mut auth = InteractiveAuth::new().unwrap();
-        auth.host_id = Some(7);
+        auth.host_id = Some(PersonalHostId::for_test(7));
         auth.destination_pid = Some(DESTINATION);
         let env = auth.channel_env(Path::new("unused"));
         let get = |name: &str| env.iter().find(|(key, _)| key == name).unwrap().1.clone();
@@ -389,15 +407,27 @@ mod tests {
     #[test]
     fn generic_and_unmanaged_prompts_have_no_persistence_destination() {
         assert_eq!(
-            SaveTarget::for_prompt(PromptClass::Password, Some(7), Some(9)),
-            Some(SaveTarget::Host(7))
+            SaveTarget::for_prompt(
+                PromptClass::Password,
+                Some(PersonalHostId::for_test(7)),
+                Some(PersonalIdentityId::for_test(9))
+            ),
+            Some(SaveTarget::Host(PersonalHostId::for_test(7)))
         );
         assert_eq!(
-            SaveTarget::for_prompt(PromptClass::Passphrase, Some(7), Some(9)),
-            Some(SaveTarget::Identity(9))
+            SaveTarget::for_prompt(
+                PromptClass::Passphrase,
+                Some(PersonalHostId::for_test(7)),
+                Some(PersonalIdentityId::for_test(9))
+            ),
+            Some(SaveTarget::Identity(PersonalIdentityId::for_test(9)))
         );
         assert_eq!(
-            SaveTarget::for_prompt(PromptClass::Passphrase, Some(7), None),
+            SaveTarget::for_prompt(
+                PromptClass::Passphrase,
+                Some(PersonalHostId::for_test(7)),
+                None
+            ),
             None
         );
         for class in [
@@ -406,15 +436,28 @@ mod tests {
             PromptClass::HostKey,
             PromptClass::Generic,
         ] {
-            assert_eq!(SaveTarget::for_prompt(class, None, Some(9)), None);
+            assert_eq!(
+                SaveTarget::for_prompt(class, None, Some(PersonalIdentityId::for_test(9))),
+                None
+            );
         }
         for class in [PromptClass::HostKey, PromptClass::Generic] {
-            assert_eq!(SaveTarget::for_prompt(class, Some(7), Some(9)), None);
+            assert_eq!(
+                SaveTarget::for_prompt(
+                    class,
+                    Some(PersonalHostId::for_test(7)),
+                    Some(PersonalIdentityId::for_test(9))
+                ),
+                None
+            );
         }
-        assert_eq!(SaveTarget::Host(7).key(), crate::credentials::host_key(7));
         assert_eq!(
-            SaveTarget::Identity(9).key(),
-            crate::credentials::identity_key(9)
+            SaveTarget::Host(PersonalHostId::for_test(7)).key(),
+            crate::credentials::host_key(PersonalHostId::for_test(7))
+        );
+        assert_eq!(
+            SaveTarget::Identity(PersonalIdentityId::for_test(9)).key(),
+            crate::credentials::identity_key(PersonalIdentityId::for_test(9))
         );
     }
 
@@ -427,12 +470,12 @@ mod tests {
             counts: HashMap::new(),
             hops: Vec::new(),
             hop_answered: HashSet::new(),
-            host_id: Some(7),
+            host_id: Some(PersonalHostId::for_test(7)),
             identity_id: None,
             destination_pid: None,
             changed_key_shown: false,
             remembered: vec![RememberedSecret {
-                target: SaveTarget::Host(7),
+                target: SaveTarget::Host(PersonalHostId::for_test(7)),
                 value: "private-value".into(),
             }],
         };
@@ -451,9 +494,9 @@ mod tests {
         // `Session::drain` tears the channel down once connected; the remembered
         // secret must survive for `take_ready_secrets` while the old socket dies.
         let mut auth = InteractiveAuth::new().unwrap();
-        auth.host_id = Some(7);
+        auth.host_id = Some(PersonalHostId::for_test(7));
         auth.remembered.push(RememberedSecret {
-            target: SaveTarget::Host(7),
+            target: SaveTarget::Host(PersonalHostId::for_test(7)),
             value: "private-value".into(),
         });
         assert!(auth.channel_open());
@@ -502,11 +545,11 @@ mod hop_tests {
             Some("ops".into()),
             host.into(),
             host.into(),
-            Some(match name {
+            Some(PersonalHostId::for_test(match name {
                 "hop-1" => 11,
                 "hop-2" => 12,
                 _ => 13,
-            }),
+            })),
             None,
             None,
             Arc::new(move |class| {
@@ -531,7 +574,7 @@ mod hop_tests {
     impl Rig {
         fn new(hops: Vec<HopCred>) -> Self {
             let mut auth = InteractiveAuth::new().unwrap();
-            auth.host_id = Some(7);
+            auth.host_id = Some(PersonalHostId::for_test(7));
             auth.destination_pid = Some(DESTINATION);
             auth.hops = hops;
             // The asking pids are made up: say which hop each one is running for.
@@ -625,13 +668,16 @@ mod hop_tests {
         // The save offer is for the hop host, not the destination.
         assert_eq!(
             rig.auth.save_target(PromptClass::Password),
-            Some(SaveTarget::Host(11))
+            Some(SaveTarget::Host(PersonalHostId::for_test(11)))
         );
         rig.auth.answer("typed".into(), true).unwrap();
         assert_eq!(asking.join().unwrap().unwrap(), "typed");
         let ready = rig.auth.take_ready_secrets(true);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].target, SaveTarget::Host(11));
+        assert_eq!(
+            ready[0].target,
+            SaveTarget::Host(PersonalHostId::for_test(11))
+        );
     }
 
     #[test]
@@ -831,7 +877,7 @@ print(reply["answer"])
         let user = current_user();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut auth = InteractiveAuth::new().unwrap();
-        auth.host_id = Some(7);
+        auth.host_id = Some(PersonalHostId::for_test(7));
         if let Some((_, password)) = saved_hop {
             let (log, password) = (Arc::clone(&asked), password.to_string());
             auth.hops = vec![HopCred::new(
@@ -839,7 +885,7 @@ print(reply["answer"])
                 Some(user.clone()),
                 "127.0.0.1".into(),
                 "127.0.0.1".into(),
-                Some(22),
+                Some(PersonalHostId::for_test(22)),
                 None,
                 None,
                 Arc::new(move |class| {
@@ -960,7 +1006,7 @@ print(reply["answer"])
         );
         assert_eq!(
             run.auth.save_target(PromptClass::Password),
-            Some(SaveTarget::Host(22))
+            Some(SaveTarget::Host(PersonalHostId::for_test(22)))
         );
         assert!(stored.is_some());
         assert_eq!(run.auth.attempts, 2);
