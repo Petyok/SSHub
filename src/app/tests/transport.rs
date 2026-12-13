@@ -410,6 +410,31 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
 }
 
 #[test]
+pub(crate) fn a_launcher_hop_is_answered_for_the_ssh_that_runs_for_its_address() {
+    let (mut app, secrets) = crate::app::tests::test_app_with_secrets(vec![]);
+    let mut h = NewHost::launcher("hop-1", "192.0.2.21");
+    h.username = Some("ops".into());
+    app.store().create_host(&h).unwrap();
+    app.reload_hosts().unwrap();
+    // `-J` names the launcher-only hop by its address, so the ssh process
+    // that connects to it runs for the address, never for the name.
+    assert_eq!(app.store().expand_jump("hop-1").unwrap(), "ops@192.0.2.21");
+    let creds: Vec<_> = hop_specs(app.store(), &app.hosts, "hop-1")
+        .into_iter()
+        .map(|s| {
+            s.lazy(std::sync::Arc::new(crate::app::tests::SharedStore(
+                secrets.clone(),
+            )))
+        })
+        .collect();
+    const HOP_PID: u32 = 4_000_021;
+    crate::session::hop_auth::pretend_target(HOP_PID, "192.0.2.21");
+    let found =
+        crate::session::hop_auth::find_for(&creds, "ops@192.0.2.21's password: ", Some(HOP_PID));
+    assert_eq!(found.map(|h| h.name.as_str()), Some("hop-1"));
+}
+
+#[test]
 pub(crate) fn connecting_through_a_chain_arms_the_session_with_each_hops_own_credential() {
     // Nothing listens on port 1: the session only has to exist and carry its
     // hops. ssh is killed when the app drops.

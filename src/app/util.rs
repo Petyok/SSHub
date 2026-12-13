@@ -1200,10 +1200,13 @@ pub fn hop_specs(
         .filter_map(|token| {
             let raw = crate::map::parse_raw_hop(token);
             // What ssh's own process for this hop is given as its host: the
-            // host part of a raw `[user@]host[:port]`, else the saved name.
-            let via = raw
-                .as_ref()
-                .map_or_else(|| token.clone(), |r| r.host.clone());
+            // host part of the hop as `-J` carries it (a launcher-only host
+            // expanded to its address), else the token as written.
+            let via = store
+                .expand_jump(token)
+                .ok()
+                .and_then(|hop| crate::map::parse_raw_hop(&hop))
+                .map_or_else(|| token.clone(), |r| r.host);
             // By name, or by the host part of the token, or (written as an
             // address) by the one saved host that has that address.
             let managed = by_name(token)
