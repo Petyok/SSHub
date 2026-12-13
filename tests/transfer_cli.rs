@@ -16,6 +16,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "web".to_string(),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -23,6 +24,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "db (copy 1)".to_string(),
                 renamed: true,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -30,6 +32,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "live".to_string(),
                 renamed: false,
                 blocked: Some("tunnel running".to_string()),
+                tunnel_id: None,
             },
         ],
         dest_profile: "other".to_string(),
@@ -59,6 +62,7 @@ fn transfer_cli_plan_confirm_requires_explicit_yes() {
             dest_name: "live".to_string(),
             renamed: false,
             blocked: Some("tunnel running".to_string()),
+            tunnel_id: None,
         }],
         dest_profile: "other".to_string(),
         ..Default::default()

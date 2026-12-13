@@ -768,6 +768,21 @@ fn move_with_concurrent_edit(
     LauncherStore,
     tempfile::TempDir,
 ) {
+    move_after_setup_with_concurrent_edit(|_, _| {}, selection, edit)
+}
+
+/// [`move_with_concurrent_edit`] with extra source rows made by `setup` (given
+/// the source and `web`'s id) before planning.
+fn move_after_setup_with_concurrent_edit(
+    setup: impl FnOnce(&LauncherStore, i64),
+    selection: TransferSelection,
+    edit: impl FnOnce(&LauncherStore, i64, &std::path::Path) + Send + 'static,
+) -> (
+    sshub::store::TransferResult,
+    LauncherStore,
+    LauncherStore,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("launcher.db");
     let mut src = LauncherStore::open(&path).unwrap();
@@ -786,6 +801,7 @@ fn move_with_concurrent_edit(
     })
     .unwrap();
     src.create_tunnel(&db_forward(5432)).unwrap();
+    setup(&src, web);
     let secrets = EditingSecrets {
         inner: FakeSecrets::default(),
         edit: Mutex::new(Some(Box::new(move || {
@@ -1070,7 +1086,7 @@ fn a_tunnel_edited_onto_a_moving_host_keeps_the_host() {
             assert!(other.update_tunnel(id, &edited).unwrap());
         },
     );
-    assert_eq!(result.kept_in_source, ["web"]);
+    assert_eq!(result.kept_in_source, ["web", "db-forward"]);
     assert!(result.deleted_host_ids.is_empty());
     let web = src.get_host_by_name("web").unwrap().expect("kept host");
     let kept = src.find_tunnels_by_label("db-forward").unwrap();
@@ -1079,6 +1095,138 @@ fn a_tunnel_edited_onto_a_moving_host_keeps_the_host() {
     assert!(kept[0].auto_connect);
     assert_eq!(kept[0].remote_port, 6543);
     assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
+/// Another host's tunnel labelled `tunnel#<id>` reads as the handle of the
+/// moving host's unlabelled tunnel: only the row actually copied may go.
+#[test]
+fn a_move_never_deletes_a_tunnel_it_did_not_copy() {
+    let (result, src, _dest, _dir) = move_after_setup_with_concurrent_edit(
+        |src, web| {
+            let hop = host(src, "hop-1", None);
+            let other = src
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(hop),
+                    label: Some("hop-forward".into()),
+                    ..db_forward(5432)
+                })
+                .unwrap();
+            let own = src
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(web),
+                    label: None,
+                    ..db_forward(5432)
+                })
+                .unwrap();
+            let clashing = sshub::store::NewTunnel {
+                host_id: Some(hop),
+                label: Some(format!("tunnel#{own}")),
+                ..db_forward(5432)
+            };
+            assert!(src.update_tunnel(other, &clashing).unwrap());
+        },
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            let own = other
+                .list_tunnels()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.host_id == Some(web))
+                .unwrap();
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(web),
+                label: None,
+                ..db_forward(6543)
+            };
+            assert!(other.update_tunnel(own.id, &edited).unwrap());
+        },
+    );
+    assert!(result.kept_in_source.iter().any(|n| n == "web"));
+    let hop = src.get_host_by_name("hop-1").unwrap().unwrap().id;
+    let tunnels = src.list_tunnels().unwrap();
+    assert!(
+        tunnels.iter().any(|t| t.host_id == Some(hop)
+            && t.label.as_deref().is_some_and(|l| l.starts_with("tunnel#"))),
+        "hop-1's tunnel was never copied: {tunnels:?}"
+    );
+}
+
+/// A companion tunnel moved from one moving host to another during the move:
+/// it stays with that host, is reported, and its old copy leaves the
+/// destination instead of forwarding from the host it left.
+#[test]
+fn a_tunnel_reassigned_between_moving_hosts_is_reported_and_not_left_behind() {
+    let (result, src, dest, _dir) = move_after_setup_with_concurrent_edit(
+        |src, web| {
+            host(src, "hop-1", None);
+            src.create_tunnel(&sshub::store::NewTunnel {
+                host_id: Some(web),
+                label: Some("app-forward".into()),
+                ..db_forward(5432)
+            })
+            .unwrap();
+        },
+        TransferSelection {
+            host_names: vec!["web".into(), "hop-1".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let hop = other.get_host_by_name("hop-1").unwrap().unwrap().id;
+            let id = other.find_tunnels_by_label("app-forward").unwrap()[0].id;
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(hop),
+                label: Some("app-forward".into()),
+                ..db_forward(5432)
+            };
+            assert!(other.update_tunnel(id, &edited).unwrap());
+        },
+    );
+    assert!(result.kept_in_source.iter().any(|n| n == "hop-1"));
+    assert!(
+        result.kept_in_source.iter().any(|n| n == "app-forward"),
+        "{:?}",
+        result.kept_in_source
+    );
+    assert!(dest.get_host_by_name("web").unwrap().is_some());
+    assert!(dest
+        .find_tunnels_by_label("app-forward")
+        .unwrap()
+        .is_empty());
+    let hop = src.get_host_by_name("hop-1").unwrap().unwrap().id;
+    assert_eq!(
+        src.find_tunnels_by_label("app-forward").unwrap()[0].host_id,
+        Some(hop)
+    );
+}
+
+/// A tunnel added to a moving host during the move keeps that host, or the
+/// deletion would detach it and drop its auto-connect.
+#[test]
+fn a_tunnel_added_to_a_moving_host_keeps_the_host() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            other
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(web),
+                    label: Some("new-forward".into()),
+                    auto_connect: true,
+                    ..db_forward(5432)
+                })
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    let web = src.get_host_by_name("web").unwrap().expect("kept host");
+    let added = &src.find_tunnels_by_label("new-forward").unwrap()[0];
+    assert_eq!(added.host_id, Some(web.id));
+    assert!(added.auto_connect);
 }
 
 #[test]

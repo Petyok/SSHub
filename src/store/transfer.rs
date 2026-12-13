@@ -48,6 +48,9 @@ pub struct PlannedItem {
     /// `Some(message)` when this item cannot transfer (active session /
     /// running tunnel on the host, or a tunnel of such a host).
     pub blocked: Option<String>,
+    /// Tunnels: the source row's id. Applying resolves the row by it, never by
+    /// `src_name`: a label or a `tunnel#<id>` handle can also name another row.
+    pub tunnel_id: Option<i64>,
 }
 
 /// Ordered (groups, identities, hosts, tunnels) plan for one destination profile.
@@ -186,15 +189,17 @@ pub struct TransferResult {
     pub created_identities: Vec<CreatedRow>,
     /// Every group created in the destination.
     pub created_groups: Vec<CreatedRow>,
+    /// Every tunnel created in the destination (`name` = the plan's handle).
+    pub created_tunnels: Vec<CreatedRow>,
     /// One message per secret a move could not carry (never a secret value).
     pub carry_failures: Vec<String>,
     /// Names of the rows a move left in the SOURCE: hosts and identities whose
     /// secret did not carry (still there, still holding their password), and
     /// hosts, identities, groups and tunnels another instance changed during
-    /// the move (a host whose tunnel changed stays with it). A host's
-    /// destination copy is removed again, so repeating the move does not
-    /// duplicate it; an identity's goes when no moved host uses it; a group's
-    /// or tunnel's copy stays.
+    /// the move (a host whose tunnel changed stays with it). A host's or
+    /// tunnel's destination copy is removed again, so repeating the move does
+    /// not duplicate it; an identity's goes when no moved host uses it; a
+    /// group's copy stays.
     pub kept_in_source: Vec<String>,
 }
 
@@ -596,6 +601,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked: None,
+            tunnel_id: None,
         });
     }
     for name in &identity_names {
@@ -607,6 +613,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked: None,
+            tunnel_id: None,
         });
     }
     for name in &host_names {
@@ -621,6 +628,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked,
+            tunnel_id: None,
         });
     }
     for idx in tunnel_scope {
@@ -634,10 +642,9 @@ pub fn build_transfer_plan(
                 let dest = unique_dest_name(label, &used_tunnels);
                 used_tunnels.push(dest.clone());
                 let renamed = dest != *label;
-                // The label is the plan's handle on the row only while it picks
-                // exactly this tunnel; a shared label (or one that reads as
-                // another tunnel's id or port) would apply to, and a move
-                // would delete, the wrong rows.
+                // Shown by its label only while that picks exactly this
+                // tunnel; a shared label (or one that reads as another
+                // tunnel's id or port) shows the id instead.
                 let unique = src_snapshot
                     .tunnels
                     .iter()
@@ -670,6 +677,7 @@ pub fn build_transfer_plan(
             dest_name,
             renamed,
             blocked,
+            tunnel_id: Some(tunnel.id),
         });
     }
     // Audit events ride with their host: runnable only when the host is.
@@ -683,6 +691,7 @@ pub fn build_transfer_plan(
             dest_name: host.dest_name.clone(),
             renamed: false,
             blocked: host.blocked.clone(),
+            tunnel_id: None,
         })
         .collect();
     items.extend(audit_items);
@@ -801,8 +810,6 @@ pub fn apply_transfer_plan_with_secrets(
     let mut failed_identities: HashSet<String> = HashSet::new();
     let mut failed_names: Vec<String> = Vec::new();
     let mut first_error: Option<anyhow::Error> = None;
-    // Consumed once per matching tunnel item (labels may repeat).
-    let mut consumed_tunnel: HashSet<i64> = HashSet::new();
 
     // Record one creation failure: the item is reported blocked, its name is
     // remembered for the error below, and dependents block on it. The open
@@ -1105,21 +1112,12 @@ pub fn apply_transfer_plan_with_secrets(
                             transferred(&mut result, item);
                         }
                         "tunnel" => {
-                            // Match the source row with the canonical grammar:
-                            // labelled by label, unlabeled by bare id,
-                            // `tunnel#<id>`, or `:<port>`. Consumed once so
-                            // duplicate labels drain distinct rows.
-                            let src_tunnel = src_tunnels.iter().find(|t| {
-                                if consumed_tunnel.contains(&t.id) {
-                                    return false;
-                                }
-                                tunnel_token_matches(t, &item.src_name)
-                            });
+                            let src_tunnel =
+                                src_tunnels.iter().find(|t| Some(t.id) == item.tunnel_id);
                             let Some(src_tunnel) = src_tunnel else {
                                 result.blocked.push(item.src_name.clone());
                                 continue;
                             };
-                            consumed_tunnel.insert(src_tunnel.id);
                             // A tunnel whose host did not transfer (explicitly
                             // selected alone) lands detached rather than
                             // dangling.
@@ -1143,7 +1141,17 @@ pub fn apply_transfer_plan_with_secrets(
                                     auto_connect: src_tunnel.auto_connect && dest_host_id.is_some(),
                                 },
                             ) {
-                                Ok(_) => transferred(&mut result, item),
+                                Ok(dest_id) => {
+                                    result.created_tunnels.push(CreatedRow {
+                                        name: item.src_name.clone(),
+                                        dest_name: item.dest_name.clone(),
+                                        identity_src_id: None,
+                                        src_id: src_tunnel.id,
+                                        dest_id,
+                                        had_secret: false,
+                                    });
+                                    transferred(&mut result, item);
+                                }
                                 Err(e) => record_failure!(
                                     item,
                                     failed_groups,
@@ -1227,6 +1235,8 @@ pub fn apply_transfer_plan_with_secrets(
             .collect();
         let mut deleted_groups = Vec::new();
         let mut changed = Vec::new();
+        // Destination copies of tunnels whose source original stays.
+        let mut stale_tunnels = Vec::new();
         match delete_source_originals(
             src_store,
             plan,
@@ -1234,6 +1244,7 @@ pub fn apply_transfer_plan_with_secrets(
             &owned_groups,
             &owned_identities,
             &src_tunnels,
+            &result.created_tunnels,
             &audit_ids,
             &Keep {
                 hosts: &keep_hosts,
@@ -1245,6 +1256,12 @@ pub fn apply_transfer_plan_with_secrets(
                 result.deleted_identity_ids = deleted.identities;
                 deleted_groups = deleted.groups;
                 changed = deleted.changed;
+                stale_tunnels = result
+                    .created_tunnels
+                    .iter()
+                    .filter(|t| !deleted.tunnels.contains(&t.src_id))
+                    .map(|t| t.dest_id)
+                    .collect();
             }
             // The destination is committed: an `Err` here would invite a retry
             // that duplicates every row. The source stays whole, so nothing is
@@ -1284,6 +1301,7 @@ pub fn apply_transfer_plan_with_secrets(
                 identities: &keep_identities,
             },
             &deleted_groups,
+            &stale_tunnels,
             audit_floor,
         );
         for (kind, _, name) in changed {
@@ -1300,10 +1318,12 @@ pub fn apply_transfer_plan_with_secrets(
 /// A host that stays in the source must not also stay in the destination, or
 /// a repeated move would add `(copy 1)`: remove the destination copies of the
 /// kept hosts (tunnels cascade; the audit events this run inserted; the saved
-/// secret written for it), then the groups and identities this run created
-/// that nothing in the destination uses any more, unless the source deletion
-/// removed their original (`deleted_groups`, `deleted_identity_ids`): that
-/// copy is the only one left. Failures are appended to `carry_failures`.
+/// secret written for it) and of the tunnels left in the source
+/// (`stale_tunnels`, destination ids), then the groups and identities this run
+/// created that nothing in the destination uses any more, unless the source
+/// deletion removed their original (`deleted_groups`, `deleted_identity_ids`):
+/// that copy is the only one left. Failures are appended to `carry_failures`.
+#[allow(clippy::too_many_arguments)]
 fn remove_kept_from_destination(
     result: &mut TransferResult,
     plan: &TransferPlan,
@@ -1311,6 +1331,7 @@ fn remove_kept_from_destination(
     dest_store: &LauncherStore,
     keep: &Keep<'_>,
     deleted_groups: &[i64],
+    stale_tunnels: &[i64],
     audit_floor: i64,
 ) {
     use crate::credentials::{host_key, identity_key};
@@ -1354,6 +1375,15 @@ fn remove_kept_from_destination(
             Err(e) => problems.push(format!(
                 "host '{}': the destination copy could not be removed: {e:#}",
                 row.name
+            )),
+        }
+    }
+    // After the hosts: a copy their cascade already took is not counted twice.
+    for &id in stale_tunnels {
+        match dest_store.with_conn(|conn| super::tunnels::delete_tunnel_on(conn, id)) {
+            Ok(gone) => result.transferred = result.transferred.saturating_sub(gone.into()),
+            Err(e) => problems.push(format!(
+                "a tunnel's destination copy could not be removed: {e:#}"
             )),
         }
     }
@@ -1431,6 +1461,7 @@ struct SourceDeletion {
     hosts: Vec<i64>,
     identities: Vec<i64>,
     groups: Vec<i64>,
+    tunnels: Vec<i64>,
     changed: Vec<(&'static str, i64, String)>,
 }
 
@@ -1443,6 +1474,9 @@ struct SourceDeletion {
 /// Runs inside a single source transaction and only ever runs after a clean
 /// destination build, so a move either fully lands or leaves the source
 /// untouched. Deletion errors roll back and propagate as `Err`.
+///
+/// `copied_tunnels` are the tunnels the destination holds copies of: only
+/// these go, by source id.
 #[allow(clippy::too_many_arguments)]
 fn delete_source_originals(
     src_store: &mut LauncherStore,
@@ -1451,6 +1485,7 @@ fn delete_source_originals(
     src_groups: &HashMap<String, HostGroup>,
     src_identities: &HashMap<String, Identity>,
     src_tunnels: &[Tunnel],
+    copied_tunnels: &[CreatedRow],
     audit_ids: &HashMap<String, Vec<i64>>,
     keep: &Keep<'_>,
 ) -> anyhow::Result<SourceDeletion> {
@@ -1467,6 +1502,7 @@ fn delete_source_originals(
             let mut deleted_hosts: Vec<i64> = Vec::new();
             let mut deleted_identities: Vec<i64> = Vec::new();
             let mut deleted_groups: Vec<i64> = Vec::new();
+            let mut deleted_tunnels: Vec<i64> = Vec::new();
             // Another instance may have edited a row since the snapshot the
             // destination copy was made from: that row stays, or the edit
             // would be deleted unseen. Connecting only stamps last_connected.
@@ -1494,16 +1530,15 @@ fn delete_source_originals(
                 }
             }
             // Compared before deleting hosts detaches their tunnels. A changed
-            // tunnel keeps the host it is on, or it would stay detached.
+            // or new tunnel keeps the host it is on, or it would stay detached.
             let changed_tunnels: HashSet<i64> = super::tunnels::list_tunnels_on(conn)?
                 .into_iter()
                 .filter(|now| {
-                    src_tunnels.iter().any(|t| {
-                        t.id == now.id
-                            && Tunnel {
-                                updated_at: t.updated_at,
-                                ..now.clone()
-                            } != *t
+                    src_tunnels.iter().find(|t| t.id == now.id).is_none_or(|t| {
+                        Tunnel {
+                            updated_at: t.updated_at,
+                            ..now.clone()
+                        } != *t
                     })
                 })
                 .map(|t| {
@@ -1542,26 +1577,21 @@ fn delete_source_originals(
                     super::hosts::delete_auth_events_on(conn, ids)?;
                 }
             }
-            // Host deletion cascaded companion tunnels; remove leftovers by
-            // re-reading inside the transaction, matched with the same
-            // canonical grammar as planning.
+            // Host deletion detached the copied tunnels; remove them by the
+            // exact source rows copied, re-read inside the transaction.
             let remaining = super::tunnels::list_tunnels_on(conn)?;
-            let mut consumed: HashSet<i64> = HashSet::new();
-            for item in runnable.iter().filter(|i| i.kind == "tunnel") {
-                let target = remaining
-                    .iter()
-                    .filter(|t| !consumed.contains(&t.id))
-                    // A host kept in the source keeps its tunnels too.
-                    .filter(|t| !t.host_id.is_some_and(|h| keep.hosts.contains(&h)))
-                    .find(|t| tunnel_token_matches(t, &item.src_name))
-                    .map(|t| t.id);
-                if let Some(id) = target {
-                    consumed.insert(id);
-                    if changed_tunnels.contains(&id) {
-                        changed.push(("tunnel", id, item.src_name.clone()));
-                    } else {
-                        super::tunnels::delete_tunnel_on(conn, id)?;
-                    }
+            for copied in copied_tunnels {
+                // Gone already: the destination copy is the only one left.
+                let Some(now) = remaining.iter().find(|t| t.id == copied.src_id) else {
+                    deleted_tunnels.push(copied.src_id);
+                    continue;
+                };
+                // A host kept in the source keeps its tunnels too.
+                if changed_tunnels.contains(&now.id) {
+                    changed.push(("tunnel", now.id, copied.name.clone()));
+                } else if !now.host_id.is_some_and(|h| keep.hosts.contains(&h)) {
+                    super::tunnels::delete_tunnel_on(conn, now.id)?;
+                    deleted_tunnels.push(now.id);
                 }
             }
             // Which planned groups really go. A host kept in the source keeps
@@ -1650,6 +1680,7 @@ fn delete_source_originals(
                 hosts: deleted_hosts,
                 identities: deleted_identities,
                 groups: deleted_groups,
+                tunnels: deleted_tunnels,
                 changed,
             })
         })

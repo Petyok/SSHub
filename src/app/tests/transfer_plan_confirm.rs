@@ -18,6 +18,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "web".into(),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "identity",
@@ -25,6 +26,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "deploy (copy 1)".into(),
                 renamed: true,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -32,6 +34,7 @@ fn sample_plan() -> TransferPlan {
                 dest_name: "live".into(),
                 renamed: false,
                 blocked: Some("active session".into()),
+                tunnel_id: None,
             },
         ],
         ..Default::default()
@@ -80,6 +83,7 @@ fn transfer_tui_group_only_vs_with_hosts_prompt() {
             dest_name: "dev".into(),
             renamed: false,
             blocked: None,
+            tunnel_id: None,
         }],
         ..Default::default()
     };
@@ -92,6 +96,7 @@ fn transfer_tui_group_only_vs_with_hosts_prompt() {
                 dest_name: "dev".into(),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -99,6 +104,7 @@ fn transfer_tui_group_only_vs_with_hosts_prompt() {
                 dest_name: "web".into(),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -106,6 +112,7 @@ fn transfer_tui_group_only_vs_with_hosts_prompt() {
                 dest_name: "db".into(),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             },
         ],
         ..Default::default()
@@ -495,6 +502,7 @@ fn transfer_dialog_stays_inside_a_narrow_frame() {
                 dest_name: "Default (copy 1)".into(),
                 renamed: true,
                 blocked: None,
+                tunnel_id: None,
             },
             PlannedItem {
                 kind: "host",
@@ -502,6 +510,7 @@ fn transfer_dialog_stays_inside_a_narrow_frame() {
                 dest_name: "staging-web-01".into(),
                 renamed: false,
                 blocked: Some("active session".into()),
+                tunnel_id: None,
             },
         ],
         ..Default::default()
@@ -906,6 +915,7 @@ fn long_plan_keeps_summary_and_hints_visible() {
                 dest_name: format!("h{i}"),
                 renamed: false,
                 blocked: None,
+                tunnel_id: None,
             })
             .collect(),
         ..Default::default()
