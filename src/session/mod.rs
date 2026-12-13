@@ -1971,12 +1971,19 @@ mod prompt_tests {
     /// One that keeps running past the grace is reaped once it does exit.
     #[test]
     fn a_child_that_outlives_the_grace_is_reaped_when_it_exits() {
+        // The test, not a timer, decides when the child exits: a stall past a
+        // fixed sleep would let it exit before the grace ran out.
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("exit");
         let config = SessionConfig {
             hops: Vec::new(),
             argv: vec![
                 "sh".into(),
                 "-c".into(),
-                "exec </dev/null >/dev/null 2>/dev/null; sleep 3".into(),
+                format!(
+                    "exec </dev/null >/dev/null 2>/dev/null; while [ ! -e '{}' ]; do sleep 0.05; done",
+                    release.display()
+                ),
             ],
             display_name: "t".into(),
             meta: SessionMeta::default(),
@@ -1992,6 +1999,7 @@ mod prompt_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(s.runtime.child_pid().is_some(), "exited inside the grace");
+        std::fs::write(&release, "").unwrap();
         while s.runtime.child_pid().is_some() {
             assert!(Instant::now() < deadline, "the child was never reaped");
             s.drain();
