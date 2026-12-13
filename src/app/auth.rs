@@ -446,21 +446,30 @@ mod tests {
                         &token,
                         prompt,
                         None,
-                        Duration::from_secs(5),
+                        Duration::from_secs(30),
                     )
                 })
             })
             .collect();
         // Both helpers blocked in `request_answer`; the first poll must raise
         // the modal for session 0 only, even though session 1 is waiting too.
-        tick_until(&mut app, |app| {
-            app.mode == AppMode::AuthPrompt
-                && app.auth_modal.as_ref().is_some_and(|m| m.session == 0)
-                && app.sessions[1]
-                    .auth
-                    .as_ref()
-                    .is_some_and(|a| a.request.is_some())
-        });
+        // The scheduler decides which request arrives first: queue both before
+        // the first poll, or beta's alone can open the modal.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .sessions
+            .iter()
+            .all(|s| s.auth.as_ref().is_some_and(|a| a.request.is_some()))
+        {
+            assert!(Instant::now() < deadline, "the requests never arrived");
+            for session in &mut app.sessions {
+                session.drain();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.poll_authentication();
+        assert_eq!(app.mode, AppMode::AuthPrompt);
+        assert_eq!(app.auth_modal.as_ref().unwrap().session, 0);
         assert_eq!(app.auth_modal.as_ref().unwrap().prompt, prompts[0]);
         // Extra polls must not let the queued request steal the open modal.
         for _ in 0..5 {
