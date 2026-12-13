@@ -40,6 +40,12 @@ const WRITE_QUEUE_LEN: usize = 64;
 /// to a few dozen KiB.
 const QUEUE_CAP_BYTES: usize = 1024 * 1024;
 
+/// The least an output event counts for against [`QUEUE_CAP_BYTES`] and the
+/// frame budget. A queued event costs a channel slot and a heap block however
+/// small its payload, so a child writing a byte at a time must not fit a
+/// million events under the cap, nor into one frame.
+const MIN_EVENT_COST: usize = 64;
+
 /// Bytes queued between the reader threads and the frame loop, plus whether
 /// the receiving side is gone. Readers wait on it once it passes
 /// [`QUEUE_CAP_BYTES`]; [`PtyRuntime::try_recv`] and teardown wake them.
@@ -79,7 +85,7 @@ impl EventTx {
     /// Queue `event`, then wait while the backlog is over the cap. False once
     /// the receiving side is gone: the reader should stop.
     fn send(&self, event: PtyEvent) -> bool {
-        let bytes = event.byte_len();
+        let bytes = event.queue_cost();
         self.backlog.lock().0 += bytes;
         if self.tx.send(event).is_err() {
             return false;
@@ -118,10 +124,11 @@ pub enum PtyEvent {
 }
 
 impl PtyEvent {
-    /// Payload size, for the frame loop's per-drain budget.
-    pub fn byte_len(&self) -> usize {
+    /// Payload size with a floor of [`MIN_EVENT_COST`], for the queue cap and
+    /// the frame loop's per-drain budget.
+    fn queue_cost(&self) -> usize {
         match self {
-            Self::Bytes(b) | Self::Stderr(b) | Self::SshLog(b) => b.len(),
+            Self::Bytes(b) | Self::Stderr(b) | Self::SshLog(b) => b.len().max(MIN_EVENT_COST),
             Self::Exited(_) => 0,
         }
     }
@@ -401,7 +408,7 @@ impl PtyRuntime {
     /// Non-blocking poll for one event.
     pub fn try_recv(&self) -> Option<PtyEvent> {
         let event = self.rx.try_recv().ok()?;
-        self.backlog.taken(event.byte_len());
+        self.backlog.taken(event.queue_cost());
         Some(event)
     }
 
@@ -412,7 +419,7 @@ impl PtyRuntime {
             let Some(event) = self.try_recv() else {
                 break;
             };
-            budget = budget.saturating_sub(event.byte_len());
+            budget = budget.saturating_sub(event.queue_cost());
             events.push(event);
         }
     }
@@ -629,7 +636,7 @@ mod queue_tests {
         rt.terminate_child();
         let mut queued = 0;
         while let Some(event) = rt.try_recv() {
-            queued += event.byte_len();
+            queued += event.queue_cost();
         }
         assert!(queued < 2 * QUEUE_CAP_BYTES, "{queued} bytes queued");
     }
@@ -642,10 +649,37 @@ mod queue_tests {
         let budget = 64 * 1024;
         let mut events = Vec::new();
         rt.take_up_to(budget, &mut events);
-        let taken: usize = events.iter().map(PtyEvent::byte_len).sum();
+        let taken: usize = events.iter().map(PtyEvent::queue_cost).sum();
         assert!(taken >= budget, "took {taken} bytes from a full queue");
         assert!(taken < budget + READ_BUF, "took {taken} bytes");
         assert!(rt.try_recv().is_some(), "the rest stays queued");
+    }
+
+    /// Byte-sized reads fill the queue by count too, not after a million events.
+    #[test]
+    fn tiny_events_still_fill_the_queue() {
+        let (tx, rx) = mpsc::channel();
+        let backlog = Arc::new(Backlog::default());
+        let sender = EventTx {
+            tx,
+            backlog: Arc::clone(&backlog),
+        };
+        let reader = thread::spawn(move || while sender.send(PtyEvent::Bytes(vec![b'x'])) {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while backlog.lock().0 <= QUEUE_CAP_BYTES {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never filled the queue"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let queued = rx.try_iter().count();
+        backlog.close();
+        reader.join().unwrap();
+        assert!(
+            queued <= QUEUE_CAP_BYTES / MIN_EVENT_COST + 1,
+            "{queued} events queued"
+        );
     }
 }
 
