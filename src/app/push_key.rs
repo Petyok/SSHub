@@ -461,6 +461,9 @@ impl App {
                 crate::ssh::build_ssh_alias_argv(&ssh_host)
             }
         };
+        // An alias whose ssh_config sets `RemoteCommand` makes ssh refuse the
+        // push command outright; the command line has to clear it.
+        base_argv.splice(1..1, ["-o".to_string(), "RemoteCommand=none".to_string()]);
         base_argv.push("--".into());
         base_argv.push(remote_cmd.to_string());
         base_argv
@@ -656,5 +659,43 @@ impl KeyPush {
             }
             KeyPushState::Cancelled => format!("Push of key {id} to {host} cancelled."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::tests::{host, test_app};
+    use std::process::Command;
+
+    /// Asked of the real ssh: `-G` resolves the argv and exits without
+    /// connecting, and refuses it the way a real push would be refused when
+    /// the alias's config carries a `RemoteCommand`.
+    #[test]
+    fn key_push_argv_clears_a_config_remote_command() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "Host rc-host\n    HostName 192.0.2.11\n    RemoteCommand tmux attach\n",
+        )
+        .unwrap();
+        let app = test_app(vec![("rc-host", host("rc-host"))]);
+        let argv = app.ssh_argv_for_key_push(&app.hosts[0], "true");
+        let out = Command::new("ssh")
+            .arg("-F")
+            .arg(&cfg)
+            .arg("-G")
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ssh refused the key push argv {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

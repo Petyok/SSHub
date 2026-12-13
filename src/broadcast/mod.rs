@@ -204,7 +204,9 @@ impl CommandRunner for SshCommandRunner {
                 argv[0]
             ));
         }
-        // The host's stored `remote_command` would run instead of ours.
+        // The host's stored `remote_command` would run instead of ours. That
+        // drops the one in the argv; `RemoteCommand=none` below clears the one
+        // an ssh_config alias carries, which makes ssh refuse our command.
         let argv = crate::ssh::without_remote_command(argv);
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
@@ -225,7 +227,14 @@ impl CommandRunner for SshCommandRunner {
         let connect_timeout = format!("ConnectTimeout={}", self.connect_timeout_secs);
         let mut full: Vec<String> = Vec::with_capacity(argv.len() + 8);
         full.push(argv[0].clone());
-        for opt in ["-o", batchmode, "-o", &connect_timeout] {
+        for opt in [
+            "-o",
+            batchmode,
+            "-o",
+            &connect_timeout,
+            "-o",
+            "RemoteCommand=none",
+        ] {
             full.push(opt.to_string());
         }
         if self.accept_new_host_keys {
@@ -1048,6 +1057,34 @@ mod tests {
         );
         let err = res.unwrap_err();
         assert!(err.contains("line break"), "{err}");
+    }
+
+    /// An ssh_config alias whose config sets `RemoteCommand` makes ssh refuse
+    /// any command line ("Cannot execute command-line and remote command").
+    /// `-G` makes ssh resolve the argv and exit without connecting, so this
+    /// asks the real ssh whether it accepts what the runner builds.
+    #[test]
+    fn real_runner_clears_a_config_remote_command() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "Host rc-host\n    HostName 192.0.2.10\n    RemoteCommand tmux attach\n",
+        )
+        .unwrap();
+        let runner = SshCommandRunner {
+            isolated_config: Some(cfg),
+            ..SshCommandRunner::new()
+        };
+        let cancel = AtomicBool::new(false);
+        let argv = ["ssh", "-G", "rc-host"].map(String::from);
+        let (code, stdout, stderr) = runner.run(&argv, "uptime", None, &cancel).unwrap();
+        assert_eq!(code, 0, "ssh refused the broadcast argv: {stderr}");
+        assert!(stdout.contains("hostname 192.0.2.10"), "{stdout}");
     }
 
     #[test]
