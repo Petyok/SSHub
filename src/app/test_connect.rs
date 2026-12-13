@@ -793,13 +793,13 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let mut own = NewHost::launcher("own", "10.0.0.1");
+        let mut own = NewHost::launcher("own", "192.0.2.1");
         own.proxy_jump = Some(hostile.clone());
-        let mut grouped = NewHost::launcher("grouped", "10.0.0.2");
+        let mut grouped = NewHost::launcher("grouped", "192.0.2.2");
         grouped.group_id = Some(group.id);
-        let mut hop = NewHost::launcher("hop", "10.0.0.3");
+        let mut hop = NewHost::launcher("hop", "192.0.2.3");
         hop.username = Some(user.clone());
-        let mut via_hop = NewHost::launcher("via-hop", "10.0.0.4");
+        let mut via_hop = NewHost::launcher("via-hop", "192.0.2.4");
         via_hop.proxy_jump = Some("hop".into());
         let mut hosts = Vec::new();
         for nh in [own, grouped, hop, via_hop] {
