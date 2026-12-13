@@ -1209,15 +1209,6 @@ pub fn apply_transfer_plan_with_secrets(
             keep_identities = carried.failed_identities;
             result.carry_failures = carried.messages;
             result.kept_in_source = carried.kept;
-            remove_kept_from_destination(
-                &mut result,
-                plan,
-                stores,
-                dest_store,
-                &keep_hosts,
-                &keep_identities,
-                audit_floor,
-            );
         }
         let owned_hosts: HashMap<String, ManagedHost> =
             src_hosts.into_iter().map(|h| (h.name.clone(), h)).collect();
@@ -1233,6 +1224,8 @@ pub fn apply_transfer_plan_with_secrets(
             .iter()
             .map(|(name, events)| (name.clone(), events.iter().map(|e| e.id).collect()))
             .collect();
+        let mut deleted_groups = Vec::new();
+        let mut changed = Vec::new();
         match delete_source_originals(
             src_store,
             plan,
@@ -1246,46 +1239,11 @@ pub fn apply_transfer_plan_with_secrets(
                 identities: &keep_identities,
             },
         ) {
-            Ok((hosts, identities, changed)) => {
-                result.deleted_host_ids = hosts;
-                result.deleted_identity_ids = identities;
-                if !changed.is_empty() {
-                    // Like a failed carry: the source keeps the edited host, so
-                    // its destination copy goes and the move can be repeated.
-                    let noop = crate::credentials::NoopPasswordStore;
-                    let stores = secrets.as_ref().map_or(
-                        SecretStores {
-                            src: &noop,
-                            dest: &noop,
-                        },
-                        |s| SecretStores {
-                            src: s.src,
-                            dest: s.dest,
-                        },
-                    );
-                    let ids = |kind: &str| -> HashSet<i64> {
-                        changed
-                            .iter()
-                            .filter(|(k, ..)| *k == kind)
-                            .map(|(_, id, _)| *id)
-                            .collect()
-                    };
-                    remove_kept_from_destination(
-                        &mut result,
-                        plan,
-                        &stores,
-                        dest_store,
-                        &ids("host"),
-                        &ids("identity"),
-                        audit_floor,
-                    );
-                }
-                for (kind, _, name) in changed {
-                    result.carry_failures.push(format!(
-                        "{kind} '{name}' changed in the source during the move: kept there"
-                    ));
-                    result.kept_in_source.push(name);
-                }
+            Ok(deleted) => {
+                result.deleted_host_ids = deleted.hosts;
+                result.deleted_identity_ids = deleted.identities;
+                deleted_groups = deleted.groups;
+                changed = deleted.changed;
             }
             // The destination is committed: an `Err` here would invite a retry
             // that duplicates every row. The source stays whole, so nothing is
@@ -1293,6 +1251,45 @@ pub fn apply_transfer_plan_with_secrets(
             Err(e) => result.carry_failures.push(format!(
                 "the originals could not be removed from the source profile and the destination already holds the copies, so do not repeat the move: {e:#}"
             )),
+        }
+        // Like a failed carry: the source keeps an edited host, so its
+        // destination copy goes and the move can be repeated. Runs after the
+        // source deletion, which decides which originals are left.
+        for (kind, id, _) in &changed {
+            match *kind {
+                "host" => keep_hosts.insert(*id),
+                "identity" => keep_identities.insert(*id),
+                _ => false,
+            };
+        }
+        let noop = crate::credentials::NoopPasswordStore;
+        let stores = secrets.as_ref().map_or(
+            SecretStores {
+                src: &noop,
+                dest: &noop,
+            },
+            |s| SecretStores {
+                src: s.src,
+                dest: s.dest,
+            },
+        );
+        remove_kept_from_destination(
+            &mut result,
+            plan,
+            &stores,
+            dest_store,
+            &Keep {
+                hosts: &keep_hosts,
+                identities: &keep_identities,
+            },
+            &deleted_groups,
+            audit_floor,
+        );
+        for (kind, _, name) in changed {
+            result.carry_failures.push(format!(
+                "{kind} '{name}' changed in the source during the move: kept there"
+            ));
+            result.kept_in_source.push(name);
         }
     }
 
@@ -1303,18 +1300,20 @@ pub fn apply_transfer_plan_with_secrets(
 /// a repeated move would add `(copy 1)`: remove the destination copies of the
 /// kept hosts (tunnels cascade; the audit events this run inserted; the saved
 /// secret written for it), then the groups and identities this run created
-/// that nothing in the destination uses any more. Failures are appended to
-/// `carry_failures`.
+/// that nothing in the destination uses any more, unless the source deletion
+/// removed their original (`deleted_groups`, `deleted_identity_ids`): that
+/// copy is the only one left. Failures are appended to `carry_failures`.
 fn remove_kept_from_destination(
     result: &mut TransferResult,
     plan: &TransferPlan,
     stores: &SecretStores<'_>,
     dest_store: &LauncherStore,
-    keep_hosts: &HashSet<i64>,
-    keep_identities: &HashSet<i64>,
+    keep: &Keep<'_>,
+    deleted_groups: &[i64],
     audit_floor: i64,
 ) {
     use crate::credentials::{host_key, identity_key};
+    let (keep_hosts, keep_identities) = (keep.hosts, keep.identities);
     let mut problems = Vec::new();
     let mut removed_any = false;
     let kept_rows: Vec<CreatedRow> = result
@@ -1360,7 +1359,11 @@ fn remove_kept_from_destination(
     if removed_any || !keep_identities.is_empty() {
         let swept = dest_store.with_conn(|conn| {
             let mut gone = 0usize;
-            for group in result.created_groups.iter().filter(|_| removed_any) {
+            for group in result
+                .created_groups
+                .iter()
+                .filter(|g| removed_any && !deleted_groups.contains(&g.src_id))
+            {
                 let used: i64 = conn.query_row(
                     "SELECT (SELECT COUNT(*) FROM hosts WHERE group_id = ?1)
                           + (SELECT COUNT(*) FROM host_group_memberships WHERE group_id = ?1)",
@@ -1380,7 +1383,9 @@ fn remove_kept_from_destination(
                 // An identity kept in the source (its secret did not carry) must
                 // not stay in the destination either; others only when a removed
                 // host left them unused.
-                let sweep = removed_any || keep_identities.contains(&identity.src_id);
+                let sweep = (removed_any
+                    && !result.deleted_identity_ids.contains(&identity.src_id))
+                    || keep_identities.contains(&identity.src_id);
                 if sweep && unused && super::identities::delete_identity_on(conn, identity.dest_id)?
                 {
                     gone += 1;
@@ -1412,10 +1417,20 @@ fn transferred(result: &mut TransferResult, item: &PlannedItem) {
     }
 }
 
-/// Source rows a move must not delete: their secret did not carry.
+/// Source rows a move must not delete: their secret did not carry, or (for
+/// the destination cleanup) they changed during the move.
 struct Keep<'a> {
     hosts: &'a HashSet<i64>,
     identities: &'a HashSet<i64>,
+}
+
+/// What [`delete_source_originals`] removed (source ids), and the rows it kept
+/// because they changed during the move (kind, source id, name).
+struct SourceDeletion {
+    hosts: Vec<i64>,
+    identities: Vec<i64>,
+    groups: Vec<i64>,
+    changed: Vec<(&'static str, i64, String)>,
 }
 
 /// Move-phase deletion: runnable items only, hosts first (their tunnels and
@@ -1427,10 +1442,6 @@ struct Keep<'a> {
 /// Runs inside a single source transaction and only ever runs after a clean
 /// destination build, so a move either fully lands or leaves the source
 /// untouched. Deletion errors roll back and propagate as `Err`.
-/// Deleted host ids, deleted identity ids, and the rows kept because they
-/// changed during the move (kind, source id, name).
-type SourceDeletion = (Vec<i64>, Vec<i64>, Vec<(&'static str, i64, String)>);
-
 #[allow(clippy::too_many_arguments)]
 fn delete_source_originals(
     src_store: &mut LauncherStore,
@@ -1454,6 +1465,7 @@ fn delete_source_originals(
             )?;
             let mut deleted_hosts: Vec<i64> = Vec::new();
             let mut deleted_identities: Vec<i64> = Vec::new();
+            let mut deleted_groups: Vec<i64> = Vec::new();
             // Another instance may have edited a row since the snapshot the
             // destination copy was made from: that row stays, or the edit
             // would be deleted unseen. Connecting only stamps last_connected.
@@ -1595,6 +1607,7 @@ fn delete_source_originals(
                     continue;
                 }
                 super::hosts::delete_group_on(conn, group.id)?;
+                deleted_groups.push(group.id);
             }
             for item in runnable.iter().filter(|i| i.kind == "identity") {
                 let Some(identity) = src_identities.get(item.src_name.as_str()) else {
@@ -1619,7 +1632,12 @@ fn delete_source_originals(
                 }
             }
             tx.commit()?;
-            Ok((deleted_hosts, deleted_identities, changed))
+            Ok(SourceDeletion {
+                hosts: deleted_hosts,
+                identities: deleted_identities,
+                groups: deleted_groups,
+                changed,
+            })
         })
         .context("delete moved source originals")
 }

@@ -888,6 +888,80 @@ fn a_password_changed_during_a_move_keeps_the_host() {
     assert!(dest.get_host_by_name("web").unwrap().is_none());
 }
 
+/// `ops-admin` and `team-prod` are in exactly one of the two profiles.
+fn assert_unused_rows_in_one_profile(src: &LauncherStore, dest: &LauncherStore) {
+    let identity = |s: &LauncherStore| s.get_identity_by_name("ops-admin").unwrap().is_some();
+    assert!(identity(src) ^ identity(dest), "identity ops-admin");
+    let group = |s: &LauncherStore| {
+        s.list_groups()
+            .unwrap()
+            .iter()
+            .any(|g| g.name == "team-prod")
+    };
+    assert!(group(src) ^ group(dest), "group team-prod");
+}
+
+/// Keeping an edited host removes its destination copy; the unused identity
+/// and empty group moved beside it were deleted from the source, so their
+/// destination copies are the only ones left and must stay.
+#[test]
+fn a_host_edited_during_a_move_loses_none_of_the_rows_moved_with_it() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+    assert_unused_rows_in_one_profile(&src, &dest);
+}
+
+/// The same for a host kept because its password could not be carried.
+#[test]
+fn a_host_kept_for_its_secret_loses_none_of_the_rows_moved_with_it() {
+    let mut src = LauncherStore::open_in_memory().unwrap();
+    // Flagged, but the store does not hold it: the host stays.
+    secret_host(&src, "web", None);
+    src.create_identity(&NewIdentity {
+        name: "ops-admin".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_group(&sshub::store::NewHostGroup {
+        name: "team-prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let dest = move_with(
+        &mut src,
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        GroupTransferMode::GroupOnly,
+        &FakeSecrets::default(),
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+    assert_unused_rows_in_one_profile(&src, &dest);
+}
+
 fn db_forward(remote_port: u16) -> sshub::store::NewTunnel {
     sshub::store::NewTunnel {
         host_id: None,
