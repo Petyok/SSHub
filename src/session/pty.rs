@@ -613,13 +613,14 @@ mod queue_tests {
         );
     }
 
-    /// `yes` on a cooked PTY: line-sized reads. Waits until the queue holds a
-    /// full cap of bytes (a cap counted in reads stalls at a few dozen KiB).
+    /// `yes` on a cooked PTY: line-sized reads. Waits until the queue is over
+    /// the cap, so the reader is blocked (a cap counted in reads stalls at a
+    /// few dozen KiB).
     fn filled_queue() -> PtyRuntime {
         let argv = ["sh", "-c", "yes 0123456789abcdef"].map(String::from);
         let rt = PtyRuntime::spawn(&argv, 24, 80, &[], false).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while rt.queued_bytes() < QUEUE_CAP_BYTES {
+        while rt.queued_bytes() <= QUEUE_CAP_BYTES {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the queue stalled at {} bytes",
@@ -658,6 +659,28 @@ mod queue_tests {
         assert!(taken >= budget, "took {taken} bytes from a full queue");
         assert!(taken < budget + READ_BUF, "took {taken} bytes");
         assert!(rt.try_recv().is_some(), "the rest stays queued");
+    }
+
+    /// Taking a batch makes room: a blocked reader resumes, so frames keep
+    /// getting output past the first queue's worth.
+    #[test]
+    fn takes_release_a_blocked_reader() {
+        let rt = filled_queue();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        let mut taken = 0;
+        // More than the queue can hold while the reader stays blocked.
+        while taken <= QUEUE_CAP_BYTES + READ_BUF {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader stalled after {taken} bytes"
+            );
+            rt.take_up_to(64 * 1024, &mut events);
+            if events.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            taken += events.drain(..).map(|e| e.queue_cost()).sum::<usize>();
+        }
     }
 
     /// Byte-sized reads fill the queue by count too, not after a million events.
