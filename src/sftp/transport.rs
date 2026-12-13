@@ -83,6 +83,11 @@ const CHUNK: usize = 64 * 1024;
 /// and the transfer it was serving, forever.
 const IO_TIMEOUT_MS: u32 = 30_000;
 
+/// The same limit while connecting. Authentication through an agent is one
+/// call that includes the agent's own wait (a key touch, a confirmation or a
+/// passphrase dialog), so it gets more room than a single read.
+const CONNECT_TIMEOUT_MS: u32 = 120_000;
+
 /// A call ran into [`IO_TIMEOUT_MS`], so the session was closed. libssh2 does
 /// not reset its per-request state on a timeout: the next call of the same kind
 /// would pick up the stalled request's reply instead of sending its own. The
@@ -387,7 +392,7 @@ impl SftpTransport for Ssh2Transport {
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
             .with_context(|| format!("could not connect to {host}:{port}"))?;
         let mut session = Session::new().context("failed to create SSH session")?;
-        session.set_timeout(IO_TIMEOUT_MS);
+        session.set_timeout(CONNECT_TIMEOUT_MS);
         if let Some(prefs) = Self::known_hostkey_prefs(&host, port) {
             // libssh2 reports Mismatch when the negotiated key type differs
             // from the stored one; ask the server for the type we already trust.
@@ -408,6 +413,7 @@ impl SftpTransport for Ssh2Transport {
             .unwrap()
             .sftp()
             .context("failed to open SFTP subsystem")?;
+        self.session.as_ref().unwrap().set_timeout(IO_TIMEOUT_MS);
         self.sftp = Some(sftp);
         Ok(())
     }
