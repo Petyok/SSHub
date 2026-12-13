@@ -697,6 +697,51 @@ mod tests {
         assert!(import_csv_export(dir.path(), &store, &pw).is_err());
     }
 
+    /// A re-import whose passphrase the store refuses must not leave the
+    /// existing identity claiming one.
+    #[test]
+    fn a_reimport_with_an_unstored_passphrase_unflags_the_identity() {
+        let _home = crate::test_env::lock_home();
+        let home = tempfile::tempdir().unwrap();
+        let export = tempfile::tempdir().unwrap();
+        let keys = export.path().join("ssh_keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("dev-lab.pem"), "KEY").unwrap();
+        std::fs::write(keys.join("dev-lab.passphrase"), "s3cret\n").unwrap();
+        std::fs::write(
+            export.path().join("L00t.csv"),
+            "Label,Host,Port,Username,Password,SSH_Key,OS\n",
+        )
+        .unwrap();
+        let store = LauncherStore::open_in_memory().unwrap();
+        store
+            .create_identity(&NewIdentity {
+                name: "dev-lab".into(),
+                username: None,
+                private_key: None,
+                certificate: None,
+                sort_order: 0,
+                has_password: true,
+            })
+            .unwrap();
+
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let report = import_csv_export(
+            export.path(),
+            &store,
+            &crate::credentials::NoopPasswordStore,
+        );
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(report.unwrap().keyring_failures, 1);
+        let identity = store.get_identity_by_name("dev-lab").unwrap().unwrap();
+        assert!(!identity.has_password);
+    }
+
     /// A planted symlink at the key path must not redirect the key: the file is
     /// created exclusively (never through a link) and owner-only from the start.
     #[cfg(unix)]

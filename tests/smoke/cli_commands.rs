@@ -193,6 +193,29 @@ fn identity_list_exits_zero() {
         .success();
 }
 
+/// `identity add --password-stdin` whose passphrase the store refuses fails and
+/// leaves the new identity unflagged.
+#[test]
+fn identity_add_with_an_unstored_passphrase_is_not_flagged() {
+    let d = dir();
+    // No session bus: secrets go to credentials.json, whose temporary file
+    // cannot be replaced while a directory sits at its path.
+    std::fs::create_dir(d.path().join("credentials.json.tmp")).unwrap();
+    sshub(d.path())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .args(["identity", "add", "--name", "ops-admin", "--password-stdin"])
+        .write_stdin("pw\n")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("storing its passphrase failed"));
+    sshub(d.path())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .args(["identity", "show", "--name", "ops-admin"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("has_password: false"));
+}
+
 #[test]
 fn import_from_fixture_exits_zero() {
     let d = dir();

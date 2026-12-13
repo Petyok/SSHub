@@ -761,7 +761,7 @@ impl PasswordStore for EditingSecrets {
 
 fn move_with_concurrent_edit(
     selection: TransferSelection,
-    edit: impl FnOnce(&LauncherStore, i64) + Send + 'static,
+    edit: impl FnOnce(&LauncherStore, i64, &std::path::Path) + Send + 'static,
 ) -> (
     sshub::store::TransferResult,
     LauncherStore,
@@ -777,7 +777,7 @@ fn move_with_concurrent_edit(
     let secrets = EditingSecrets {
         inner: FakeSecrets::default(),
         edit: Mutex::new(Some(Box::new(move || {
-            edit(&LauncherStore::open(&path).unwrap(), web)
+            edit(&LauncherStore::open(&path).unwrap(), web, &path)
         }))),
     };
     secrets.inner.set(&host_key(web), "pw").unwrap();
@@ -811,7 +811,7 @@ fn a_host_edited_during_a_move_stays_in_the_source() {
             host_names: vec!["web".into()],
             ..Default::default()
         },
-        |other, web| {
+        |other, web, _| {
             other
                 .update_host(
                     web,
@@ -840,7 +840,40 @@ fn a_connect_during_a_move_does_not_keep_the_host() {
             host_names: vec!["web".into()],
             ..Default::default()
         },
-        |other, web| other.set_host_last_connected(web, 42).unwrap(),
+        |other, web, _| other.set_host_last_connected(web, 42).unwrap(),
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_none());
+}
+
+#[test]
+fn a_move_waits_for_another_writer_instead_of_failing() {
+    // Another instance holds the write lock when the source deletion starts:
+    // the move waits for it rather than failing its lock upgrade at once.
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |_, _, path| {
+            let path = path.to_owned();
+            let (locked, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+        },
     );
     assert_eq!(
         result.deleted_host_ids.len(),
@@ -859,7 +892,7 @@ fn a_move_deletes_only_the_audit_events_it_copied() {
             audit_hosts: vec!["web".into()],
             ..Default::default()
         },
-        |other, _| {
+        |other, _, _| {
             other
                 .log_auth_event("web", None, "ssh", "ok", "meanwhile", None)
                 .unwrap();

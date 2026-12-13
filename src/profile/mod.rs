@@ -1007,6 +1007,39 @@ mod tests {
         assert_eq!(ProfileState::load(dir.path()).unwrap(), Some(state));
     }
 
+    /// Recording the last-used profile waits for another instance's profile
+    /// change and applies to what it saved, instead of saving an older state
+    /// over it.
+    #[test]
+    fn last_used_waits_for_a_profile_change_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ProfileState::default();
+        let work = create_profile(&roots(dir.path()), &mut state, "work").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(ProfileState::state_path(dir.path()).with_extension("toml.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let (data_root, id) = (dir.path().to_path_buf(), work.id.clone());
+        let setter = std::thread::spawn(move || set_last_used(&data_root, &id));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The other instance adds a profile and saves under the lock.
+        state.profiles.push(ProfileRecord {
+            id: "other-id".into(),
+            name: "personal".into(),
+        });
+        state.last_used = None;
+        state.save(dir.path()).unwrap();
+        drop(lock);
+        setter.join().unwrap().unwrap();
+
+        let saved = ProfileState::load(dir.path()).unwrap().unwrap();
+        assert!(saved.by_name("personal").is_some());
+        assert_eq!(saved.last_used.as_deref(), Some(work.id.as_str()));
+    }
+
     #[test]
     fn profile_paths_isolate_owned_resources_and_preserve_id_across_rename() {
         let dir = tempfile::tempdir().unwrap();

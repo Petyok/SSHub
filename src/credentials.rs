@@ -94,9 +94,12 @@ pub fn open_profile_store(paths: &crate::profile::ProfilePaths) -> OpenedStore {
 /// [`open_profile_store`] for command-line callers: a failed migration is
 /// printed to stderr.
 pub fn open_for_profile(paths: &crate::profile::ProfilePaths) -> Box<dyn PasswordStore> {
-    let opened = open_profile_store(paths);
+    warn_migration(open_profile_store(paths), &mut std::io::stderr())
+}
+
+fn warn_migration(opened: OpenedStore, err: &mut dyn std::io::Write) -> Box<dyn PasswordStore> {
     if let Some(e) = opened.migration_error {
-        eprintln!("sshub: warning: {e:#}");
+        let _ = writeln!(err, "sshub: warning: {e:#}");
     }
     opened.store
 }
@@ -756,5 +759,22 @@ mod tests {
             None
         );
         assert!(NoopPasswordStore.locator().is_none());
+    }
+
+    #[test]
+    fn a_failed_migration_is_reported_on_the_command_line() {
+        let mut err = Vec::new();
+        warn_migration(
+            OpenedStore {
+                store: Box::new(NoopPasswordStore),
+                keyring: true,
+                migration_error: Some(anyhow::anyhow!(
+                    "1 of 2 stored secrets could not move to the OS keyring"
+                )),
+            },
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("could not move to the OS keyring"), "{err:?}");
     }
 }
