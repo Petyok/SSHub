@@ -1980,10 +1980,13 @@ mod prompt_tests {
             argv: vec![
                 "sh".into(),
                 "-c".into(),
-                format!(
-                    "exec </dev/null >/dev/null 2>/dev/null; while [ ! -e '{}' ]; do sleep 0.05; done",
-                    release.display()
-                ),
+                // Gives up after ~30 s, well past the test's deadline, so a
+                // drain that blocks on the child cannot hang the test.
+                "exec </dev/null >/dev/null 2>/dev/null; i=0; \
+                 while [ ! -e \"$1\" ]; do [ $i -lt 600 ] || exit 1; i=$((i+1)); sleep 0.05; done"
+                    .into(),
+                "reap-fixture".into(),
+                release.to_string_lossy().into_owned(),
             ],
             display_name: "t".into(),
             meta: SessionMeta::default(),
