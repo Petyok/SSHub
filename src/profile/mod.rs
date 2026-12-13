@@ -882,30 +882,38 @@ fn stop_profile_tunnels(dir: &Path) -> Result<()> {
 
 /// Best-effort removal of keyring entries namespaced to a deleted profile.
 fn profile_credential_keys(dir: &Path, profile_id: &str) -> Vec<String> {
-    let db_path = dir.join("launcher.db");
+    let prefix = format!("profile:{profile_id}:");
+    db_credential_keys(&dir.join("launcher.db"))
+        .into_iter()
+        .map(|key| format!("{prefix}{key}"))
+        .collect()
+}
+
+/// Unprefixed credential keys (`host:N`, `identity:N`) of every row in the
+/// database at `db_path`; empty when it is missing or unreadable.
+pub(crate) fn db_credential_keys(db_path: &Path) -> Vec<String> {
     if !db_path.exists() {
         return Vec::new();
     }
     let conn = match rusqlite::Connection::open_with_flags(
-        &db_path,
+        db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     ) {
         Ok(conn) => conn,
         Err(_) => return Vec::new(),
     };
-    let prefix = format!("profile:{profile_id}:");
     let mut keys = Vec::new();
     if let Ok(mut stmt) = conn.prepare("SELECT id FROM hosts") {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
             for id in rows.flatten() {
-                keys.push(format!("{prefix}host:{id}"));
+                keys.push(crate::credentials::host_key(id));
             }
         }
     }
     if let Ok(mut stmt) = conn.prepare("SELECT id FROM identities") {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
             for id in rows.flatten() {
-                keys.push(format!("{prefix}identity:{id}"));
+                keys.push(crate::credentials::identity_key(id));
             }
         }
     }

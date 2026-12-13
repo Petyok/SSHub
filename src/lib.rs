@@ -76,9 +76,24 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// Only the SSHub-managed database is touched — `~/.ssh/config` and the hosts
 /// imported from it are left alone, and they reappear on the next launch.
-/// Passwords stored in the OS keyring are not removed (they become orphaned).
+/// Stored secrets of the database's hosts and identities are deleted first.
 pub fn purge_profile_database(profile: &profile::ProfilePaths) -> Result<Vec<std::path::PathBuf>> {
+    purge_profile_database_with_store(profile, credentials::open_for_profile(profile).as_ref())
+}
+
+pub fn purge_profile_database_with_store(
+    profile: &profile::ProfilePaths,
+    password_store: &dyn credentials::PasswordStore,
+) -> Result<Vec<std::path::PathBuf>> {
     let base = profile.launcher_db();
+    // Keys are `host:<id>`; a fresh database restarts its ids at 1, so a kept
+    // secret would silently attach to whichever new row reuses the id. A failed
+    // delete stops the purge while the ids are still known.
+    for key in profile::db_credential_keys(&base) {
+        password_store
+            .delete(&key)
+            .with_context(|| format!("remove stored secret {key}"))?;
+    }
     let mut removed = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = if suffix.is_empty() {
@@ -779,5 +794,40 @@ mod tests {
         let mut app = crate::app::App::new_with_deps(crate::config::AppConfig::default(), app_deps);
         run_headless_loop(&mut app, Some("q")).unwrap();
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn purge_does_not_hand_old_secrets_to_reused_ids() {
+        use crate::credentials::{host_key, FilePasswordStore, PasswordStore};
+        use crate::store::{LauncherStore, NewHost};
+        let dir = tempfile::tempdir().unwrap();
+        let roots = profile::RootDirs {
+            data_root: dir.path().to_path_buf(),
+            config_root: dir.path().to_path_buf(),
+            compat: true,
+        };
+        let paths = profile::compat_paths(&roots, dir.path().join("ssh_config"));
+        let secrets = FilePasswordStore::new(dir.path().join("secrets.json"));
+
+        let old_id = {
+            let store = LauncherStore::open(paths.launcher_db()).unwrap();
+            let id = store
+                .create_host(&NewHost::launcher("dev-lab", "192.0.2.10"))
+                .unwrap()
+                .id;
+            secrets.set(&host_key(id), "old-secret").unwrap();
+            id
+        };
+        assert!(!purge_profile_database_with_store(&paths, &secrets)
+            .unwrap()
+            .is_empty());
+
+        let store = LauncherStore::open(paths.launcher_db()).unwrap();
+        let new_id = store
+            .create_host(&NewHost::launcher("team-prod", "198.51.100.20"))
+            .unwrap()
+            .id;
+        assert_eq!(new_id, old_id, "a fresh database reuses the id");
+        assert_eq!(secrets.get(&host_key(new_id)).unwrap(), None);
     }
 }
