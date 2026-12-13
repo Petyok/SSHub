@@ -774,6 +774,18 @@ fn move_with_concurrent_edit(
     let web = secret_host(&src, "web", None);
     src.log_auth_event("web", None, "ssh", "ok", "before", None)
         .unwrap();
+    // Unused rows a test may select alongside the host.
+    src.create_identity(&NewIdentity {
+        name: "ops-admin".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_group(&sshub::store::NewHostGroup {
+        name: "team-prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_tunnel(&db_forward(5432)).unwrap();
     let secrets = EditingSecrets {
         inner: FakeSecrets::default(),
         edit: Mutex::new(Some(Box::new(move || {
@@ -849,6 +861,95 @@ fn a_connect_during_a_move_does_not_keep_the_host() {
         result.carry_failures
     );
     assert!(src.get_host_by_name("web").unwrap().is_none());
+}
+
+fn db_forward(remote_port: u16) -> sshub::store::NewTunnel {
+    sshub::store::NewTunnel {
+        host_id: None,
+        tunnel_type: sshub::store::TunnelType::Local,
+        local_port: 15432,
+        remote_host: "db.example.com".into(),
+        remote_port,
+        label: Some("db-forward".into()),
+        auto_connect: false,
+    }
+}
+
+#[test]
+fn an_identity_edited_during_a_move_stays_in_the_source() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let id = other.get_identity_by_name("ops-admin").unwrap().unwrap().id;
+            other
+                .update_identity(
+                    id,
+                    &sshub::store::IdentityUpdate {
+                        username: Some(Some("alice".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["ops-admin"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let kept = src.get_identity_by_name("ops-admin").unwrap().unwrap();
+    assert_eq!(kept.username.as_deref(), Some("alice"));
+    assert!(dest.get_identity_by_name("ops-admin").unwrap().is_none());
+}
+
+#[test]
+fn a_group_edited_during_a_move_stays_in_the_source() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let group = other.list_groups().unwrap();
+            let id = group.iter().find(|g| g.name == "team-prod").unwrap().id;
+            other
+                .update_group(
+                    id,
+                    &sshub::store::HostGroupUpdate {
+                        default_username: Some(Some("alice".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["team-prod"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let groups = src.list_groups().unwrap();
+    let kept = groups.iter().find(|g| g.name == "team-prod").unwrap();
+    assert_eq!(kept.default_username.as_deref(), Some("alice"));
+}
+
+#[test]
+fn a_tunnel_edited_during_a_move_stays_in_the_source() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            tunnel_names: vec!["db-forward".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let id = other.find_tunnels_by_label("db-forward").unwrap()[0].id;
+            assert!(other.update_tunnel(id, &db_forward(6543)).unwrap());
+        },
+    );
+    assert_eq!(result.kept_in_source, ["db-forward"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let kept = src.find_tunnels_by_label("db-forward").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].remote_port, 6543);
 }
 
 #[test]

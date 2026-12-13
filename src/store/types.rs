@@ -339,7 +339,7 @@ impl TunnelType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tunnel {
     pub id: i64,
     pub host_id: Option<i64>,

@@ -18,17 +18,7 @@ impl LauncherStore {
     }
 
     pub fn get_group(&self, id: i64) -> Result<Option<HostGroup>> {
-        self.with_conn(|conn| {
-            conn.prepare(
-                "SELECT id, name, sort_order, default_identity_id, default_username,
-                        default_port, default_proxy_jump, default_transport,
-                        default_forward_agent, parent_id, reserved
-                 FROM host_groups WHERE id = ?1",
-            )?
-            .query_row(params![id], row_to_group)
-            .optional()
-            .map_err(Into::into)
-        })
+        self.with_conn(|conn| get_group_on(conn, id))
     }
 
     pub fn list_groups(&self) -> Result<Vec<HostGroup>> {
@@ -1428,6 +1418,19 @@ fn tree_ordered_groups(flat: Vec<HostGroup>) -> Vec<HostGroup> {
         }
     }
     out
+}
+
+/// Connection-level [`LauncherStore::get_group`] (caller holds the transaction).
+pub(super) fn get_group_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<HostGroup>> {
+    conn.prepare(
+        "SELECT id, name, sort_order, default_identity_id, default_username,
+                default_port, default_proxy_jump, default_transport,
+                default_forward_agent, parent_id, reserved
+         FROM host_groups WHERE id = ?1",
+    )?
+    .query_row(params![id], row_to_group)
+    .optional()
+    .map_err(Into::into)
 }
 
 fn row_to_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostGroup> {
