@@ -14,44 +14,52 @@ All notable changes to SSHub are documented in this file.
 
 - **Stored passwords stay with their own hosts** - `sshub db purge` now deletes
   the stored passwords and passphrases of the purged hosts and identities, so a
-  host created afterwards can no longer pick up an old host's password. Moving
+  host created afterwards can no longer pick up an old host's password; it
+  warns when it cannot (unreadable database, keyring not reachable). Moving
   `credentials.json` into the OS keyring no longer loses a password saved at the
   same moment, and a partial failure no longer writes old passwords over newer
   ones on the next start. A failed identity or host edit puts the previous
   secret back, `host edit --clear-password` clears the password flag, and
   `host add`, `host edit` and the Termius import exit non-zero when a password
-  could not be stored.
+  could not be stored. `identity add --password-stdin`, key generation and the
+  Termius import no longer mark an identity as having a passphrase that could
+  not be stored.
 
 - **Profiles and profile moves keep your data** - deleting a profile from a
   picker opened before another SSHub window renamed it no longer deletes the
   wrong profile. A profile move keeps hosts whose inherited group identity
-  could not carry its passphrase, keeps hosts edited in another window during
-  the move, keeps audit events written meanwhile, and moves only the chosen
-  tunnel when several share a label.
+  could not carry its passphrase, keeps hosts, identities, groups and tunnels
+  edited in another window during the move, keeps audit events written
+  meanwhile, and moves only the chosen tunnel when several share a label.
 
 - **SFTP transfers** - an upload never deletes the existing remote file when
   replacing it fails, and concurrent transfers to the same file no longer share
   a temporary file. Queued transfers can no longer land on the wrong machine
   after the left pane switches, failed transfers stay queued for a retry, a
   directory that cannot be listed no longer loops, a stalled server times out
-  instead of hanging, and stopping a transfer takes effect mid-file. Renaming
-  no longer overwrites an existing file on servers that support overwriting
-  renames, and hosts with `ProxyJump none` open in SFTP.
+  instead of hanging (SFTP then asks you to reconnect rather than reuse a
+  connection it can no longer trust), and stopping a transfer takes effect
+  mid-file. Hosts with `ProxyJump none` open in SFTP.
 
-- **Host keys and OS detection** - OS auto-detection no longer saves a
-  server's host key before you accept it, works for hosts whose ssh config sets
-  `RemoteCommand`, and tries again after a failed attempt.
+- **Host keys and OS detection** - OS auto-detection runs after you have
+  logged in, so it never saves a host key on its own and works on the first
+  connect. It works for hosts whose ssh config sets `RemoteCommand`, tries
+  again after a failed attempt, and no longer logs in again on every connect
+  for systems it cannot recognise.
 
-- **Profile ssh config** - hosts from a profile's own ssh config
-  (`[ssh] config_path`) now connect, broadcast, push keys and run connection
-  tests against that config instead of `~/.ssh/config`.
+- **Profile ssh config** - hosts and jump hosts from a profile's own ssh config
+  (`[ssh] config_path`) now connect, broadcast, push keys, run tunnels and
+  connection tests against that config instead of `~/.ssh/config`, also when
+  its path contains spaces.
 
 - **Tunnels** - a tunnel refuses to start or reconnect when its group route
   cannot be resolved, instead of connecting without the jump host. Tunnels use
   the saved passphrase of a key inherited from the group, a failed detached
   start no longer leaves ssh running, `-R` tunnels are no longer blocked by a
   busy local port with the same number, editing a tunnel no longer loses it
-  when saving fails, and `sshub tunnel <cmd> <port>` selects by local port as
+  when saving fails (the form stays open with the reason instead of closing
+  SSHub), a tunnel edited in another SSHub window restarts with its new
+  settings, and `sshub tunnel <cmd> <port>` selects by local port as
   documented.
 
 - **Jump hosts and passphrases** - a jump host saved in SSHub gets its stored
@@ -67,10 +75,11 @@ All notable changes to SSHub are documented in this file.
   keeps commands that pass a secret inside combined short options
   (`curl -su user:pw`).
 
-- **`sshub exec`, broadcast and key push** - they stop with an error when a
-  stored password cannot be handed to ssh instead of running without it, and
-  work for hosts whose ssh config sets `RemoteCommand`. A `--timeout` too large
-  to represent is refused before ssh starts.
+- **`sshub exec`, broadcast and key push** - `sshub exec` and broadcast stop
+  with an error when a stored password cannot be handed to ssh instead of
+  running without it. Broadcast, the map's test connect and pushing a key work
+  for hosts whose ssh config sets `RemoteCommand`. A `--timeout` too large to
+  represent is refused before ssh starts.
 
 - **Self-update** - the download is checked against the release's published
   SHA-256 checksums before it is unpacked or run, and the cleanup no longer
