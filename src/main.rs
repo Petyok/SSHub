@@ -121,6 +121,7 @@ fn run_db_purge(startup: &StartupOptions, confirmed: bool) -> Result<()> {
         eprintln!("This permanently deletes your SSHub database:");
         eprintln!("  - all managed hosts, groups, identities, and tunnels");
         eprintln!("  - the entire audit log");
+        eprintln!("  - the stored passwords and passphrases of those hosts and identities");
         eprintln!("It does NOT touch ~/.ssh/config or the hosts imported from it.");
         eprintln!();
         eprintln!("If you really mean it, re-run:");
@@ -142,7 +143,7 @@ fn run_db_purge(startup: &StartupOptions, confirmed: bool) -> Result<()> {
             println!("removed {}", path.display());
         }
         println!("Database purged. A fresh one is created on the next launch.");
-        println!("(Passwords in the OS keyring are left untouched.)");
+        println!("(Stored passwords and passphrases of its hosts and identities were deleted.)");
     }
     Ok(())
 }
