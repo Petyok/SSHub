@@ -108,13 +108,12 @@ pub fn session_lost(e: &anyhow::Error) -> bool {
     e.downcast_ref::<SessionLost>().is_some() || e.chain().any(is_timeout)
 }
 
-/// libssh2's API timeout, as `ssh2::Error` or as the `io::Error` its file
-/// handles turn it into.
+/// libssh2's API timeout. Its file handles turn it into a bare `io::Error`
+/// that a local file could return too, so those are recorded where they are
+/// read or written ([`Remote::note_io`]), not recognised here.
 fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<ssh2::Error>()
         .is_some_and(|s| s.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT))
-        || e.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// `LIBSSH2_ERROR_TIMEOUT` from libssh2.h.
@@ -136,6 +135,28 @@ impl Remote<'_> {
             }
         }
         r
+    }
+
+    /// [`note`](Self::note) for a read or write on an SFTP file handle.
+    fn note_io<T>(&self, r: std::io::Result<T>) -> std::io::Result<T> {
+        if r.as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            self.timed_out.set(true);
+        }
+        r
+    }
+}
+
+/// An SFTP file read through [`Remote::note_io`].
+struct NotedRead<'r, 'a> {
+    r: &'r Remote<'a>,
+    file: &'r mut ssh2::File,
+}
+
+impl Read for NotedRead<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.r.note_io(self.file.read(buf))
     }
 }
 
@@ -559,7 +580,11 @@ fn download_with(
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = temp_sibling(local);
-    save_via_temp(&mut remote_file, total, remote, local, &tmp, progress)
+    let mut src = NotedRead {
+        r,
+        file: &mut remote_file,
+    };
+    save_via_temp(&mut src, total, remote, local, &tmp, progress)
 }
 
 /// Stream `src` (`total` bytes, read from `remote`) to `local` through `tmp`, then
@@ -654,8 +679,7 @@ fn upload_with(
             if n == 0 {
                 break;
             }
-            remote_file
-                .write_all(&buf[..n])
+            r.note_io(remote_file.write_all(&buf[..n]))
                 .with_context(|| format!("write error on {}", remote.display()))?;
             transferred += n as u64;
             if !progress(transferred, total.max(transferred)) {
@@ -1052,14 +1076,6 @@ mod tests {
             ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT),
             "API timeout expired",
         );
-        let as_io: std::io::Error = timeout.into();
-        assert!(session_lost(
-            &anyhow::Error::new(as_io).context("read error on /srv/a.txt")
-        ));
-        let timeout = ssh2::Error::new(
-            ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT),
-            "API timeout expired",
-        );
         assert!(session_lost(
             &anyhow::Error::new(timeout).context("failed to list /srv")
         ));
@@ -1067,6 +1083,12 @@ mod tests {
         let denied = ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "permission denied");
         assert!(!session_lost(
             &anyhow::Error::new(denied).context("failed to list /srv")
+        ));
+        // Regression: a local file on a stalled network mount says the same as
+        // libssh2's file handles do, and retired a healthy session.
+        let local = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(!session_lost(
+            &anyhow::Error::new(local).context("read error on /data/a.txt")
         ));
     }
 
@@ -1162,6 +1184,34 @@ mod tests {
                 ]
             );
             assert_eq!(t.session.as_ref().unwrap().timeout(), IO_TIMEOUT_MS);
+        });
+    }
+
+    /// Regression: a timeout from a local file retired a healthy session; only
+    /// one read or written on the server does.
+    #[test]
+    fn only_a_remote_file_timeout_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+            let local = t.with_sftp(|_| -> Result<()> {
+                Err(anyhow::Error::new(timed_out()).context("read error on /data/a.txt"))
+            });
+            assert!(local.is_err());
+            assert!(t.session.is_some(), "a local timeout retired the session");
+            t.list_dir(home.path()).unwrap();
+
+            let remote = t.with_sftp(|r| -> Result<()> {
+                r.note_io::<()>(Err(timed_out()))
+                    .context("read error on /srv/a.txt")
+            });
+            assert!(remote.unwrap_err().downcast_ref::<SessionLost>().is_some());
+            assert!(t.session.is_none());
         });
     }
 
