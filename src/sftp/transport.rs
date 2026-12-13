@@ -1245,6 +1245,42 @@ mod tests {
         });
     }
 
+    /// A call that times out retires the session: later calls fail at once
+    /// instead of reading the stalled request's reply. A timeout in cleanup
+    /// whose error is ignored does too, and the result that landed stands.
+    #[test]
+    fn a_timeout_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let timeout = || {
+            ssh2::Error::new(
+                ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT),
+                "API timeout expired",
+            )
+        };
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let failed = t.with_sftp(|_| -> Result<()> { Err(anyhow::Error::new(timeout())) });
+            assert!(failed.unwrap_err().downcast_ref::<SessionLost>().is_some());
+            assert!(t.session.is_none() && t.sftp.is_none());
+            let later = t.list_dir(home.path()).unwrap_err();
+            assert!(later.downcast_ref::<SessionLost>().is_some(), "{later:#}");
+
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let landed = t.with_sftp(|r| {
+                let _ = r.note::<()>(Err(timeout()));
+                Ok(7)
+            });
+            assert_eq!(landed.unwrap(), 7);
+            assert!(t.session.is_none());
+            assert!(t.list_dir(home.path()).is_err());
+        });
+    }
+
     /// Regression: a timeout from a local file retired a healthy session; only
     /// one read or written on the server does.
     #[test]
