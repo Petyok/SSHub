@@ -866,3 +866,37 @@ fn group_manager_slash_filters_and_actions_follow_the_match() {
     assert_eq!(app.mode, AppMode::GroupManage);
     assert_eq!(app.group_manage_view().len(), 3);
 }
+
+/// A rename onto a taken name fails in the database after the passphrase was
+/// already replaced; the identity must keep its own secret, and the form its
+/// input.
+#[test]
+fn failed_identity_rename_keeps_the_stored_passphrase() {
+    use crate::credentials::{identity_key, PasswordStore};
+    let (mut app, secrets) = test_app_with_secrets(vec![]);
+    let new_identity = |name: &str| crate::store::NewIdentity {
+        name: name.into(),
+        username: None,
+        private_key: None,
+        certificate: None,
+        sort_order: 0,
+        has_password: true,
+    };
+    let alpha = app.store.create_identity(&new_identity("alpha")).unwrap();
+    app.store.create_identity(&new_identity("beta")).unwrap();
+    secrets.set(&identity_key(alpha.id), "old").unwrap();
+    app.reload_identities().unwrap();
+
+    app.enter_identity_form(Some(&alpha)).unwrap();
+    let form = app.identity_form.as_mut().unwrap();
+    form.name = "beta".into();
+    form.password = "new".into();
+    app.save_identity_form().unwrap();
+
+    assert_eq!(
+        secrets.get(&identity_key(alpha.id)).unwrap().as_deref(),
+        Some("old")
+    );
+    assert_eq!(app.mode, AppMode::IdentityForm);
+    assert!(app.identity_notice.is_some());
+}

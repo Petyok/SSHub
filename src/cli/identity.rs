@@ -179,37 +179,32 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<i32> {
     let password_stdin = take_flag(&mut rest, "--password-stdin");
     let clear_password = take_flag(&mut rest, "--clear-password");
 
-    let mut has_password = identity.has_password;
-    if clear_password {
-        ctx.password_store().delete(&identity_key(identity.id))?;
-        has_password = false;
-    }
-    if password_stdin {
+    // `Some(None)` removes the secret; `--password-stdin` wins over a clear.
+    let secret: Option<Option<String>> = if password_stdin {
         let pw = read_password_stdin()?;
-        if pw.is_empty() {
-            ctx.password_store().delete(&identity_key(identity.id))?;
-            has_password = false;
-        } else {
-            ctx.password_store().set(&identity_key(identity.id), &pw)?;
-            has_password = true;
-        }
-    }
+        Some((!pw.is_empty()).then_some(pw))
+    } else {
+        clear_password.then_some(None)
+    };
 
-    let updated = ctx.store.update_identity(
-        identity.id,
-        &IdentityUpdate {
-            name: set_name,
-            username: set_username,
-            private_key: set_private_key,
-            certificate: set_certificate,
-            has_password: if password_stdin || clear_password {
-                Some(has_password)
-            } else {
-                None
-            },
-            ..Default::default()
-        },
-    )?;
+    let update = IdentityUpdate {
+        name: set_name,
+        username: set_username,
+        private_key: set_private_key,
+        certificate: set_certificate,
+        has_password: secret.as_ref().map(Option::is_some),
+        ..Default::default()
+    };
+    let commit = || ctx.store.update_identity(identity.id, &update);
+    let updated = match &secret {
+        Some(secret) => crate::credentials::change_secret_then(
+            ctx.password_store(),
+            &identity_key(identity.id),
+            secret.as_deref(),
+            commit,
+        )?,
+        None => commit()?,
+    };
     if updated.is_none() {
         fail(&format!("identity '{name}' not found"));
     }

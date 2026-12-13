@@ -442,25 +442,30 @@ impl App {
         };
 
         if let Some(id) = form.id {
-            if password_changed {
-                if let Err(e) =
-                    self.put_secret(&crate::credentials::identity_key(id), &form.password)
-                {
-                    self.identity_notice =
-                        Some(format!("Saved, but storing the passphrase failed: {e}"));
-                }
+            let update = IdentityUpdate {
+                name: Some(name.to_string()),
+                username: Some(username),
+                private_key: Some(private_key),
+                certificate: Some(certificate),
+                has_password: Some(new_has_password),
+                ..Default::default()
+            };
+            let commit = || self.store.update_identity(id, &update);
+            let saved = if password_changed {
+                crate::credentials::change_secret_then(
+                    self.password_store.as_ref(),
+                    &crate::credentials::identity_key(id),
+                    Some(form.password.as_str()).filter(|p| !p.is_empty()),
+                    commit,
+                )
+            } else {
+                commit()
+            };
+            if let Err(e) = saved {
+                self.identity_notice = Some(format!("Not saved: {e:#}"));
+                self.identity_form = Some(form);
+                return Ok(());
             }
-            self.store.update_identity(
-                id,
-                &IdentityUpdate {
-                    name: Some(name.to_string()),
-                    username: Some(username),
-                    private_key: Some(private_key),
-                    certificate: Some(certificate),
-                    has_password: Some(new_has_password),
-                    ..Default::default()
-                },
-            )?;
         } else {
             let sort_order = self.identities.len() as i32;
             let created = self.store.create_identity(&NewIdentity {

@@ -414,6 +414,28 @@ impl PasswordStore for NoopPasswordStore {
     }
 }
 
+/// Replace the secret under `key` (`None` removes it), then run `commit`, the
+/// database write that records the change. A failed commit puts the previous
+/// secret back, so a rejected edit never leaves its row with another secret.
+pub fn change_secret_then<T>(
+    store: &dyn PasswordStore,
+    key: &str,
+    secret: Option<&str>,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let previous = store.get(key)?;
+    match secret {
+        Some(secret) => store.set(key, secret)?,
+        None => store.delete(key)?,
+    }
+    commit().inspect_err(|_| {
+        let _ = match &previous {
+            Some(previous) => store.set(key, previous),
+            None => store.delete(key),
+        };
+    })
+}
+
 pub fn identity_key(id: i64) -> String {
     format!("identity:{id}")
 }
