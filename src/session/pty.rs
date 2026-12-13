@@ -589,10 +589,16 @@ mod queue_tests {
     /// Closing a tab whose reader sits blocked on a full queue must not hang.
     #[test]
     fn dropping_does_not_hang_on_a_reader_blocked_on_a_full_queue() {
-        let argv = ["sh", "-c", "yes 0123456789abcdef"].map(String::from);
-        let rt = PtyRuntime::spawn(&argv, 24, 80, &[], false).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        drop(rt);
+        let rt = filled_queue();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "drop hung"
+        );
     }
 
     /// `yes` on a cooked PTY: line-sized reads. Waits until the queue holds a
