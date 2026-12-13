@@ -921,40 +921,50 @@ fn stop_profile_tunnels(dir: &Path) -> Result<()> {
 fn profile_credential_keys(dir: &Path, profile_id: &str) -> Vec<String> {
     let prefix = format!("profile:{profile_id}:");
     db_credential_keys(&dir.join("launcher.db"))
+        .unwrap_or_default()
         .into_iter()
         .map(|key| format!("{prefix}{key}"))
         .collect()
 }
 
 /// Unprefixed credential keys (`host:N`, `identity:N`) of every row in the
-/// database at `db_path`; empty when it is missing or unreadable.
-pub(crate) fn db_credential_keys(db_path: &Path) -> Vec<String> {
+/// database at `db_path`; empty when it is missing. Any read failure is an
+/// error: a partial list would leave secrets behind unnoticed.
+pub(crate) fn db_credential_keys(db_path: &Path) -> Result<Vec<String>> {
     if !db_path.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let conn = match rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) {
-        Ok(conn) => conn,
-        Err(_) => return Vec::new(),
-    };
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mut keys = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM hosts") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-            for id in rows.flatten() {
-                keys.push(crate::credentials::host_key(id));
-            }
+    for (table, key) in [
+        ("hosts", crate::credentials::host_key as fn(i64) -> String),
+        ("identities", crate::credentials::identity_key),
+    ] {
+        let mut stmt = conn.prepare(&format!("SELECT id FROM {table}"))?;
+        for id in stmt.query_map([], |row| row.get::<_, i64>(0))? {
+            keys.push(key(id?));
         }
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM identities") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-            for id in rows.flatten() {
-                keys.push(crate::credentials::identity_key(id));
-            }
-        }
+    Ok(keys)
+}
+
+/// Record `id` as the last-used profile, under the state lock so a profile
+/// change another instance just saved is not overwritten.
+pub fn set_last_used(data_root: &Path, id: &str) -> Result<()> {
+    let roots = RootDirs {
+        data_root: data_root.to_path_buf(),
+        config_root: data_root.to_path_buf(),
+        compat: false,
+    };
+    let mut state = ProfileState::default();
+    let _lock = lock_and_reload_state(&roots, &mut state)?;
+    if state.by_id(id).is_none() {
+        return Ok(());
     }
-    keys
+    state.last_used = Some(id.to_string());
+    state.save(data_root)
 }
 
 fn purge_profile_credential_keys(keys: &[String], store: &dyn crate::credentials::PasswordStore) {

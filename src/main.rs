@@ -131,19 +131,26 @@ fn run_db_purge(startup: &StartupOptions, confirmed: bool) -> Result<()> {
     }
 
     let paths = resolve_cli_profile(startup)?;
-    let removed = sshub::purge_profile_database(&paths)?;
-    if removed.is_empty() {
+    let report = sshub::purge_profile_database(&paths)?;
+    for warning in &report.warnings {
+        eprintln!("sshub: warning: {warning}");
+    }
+    if report.removed.is_empty() {
         println!(
             "Nothing to purge - no database found for profile '{}'.",
             paths.name
         );
     } else {
         println!("profile: {}", paths.name);
-        for path in &removed {
+        for path in &report.removed {
             println!("removed {}", path.display());
         }
         println!("Database purged. A fresh one is created on the next launch.");
-        println!("(Stored passwords and passphrases of its hosts and identities were deleted.)");
+        if report.secrets_deleted > 0 {
+            println!(
+                "(Stored passwords and passphrases of its hosts and identities were deleted.)"
+            );
+        }
     }
     Ok(())
 }

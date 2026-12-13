@@ -954,24 +954,11 @@ impl App {
         let resolver = Box::new(SshConfigResolver::with_config_path(
             paths.ssh_config.clone(),
         ));
-        let keyring_available = crate::credentials::check_keyring_available();
-        let prefix = paths.credential_prefix();
-        let mut migration_error = None;
-        let password_store: Box<dyn crate::credentials::PasswordStore> = if keyring_available {
-            migration_error =
-                crate::credentials::migrate_fallback_to_keyring(&paths.credentials_file()).err();
-            Box::new(crate::credentials::NamespacedPasswordStore::new(
-                Box::new(crate::credentials::OsKeyring),
-                prefix,
-            ))
-        } else {
-            Box::new(crate::credentials::NamespacedPasswordStore::new(
-                Box::new(crate::credentials::FilePasswordStore::new(
-                    paths.credentials_file(),
-                )),
-                prefix,
-            ))
-        };
+        let crate::credentials::OpenedStore {
+            store: password_store,
+            keyring: keyring_available,
+            migration_error,
+        } = crate::credentials::open_profile_store(&paths);
 
         let mut app = Self::new_with_deps(
             config,
@@ -1037,7 +1024,8 @@ impl App {
             profile_picker: None,
             pending_profile: None,
             pending_transfer: None,
-            open_profile_secrets: crate::credentials::open_for_profile,
+            // The TUI owns the terminal: no stderr from opening another profile.
+            open_profile_secrets: |paths| crate::credentials::open_profile_store(paths).store,
             profile_return_mode: AppMode::Normal,
             profile_count: 1,
             tag_filters: Vec::new(),

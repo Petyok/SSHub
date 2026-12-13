@@ -71,30 +71,66 @@ use ratatui::Terminal;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// What [`purge_profile_database`] did.
+#[derive(Debug, Default)]
+pub struct PurgeReport {
+    /// The database files actually removed.
+    pub removed: Vec<std::path::PathBuf>,
+    /// Secret entries cleared: one per host and identity row (absent ones
+    /// included, a delete of nothing succeeds).
+    pub secrets_deleted: usize,
+    /// What the purge could not clean up, for the user to read.
+    pub warnings: Vec<String>,
+}
+
 /// Delete the launcher database (and any SQLite sidecar files) of `profile`.
-/// Returns the paths that were actually removed.
 ///
 /// Only the SSHub-managed database is touched — `~/.ssh/config` and the hosts
 /// imported from it are left alone, and they reappear on the next launch.
 /// Stored secrets of the database's hosts and identities are deleted first.
-pub fn purge_profile_database(profile: &profile::ProfilePaths) -> Result<Vec<std::path::PathBuf>> {
-    purge_profile_database_with_store(profile, credentials::open_for_profile(profile).as_ref())
+pub fn purge_profile_database(profile: &profile::ProfilePaths) -> Result<PurgeReport> {
+    purge_profile_database_with(profile, || credentials::open_profile_store(profile))
 }
 
-pub fn purge_profile_database_with_store(
+/// [`purge_profile_database`] with the credential store opener injected. It is
+/// called only when there are secrets to delete: opening probes the keyring,
+/// which can block on a locked collection.
+pub fn purge_profile_database_with(
     profile: &profile::ProfilePaths,
-    password_store: &dyn credentials::PasswordStore,
-) -> Result<Vec<std::path::PathBuf>> {
+    open_store: impl FnOnce() -> credentials::OpenedStore,
+) -> Result<PurgeReport> {
     let base = profile.launcher_db();
+    let mut report = PurgeReport::default();
     // Keys are `host:<id>`; a fresh database restarts its ids at 1, so a kept
     // secret would silently attach to whichever new row reuses the id. A failed
     // delete stops the purge while the ids are still known.
-    for key in profile::db_credential_keys(&base) {
-        password_store
-            .delete(&key)
-            .with_context(|| format!("remove stored secret {key}"))?;
+    match profile::db_credential_keys(&base) {
+        Ok(keys) if keys.is_empty() => {}
+        Ok(keys) => {
+            let opened = open_store();
+            if let Some(e) = &opened.migration_error {
+                report.warnings.push(format!("{e:#}"));
+            }
+            if !opened.keyring {
+                report.warnings.push(
+                    "the OS keyring is not reachable from this session: secrets were deleted from \
+                     credentials.json only, any keyring entries of this profile are left"
+                        .into(),
+                );
+            }
+            for key in &keys {
+                opened
+                    .store
+                    .delete(key)
+                    .with_context(|| format!("remove stored secret {key}"))?;
+            }
+            report.secrets_deleted = keys.len();
+        }
+        Err(e) => report.warnings.push(format!(
+            "could not read the database to find its stored secrets ({e:#}); saved passwords \
+             of its hosts and identities were left in the credential store"
+        )),
     }
-    let mut removed = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = if suffix.is_empty() {
             base.clone()
@@ -105,10 +141,10 @@ pub fn purge_profile_database_with_store(
         };
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-            removed.push(path);
+            report.removed.push(path);
         }
     }
-    Ok(removed)
+    Ok(report)
 }
 
 /// Run the application (entry point for the binary).
@@ -192,10 +228,7 @@ fn record_last_used(paths: &profile::ProfilePaths) {
     if paths.compat {
         return;
     }
-    if let Ok(Some(mut state)) = profile::ProfileState::load(&paths.data_root) {
-        state.last_used = Some(paths.id.clone());
-        let _ = state.save(&paths.data_root);
-    }
+    let _ = profile::set_last_used(&paths.data_root, &paths.id);
 }
 
 fn load_profile_app(paths: &profile::ProfilePaths) -> Result<App> {
@@ -798,6 +831,48 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    fn file_store(dir: &tempfile::TempDir) -> credentials::OpenedStore {
+        credentials::OpenedStore {
+            store: Box::new(credentials::FilePasswordStore::new(
+                dir.path().join("secrets.json"),
+            )),
+            keyring: true,
+            migration_error: None,
+        }
+    }
+
+    fn compat_profile(dir: &tempfile::TempDir) -> profile::ProfilePaths {
+        let roots = profile::RootDirs {
+            data_root: dir.path().to_path_buf(),
+            config_root: dir.path().to_path_buf(),
+            compat: true,
+        };
+        profile::compat_paths(&roots, dir.path().join("ssh_config"))
+    }
+
+    /// A database that cannot be read cannot name its secrets: the purge says
+    /// so instead of reporting them deleted, and never opens the store.
+    #[test]
+    fn purge_of_an_unreadable_database_warns_about_its_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = compat_profile(&dir);
+        std::fs::write(paths.launcher_db(), b"not a database").unwrap();
+        let report =
+            purge_profile_database_with(&paths, || panic!("nothing to delete: no store")).unwrap();
+        assert_eq!(report.removed, [paths.launcher_db()]);
+        assert_eq!(report.secrets_deleted, 0);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn purge_without_a_database_never_opens_the_credential_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = compat_profile(&dir);
+        let report =
+            purge_profile_database_with(&paths, || panic!("nothing to delete: no store")).unwrap();
+        assert!(report.removed.is_empty() && report.warnings.is_empty());
+    }
+
     #[test]
     fn purge_does_not_hand_old_secrets_to_reused_ids() {
         use crate::credentials::{host_key, FilePasswordStore, PasswordStore};
@@ -820,9 +895,9 @@ mod tests {
             secrets.set(&host_key(id), "old-secret").unwrap();
             id
         };
-        assert!(!purge_profile_database_with_store(&paths, &secrets)
-            .unwrap()
-            .is_empty());
+        let report = purge_profile_database_with(&paths, || file_store(&dir)).unwrap();
+        assert!(!report.removed.is_empty());
+        assert!(report.secrets_deleted > 0);
 
         let store = LauncherStore::open(paths.launcher_db()).unwrap();
         let new_id = store
