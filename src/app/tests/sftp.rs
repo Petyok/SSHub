@@ -371,6 +371,49 @@ fn a_relay_stopped_with_its_worker_gone_does_not_eat_the_next_completion() {
     plain_run_settles(&mut app);
 }
 
+/// Regression: a relay leg stopped while its worker was still finishing could
+/// report its item done after a new run had started on that worker. Its index
+/// then took the new run's first item off the queue, so a failed transfer was
+/// no longer there to retry.
+#[test]
+fn an_aborted_leg_finishing_late_does_not_complete_the_next_run() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let item = |name: &str| QueuedTransfer {
+        direction: Direction::Download,
+        src: format!("/srv/{name}").into(),
+        dst: format!("/data/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let mut app = test_app(vec![]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item("a.bin")];
+    app.sftp = Some(state);
+    // The right worker fetches the first leg when the left server drops.
+    app.sftp_run_queue();
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    assert!(app.sftp_relay.is_none());
+
+    app.sftp.as_mut().unwrap().queue = vec![item("b.bin")];
+    app.sftp_run_queue();
+    // The stopped fetch finishes, then the new run fails.
+    app.apply_sftp_event(SftpEvent::TransferDone(0));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+    app.apply_sftp_event(SftpEvent::Error("session closed".into()));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+
+    let state = app.sftp.as_ref().unwrap();
+    assert_eq!(state.phase, crate::sftp::model::Phase::Browsing);
+    assert_eq!(state.queue, vec![item("b.bin")], "the failed item stays");
+}
+
 /// A plain (non-relayed) run that reports an error stops there too, instead of
 /// rolling whatever is left into another pass that fails the same way.
 #[test]

@@ -1561,6 +1561,11 @@ impl App {
                 }
             }
             SftpEvent::Names(path, entries) => self.sftp_goto_names(Side::Remote, path, entries),
+            // Until an aborted relay leg's `QueueDone` arrives, this worker's
+            // item events are that leg's: indices into its one-item run, not
+            // into whatever run started since.
+            SftpEvent::Progress { .. } | SftpEvent::TransferDone(_)
+                if self.sftp_swallow_done > 0 => {}
             SftpEvent::Progress {
                 transferred, size, ..
             } if self.sftp_relay.is_some() => self.sftp_relay_progress(transferred, size),
