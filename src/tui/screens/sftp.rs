@@ -17,6 +17,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::prelude::*;
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::{App, SftpAnim};
 use crate::sftp::model::{Direction, Focus, Pane, Phase, SftpState};
@@ -225,10 +226,12 @@ fn render_browser(
     theme: &ResolvedTheme,
 ) -> [DrawnPane; 2] {
     let progress_h: u16 = if state.phase == Phase::Running { 1 } else { 0 };
+    // At most a third of the screen, so the panes stay usable.
+    let notice_h = notice_rows(state.notice.as_deref(), area.width).min((area.height / 3).max(1));
     let queue_h: u16 = if state.queue.is_empty() {
-        1
+        notice_h.max(1)
     } else {
-        (state.queue.len().min(4) as u16) + 1
+        (state.queue.len().min(4) as u16) + 1 + notice_h
     };
     let foot_h = progress_h + queue_h;
     let panes_h = area.height.saturating_sub(foot_h).max(2);
@@ -280,6 +283,7 @@ fn render_browser(
         area.width,
         &state.queue,
         state.notice.as_deref(),
+        notice_h,
         staged,
         theme,
     );
@@ -466,6 +470,23 @@ fn render_pane(
     drawn
 }
 
+/// The notice as drawn: wrapped, since it can be a whole error chain naming
+/// where a partial upload and the previous file were left.
+fn notice_paragraph(notice: &str) -> Paragraph<'_> {
+    Paragraph::new(format!("⚠ {notice}")).wrap(Wrap { trim: false })
+}
+
+/// Rows the notice takes wrapped in a queue strip `w` wide (0 without one).
+fn notice_rows(notice: Option<&str>, w: u16) -> u16 {
+    notice.map_or(0, |n| {
+        notice_paragraph(n)
+            .line_count(w.saturating_sub(4))
+            .min(u16::MAX as usize) as u16
+    })
+}
+
+/// The queue strip. A notice gets `notice_h` rows of its own: over an empty
+/// queue in place of the hint, over a filled one under the header.
 #[allow(clippy::too_many_arguments)]
 fn render_queue(
     buf: &mut Buffer,
@@ -474,6 +495,7 @@ fn render_queue(
     w: u16,
     queue: &[crate::sftp::model::QueuedTransfer],
     notice: Option<&str>,
+    notice_h: u16,
     staged: f32,
     theme: &ResolvedTheme,
 ) {
@@ -491,48 +513,49 @@ fn render_queue(
     // The trade is explicit: a clipped line here ends without a `…` marker. A
     // cell-accurate `ellipsize` for the whole renderer is a separate change —
     // `text.rs` has ~66 callers — and is on the ledger rather than smuggled in.
+    //
+    // The notice is the exception: it is wrapped by a `Paragraph`, which also
+    // measures in columns and graphemes.
     let budget = w.saturating_sub(4) as usize;
     let content_end = x + 2 + w.saturating_sub(4);
+    let draw_notice = |buf: &mut Buffer, y: u16| {
+        if let Some(n) = notice {
+            notice_paragraph(n)
+                .style(theme.style(StyleRole::SftpNotice))
+                .render(Rect::new(x + 2, y, w.saturating_sub(4), notice_h), buf);
+        }
+    };
 
     if queue.is_empty() {
-        let (text, style) = match notice {
-            Some(n) => (format!("⚠ {n}"), theme.style(StyleRole::SftpNotice)),
-            None => (
-                "queue: empty  (← download · → upload · c run · . hidden · o second host)"
-                    .to_string(),
+        if notice.is_some() {
+            draw_notice(buf, y);
+        } else {
+            buf.set_stringn(
+                x + 2,
+                y,
+                "queue: empty  (← download · → upload · c run · . hidden · o second host)",
+                budget,
                 theme.style(StyleRole::TextDim),
-            ),
-        };
-        buf.set_stringn(x + 2, y, text, budget, style);
+            );
+        }
         return;
     }
-    // Header and notice are two cells rather than one string: the same warning
-    // was already amber over an empty queue, and baking it into the header made
-    // it read as chrome exactly when it mattered most.
+    // Header and notice are drawn apart: the same warning was already amber
+    // over an empty queue, and baking it into the header made it read as
+    // chrome exactly when it mattered most.
     let header = format!("queue ({})  c=run  u=remove", queue.len());
-    let (after_header, _) = buf.set_stringn(
+    buf.set_stringn(
         x + 2,
         y,
         &header,
         budget,
         theme.style(StyleRole::SftpQueueHeader),
     );
-    if let Some(n) = notice {
-        let at = after_header.saturating_add(3);
-        let room = content_end.saturating_sub(at) as usize;
-        if room > 0 {
-            buf.set_stringn(
-                at,
-                y,
-                format!("⚠ {n}"),
-                room,
-                theme.style(StyleRole::SftpNotice),
-            );
-        }
-    }
+    draw_notice(buf, y + 1);
+    let rows_y = y + 1 + notice_h;
     let last = queue.len().saturating_sub(1);
     for (i, t) in queue.iter().take(4).enumerate() {
-        let yy = y + 1 + i as u16;
+        let yy = rows_y + i as u16;
         // Arrow *and* word: the two directions differ only by colour otherwise,
         // and a terminal that reduces the theme's RGB can collapse them.
         let (arrow, label, style) = match t.direction {
@@ -1083,8 +1106,10 @@ mod tests {
         ] {
             // The strip is 40 columns of a wider buffer, so both the reserved
             // right margin (38, 39) and the cells beyond it are readable.
-            let area = Rect::new(0, 0, 60, 3);
             let strip_w = 40u16;
+            let rows = notice_rows(Some(&wide), strip_w);
+            // Header, the wrapped notice and the one queued row.
+            let area = Rect::new(0, 0, 60, rows + 2);
             let mut buf = Buffer::empty(area);
             for y in area.top()..area.bottom() {
                 for x in area.left()..area.right() {
@@ -1092,7 +1117,17 @@ mod tests {
                 }
             }
 
-            render_queue(&mut buf, 0, 0, strip_w, &queue, Some(&wide), 1.0, &theme);
+            render_queue(
+                &mut buf,
+                0,
+                0,
+                strip_w,
+                &queue,
+                Some(&wide),
+                rows,
+                1.0,
+                &theme,
+            );
 
             for y in area.top()..area.bottom() {
                 for x in (strip_w - 2)..area.right() {
@@ -1109,7 +1144,7 @@ mod tests {
             assert_eq!(
                 fg_at_text(&buf, "\u{26a0}"),
                 marker(NOTICE),
-                "{state}: the notice is still drawn, just clamped"
+                "{state}: the notice is still drawn, just wrapped"
             );
         }
     }
@@ -1121,24 +1156,25 @@ mod tests {
     #[test]
     fn a_notice_that_fits_exactly_is_not_ellipsised() {
         let theme = marked();
-        // 36 columns leaves the notice exactly three cells after the header and
-        // its three-column gap — precisely what `⚠ é` needs.
-        let area = Rect::new(0, 0, 40, 2);
+        // 7 columns leave the notice row exactly three cells, precisely what
+        // `⚠ é` needs.
+        let area = Rect::new(0, 0, 10, 3);
         let mut buf = Buffer::empty(area);
         render_queue(
             &mut buf,
             0,
             0,
-            36,
+            7,
             &[transfer(Direction::Download, "down.bin")],
             Some("e\u{301}"),
+            notice_rows(Some("e\u{301}"), 7),
             1.0,
             &theme,
         );
 
-        assert_eq!(buf.cell((31, 0)).unwrap().symbol(), "\u{26a0}");
+        assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "\u{26a0}");
         assert_eq!(
-            buf.cell((33, 0)).unwrap().symbol(),
+            buf.cell((4, 1)).unwrap().symbol(),
             "e\u{301}",
             "the grapheme fits in the three remaining columns and must survive"
         );

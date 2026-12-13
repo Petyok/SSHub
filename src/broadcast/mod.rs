@@ -204,7 +204,9 @@ impl CommandRunner for SshCommandRunner {
                 argv[0]
             ));
         }
-        // The host's stored `remote_command` would run instead of ours.
+        // The host's stored `remote_command` would run instead of ours. That
+        // drops the one in the argv; `RemoteCommand=none` below clears the one
+        // an ssh_config alias carries, which makes ssh refuse our command.
         let argv = crate::ssh::without_remote_command(argv);
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
@@ -225,7 +227,14 @@ impl CommandRunner for SshCommandRunner {
         let connect_timeout = format!("ConnectTimeout={}", self.connect_timeout_secs);
         let mut full: Vec<String> = Vec::with_capacity(argv.len() + 8);
         full.push(argv[0].clone());
-        for opt in ["-o", batchmode, "-o", &connect_timeout] {
+        for opt in [
+            "-o",
+            batchmode,
+            "-o",
+            &connect_timeout,
+            "-o",
+            "RemoteCommand=none",
+        ] {
             full.push(opt.to_string());
         }
         if self.accept_new_host_keys {
@@ -242,7 +251,7 @@ impl CommandRunner for SshCommandRunner {
         // Kept alive until the child has exited: ssh re-reads it for each hop.
         let mut _config = None;
         if let Some(user_config) = &self.isolated_config {
-            let text = crate::ssh::test_connect::isolated_config(user_config, askpass);
+            let text = crate::ssh::test_connect::isolated_config(user_config, askpass)?;
             let file = tempfile::Builder::new()
                 .prefix("sshub-test-")
                 .suffix(".conf")
@@ -277,18 +286,8 @@ impl CommandRunner for SshCommandRunner {
         // Stage the stored secret through SSH_ASKPASS. The guard owns an
         // owner-only temp file removed on drop, so keep it alive until the child
         // has exited (i.e. for the whole poll loop below).
-        let mut _askpass = None;
-        if askpass {
-            if let Ok(exe) = crate::session::askpass::helper_exe() {
-                let staged = crate::session::askpass::AskpassSecret::staged(secret, hops);
-                if let Ok(guard) = staged {
-                    for (k, v) in guard.env(&exe) {
-                        cmd.env(k, v);
-                    }
-                    _askpass = Some(guard);
-                }
-            }
-        }
+        let _askpass = crate::cli::exec::stage_askpass(&mut cmd, secret, hops)
+            .map_err(|e| format!("{e:#}"))?;
 
         let mut child = cmd.spawn().map_err(|e| format!("spawn ssh: {e}"))?;
 
@@ -1040,6 +1039,52 @@ mod tests {
         ];
         let res = runner.run(&argv, "true", None, &cancel);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn real_runner_refuses_to_run_when_the_secret_cannot_be_staged() {
+        // BatchMode=no is already on the command line for a host with a stored
+        // secret; running ssh without the secret staged would leave it waiting
+        // on a prompt instead of failing.
+        let runner = SshCommandRunner::new();
+        let cancel = AtomicBool::new(false);
+        let broken = crate::session::PendingSecret::Password("a\nb".into());
+        let res = runner.run(
+            &["ssh".to_string(), "dest-1".to_string()],
+            "true",
+            Some(&broken),
+            &cancel,
+        );
+        let err = res.unwrap_err();
+        assert!(err.contains("line break"), "{err}");
+    }
+
+    /// An ssh_config alias whose config sets `RemoteCommand` makes ssh refuse
+    /// any command line ("Cannot execute command-line and remote command").
+    /// `-G` makes ssh resolve the argv and exit without connecting, so this
+    /// asks the real ssh whether it accepts what the runner builds.
+    #[test]
+    fn real_runner_clears_a_config_remote_command() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "Host rc-host\n    HostName 192.0.2.10\n    RemoteCommand tmux attach\n",
+        )
+        .unwrap();
+        let runner = SshCommandRunner {
+            isolated_config: Some(cfg),
+            ..SshCommandRunner::new()
+        };
+        let cancel = AtomicBool::new(false);
+        let argv = ["ssh", "-G", "rc-host"].map(String::from);
+        let (code, stdout, stderr) = runner.run(&argv, "uptime", None, &cancel).unwrap();
+        assert_eq!(code, 0, "ssh refused the broadcast argv: {stderr}");
+        assert!(stdout.contains("hostname 192.0.2.10"), "{stdout}");
     }
 
     #[test]

@@ -175,18 +175,13 @@ pub fn cmd_tunnel_transfer(ctx: &mut CliContext, args: &[String]) -> Result<i32>
         .cloned()
         .unwrap_or_else(|| usage("tunnel transfer requires <id|label|port>"));
     let tunnel = resolve_transfer_tunnel(ctx, &token)?;
-    // The engine matches `tunnel_names` with the canonical grammar: the label
-    // when the tunnel has one, `tunnel#<id>` otherwise (never the bare id,
-    // which would collide with a port token).
-    let keys = match tunnel.label {
-        Some(label) if !label.trim().is_empty() => vec![label],
-        _ => vec![format!("tunnel#{}", tunnel.id)],
-    };
+    // The id token picks exactly the resolved row; its label may be shared by
+    // other tunnels, which the engine would select (and a move delete) too.
     let selection = TransferSelection {
         host_names: Vec::new(),
         group_names: Vec::new(),
         identity_names: Vec::new(),
-        tunnel_names: keys,
+        tunnel_names: vec![format!("tunnel#{}", tunnel.id)],
         ..Default::default()
     };
     run_transfer(ctx, &selection, GroupTransferMode::GroupOnly, &targs)
@@ -360,9 +355,7 @@ fn running_tunnel_hosts(ctx: &CliContext, src: &LauncherStore) -> HashSet<String
     };
     let running: HashSet<i64> = tunnels
         .iter()
-        .filter(|t| {
-            tunnel_runtime_state(t.id, t.local_port, &pid_dir) == TunnelRuntimeState::Running
-        })
+        .filter(|t| tunnel_runtime_state(t, &pid_dir) == TunnelRuntimeState::Running)
         .filter_map(|t| t.host_id)
         .collect();
     hosts

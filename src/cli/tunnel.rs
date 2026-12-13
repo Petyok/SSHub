@@ -49,7 +49,7 @@ fn cmd_list(ctx: &CliContext, args: &[String]) -> Result<()> {
                 .and_then(|hid| ctx.store.get_host(hid).ok().flatten())
                 .map(|h| h.name)
                 .unwrap_or_else(|| "?".into());
-            let state = tunnel_runtime_state(t.id, t.local_port, &pid_dir);
+            let state = tunnel_runtime_state(t, &pid_dir);
             TunnelListRow {
                 id: t.id,
                 label: t.label.clone(),
@@ -86,7 +86,7 @@ fn cmd_show(ctx: &CliContext, args: &[String]) -> Result<()> {
     let token = positional_one(args, "show")?;
     let tunnel = ctx.resolve_tunnel(token)?;
     let pid_dir = ensure_tunnel_pid_dir(ctx.profile.tunnel_base())?;
-    let state = tunnel_runtime_state(tunnel.id, tunnel.local_port, &pid_dir);
+    let state = tunnel_runtime_state(&tunnel, &pid_dir);
     let host_name = tunnel
         .host_id
         .and_then(|hid| ctx.store.get_host(hid).ok().flatten())
@@ -186,26 +186,35 @@ fn cmd_start(ctx: &CliContext, args: &[String]) -> Result<()> {
     let token = positional_one(&a, "start")?;
     let tunnel = ctx.resolve_tunnel(token)?;
     let host = ctx.resolve_tunnel_host(&tunnel)?;
-    let (secret, _) = ctx.resolve_tunnel_secret(&host);
+    // The effective connection, or no tunnel: the stored row alone may lack
+    // an inherited jump, and the tunnel would then go direct.
+    let resolved = ctx.store.resolve_connection(&host)?;
+    let (secret, _) = ctx.resolve_tunnel_secret(&host, &resolved);
     let label = tunnel.label.as_deref().unwrap_or("");
     let host_name = host.name.as_str();
 
     if foreground {
-        return run_foreground(ctx, &tunnel, &host, secret);
+        return run_foreground(ctx, &tunnel, &host, &resolved, secret);
     }
 
     let data_dir = ctx.profile.tunnel_base().to_path_buf();
-    let resolved = ctx
-        .store
-        .resolve_connection(&host)
-        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(&host));
     let hops = crate::app::hop_secrets(
         &ctx.store,
         &ctx.hosts,
         ctx.password_store(),
         resolved.proxy_jump.as_deref(),
+        // A tunnel's argv always carries the expanded `-J`.
+        true,
     );
-    let pid = spawn_detached_tunnel(&tunnel, &host, &resolved, secret.as_ref(), &hops, &data_dir)?;
+    let pid = spawn_detached_tunnel(
+        &tunnel,
+        &host,
+        &resolved,
+        secret.as_ref(),
+        &hops,
+        &data_dir,
+        &ctx.profile.ssh_config,
+    )?;
     let _ = ctx.store.log_auth_event(
         host_name,
         None,
@@ -225,6 +234,7 @@ fn run_foreground(
     ctx: &CliContext,
     tunnel: &Tunnel,
     host: &crate::store::ManagedHost,
+    resolved: &crate::store::ResolvedConnection,
     secret: Option<crate::session::PendingSecret>,
 ) -> Result<()> {
     let cfg = ctx.config.tunnel_reconnect.clone();
@@ -235,16 +245,16 @@ fn run_foreground(
     let local_port = tunnel.local_port;
 
     let mut mgr = TunnelManager::new();
-    let resolved = store
-        .resolve_connection(host)
-        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(host));
+    mgr.set_ssh_config(ctx.profile.ssh_config.clone());
     let hops = crate::app::hop_secrets(
         &ctx.store,
         &ctx.hosts,
         password_store,
         resolved.proxy_jump.as_deref(),
+        // A tunnel's argv always carries the expanded `-J`.
+        true,
     );
-    mgr.start(tunnel, host, &resolved, secret.as_ref(), &hops)
+    mgr.start(tunnel, host, resolved, secret.as_ref(), &hops)
         .context("tunnel start failed")?;
     let _ = store.log_auth_event(
         &host_name,
@@ -273,22 +283,22 @@ fn run_foreground(
         let reconnect = mgr.tick_reconnect(
             &tunnels,
             &cfg,
-            |host_id| {
-                store.get_host(host_id).ok().flatten().map(|h| {
-                    let resolved = store
-                        .resolve_connection(&h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(&h));
-                    (h, resolved)
-                })
-            },
+            |host_id| crate::tunnel::resolve_tunnel_host(&store, host_id),
             |h, resolved| {
                 (
-                    resolve_pending_secret_for_managed(h, password_store).0,
+                    resolve_pending_secret_for_managed(
+                        h,
+                        resolved.identity.as_ref(),
+                        password_store,
+                    )
+                    .0,
                     crate::app::hop_secrets(
                         &store,
                         &ctx.hosts,
                         password_store,
                         resolved.proxy_jump.as_deref(),
+                        // A tunnel's argv always carries the expanded `-J`.
+                        true,
                     ),
                 )
             },

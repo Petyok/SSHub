@@ -31,6 +31,29 @@ pub(crate) fn sftp_picker_search_connects_to_filtered_host() {
     assert_eq!(app.sftp_host.as_deref(), Some("charlie"));
 }
 
+/// Regression: `ProxyJump none` is an explicit direct connection (it cancels an
+/// inherited jump), so SFTP must open it rather than refuse it as a jump host.
+#[test]
+fn sftp_opens_a_host_whose_jump_is_none() {
+    let mut app = test_app(vec![]);
+    let mut nh = NewHost::launcher("dest-1", "192.0.2.10");
+    nh.proxy_jump = Some("none".into());
+    app.store().create_host(&nh).unwrap();
+    app.reload_hosts().unwrap();
+    let entry = app
+        .hosts
+        .iter()
+        .find(|h| h.name() == "dest-1")
+        .cloned()
+        .unwrap();
+
+    app.sftp_connect_to(entry).unwrap();
+
+    assert_eq!(app.host_notice, None);
+    assert_eq!(app.sftp_host.as_deref(), Some("dest-1"));
+    app.sftp_disconnect();
+}
+
 /// The SFTP progress bar sweeps toward the worker's chunked figure (#35),
 /// settles on it, and resets outright when the queue moves to the next file.
 #[test]
@@ -289,6 +312,108 @@ fn failed_relay_is_not_restarted_by_the_trailing_completion() {
     );
 }
 
+/// Regression: stopping a relay always expected one more `QueueDone`, even
+/// from a worker that was gone and never sent it. The next run's real
+/// completion was eaten instead, leaving the browser busy (and the left pane
+/// pinned) for good.
+#[test]
+fn a_relay_stopped_with_its_worker_gone_does_not_eat_the_next_completion() {
+    use crate::sftp::model::{Direction, Phase, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let item = |direction, name: &str| QueuedTransfer {
+        direction,
+        src: format!("/src/{name}").into(),
+        dst: format!("/dst/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let plain_run_settles = |app: &mut App| {
+        app.sftp.as_mut().unwrap().queue = vec![item(Direction::Download, "b.bin")];
+        app.sftp_run_queue();
+        assert_eq!(app.sftp.as_ref().unwrap().phase, Phase::Running);
+        app.apply_sftp_event(SftpEvent::TransferDone(0));
+        app.apply_sftp_event(SftpEvent::QueueDone);
+        assert_eq!(app.sftp.as_ref().unwrap().phase, Phase::Browsing);
+    };
+
+    // The left server drops while its worker fetches the first leg.
+    let mut app = test_app(vec![]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item(Direction::Upload, "a.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    assert!(app.sftp_relay.is_some());
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    assert!(app.sftp_relay.is_none());
+    plain_run_settles(&mut app);
+
+    // A leg fails and the session is closed before its `QueueDone` arrives.
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item(Direction::Download, "a.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    app.apply_sftp_event(SftpEvent::Error("write error".into()));
+    app.sftp_disconnect();
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp = Some(SftpState::new("/srv", "/data"));
+    plain_run_settles(&mut app);
+}
+
+/// Regression: a relay leg stopped while its worker was still finishing could
+/// report its item done after a new run had started on that worker. Its index
+/// then took the new run's first item off the queue, so a failed transfer was
+/// no longer there to retry.
+#[test]
+fn an_aborted_leg_finishing_late_does_not_complete_the_next_run() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let item = |name: &str| QueuedTransfer {
+        direction: Direction::Download,
+        src: format!("/srv/{name}").into(),
+        dst: format!("/data/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let mut app = test_app(vec![]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item("a.bin")];
+    app.sftp = Some(state);
+    // The right worker fetches the first leg when the left server drops.
+    app.sftp_run_queue();
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    assert!(app.sftp_relay.is_none());
+
+    app.sftp.as_mut().unwrap().queue = vec![item("b.bin")];
+    app.sftp_run_queue();
+    // The stopped fetch finishes, then the new run fails.
+    app.apply_sftp_event(SftpEvent::TransferDone(0));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+    app.apply_sftp_event(SftpEvent::Error("session closed".into()));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+
+    let state = app.sftp.as_ref().unwrap();
+    assert_eq!(state.phase, crate::sftp::model::Phase::Browsing);
+    assert_eq!(state.queue, vec![item("b.bin")], "the failed item stays");
+}
+
 /// A plain (non-relayed) run that reports an error stops there too, instead of
 /// rolling whatever is left into another pass that fails the same way.
 #[test]
@@ -335,6 +460,304 @@ fn failed_run_does_not_dispatch_another_pass() {
         !dispatched_again,
         "a failed run waits for the user rather than dispatching another pass"
     );
+}
+
+/// Regression: a finished run used to clear every dispatched item, so the one
+/// that failed vanished with the rest instead of staying for a retry.
+#[test]
+fn failed_transfer_stays_queued_after_the_run() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let item = |name: &str| QueuedTransfer {
+        direction: Direction::Download,
+        src: format!("/srv/{name}").into(),
+        dst: format!("/data/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let mut state = SftpState::new("/srv", "/data");
+    state.queue = vec![item("a.bin"), item("b.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+
+    app.apply_sftp_event(SftpEvent::Error("permission denied".into()));
+    app.apply_sftp_event(SftpEvent::TransferDone(1));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+
+    assert_eq!(app.sftp.as_ref().unwrap().queue, vec![item("a.bin")]);
+}
+
+/// Regression: a failed listing used to re-list the panes like any other
+/// error. When the current directory itself can no longer be listed, that
+/// re-list failed too and the two sides looped forever.
+#[test]
+fn failed_listing_is_not_listed_again() {
+    use crate::sftp::model::SftpState;
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    let (tx, rx) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    app.sftp = Some(state);
+
+    app.apply_sftp_event(SftpEvent::ListFailed("permission denied".into()));
+    app.apply_sftp_event_left(SftpEvent::ListFailed("no such file".into()));
+
+    assert!(rx.try_recv().is_err(), "the right pane was listed again");
+    assert!(
+        rx_left.try_recv().is_err(),
+        "the left pane was listed again"
+    );
+    assert_eq!(
+        app.sftp.as_ref().unwrap().notice.as_deref(),
+        Some("no such file")
+    );
+}
+
+/// Regression: a run that lost the session names where its partial files
+/// are, then the re-list after it fails at once; that failure replaced the
+/// notice before anyone could read it.
+#[test]
+fn a_failed_run_keeps_its_notice_over_the_relist_failure() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    app.active_tab = 1;
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let mut state = SftpState::new("/srv", "/data");
+    state.queue = vec![QueuedTransfer {
+        direction: Direction::Upload,
+        src: "/data/a.bin".into(),
+        dst: "/srv/a.bin".into(),
+        name: "a.bin".into(),
+        is_dir: false,
+    }];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    let notice = |app: &App| app.sftp.as_ref().unwrap().notice.clone().unwrap();
+
+    app.apply_sftp_event(SftpEvent::Error(
+        "the upload may remain at /srv/.a.part".into(),
+    ));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "the upload may remain at /srv/.a.part");
+
+    // Once the user acts, a later listing failure shows again.
+    app.handle_key(key(KeyCode::Down)).unwrap();
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "session closed");
+
+    // Same for the left pane's worker.
+    app.apply_sftp_event_left(SftpEvent::Error(
+        "the upload may remain at /data/.b.part".into(),
+    ));
+    app.apply_sftp_event_left(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "the upload may remain at /data/.b.part");
+}
+
+/// Regression: the queue strip cut its notice to one row, so a lost upload's
+/// error showed little more than "the server stopped answering" and never
+/// where the upload and the previous file were left.
+#[test]
+fn a_lost_upload_notice_is_readable_whole_at_120_columns() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+
+    let msg = crate::sftp::transport::tests::timed_out_finalize_notice();
+    assert!(
+        msg.contains("the upload may remain at") && msg.contains("the previous file may now be at"),
+        "{msg}"
+    );
+    let squeeze = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect::<String>()
+    };
+    let queued = QueuedTransfer {
+        direction: Direction::Upload,
+        src: "/data/b.bin".into(),
+        dst: "/srv/b.bin".into(),
+        name: "b.bin".into(),
+        is_dir: false,
+    };
+    for queue in [vec![], vec![queued]] {
+        let mut app = test_app(vec![]);
+        app.active_tab = 1;
+        let mut state = SftpState::new("/srv", "/data");
+        state.queue = queue;
+        state.notice = Some(msg.clone());
+        app.sftp = Some(state);
+        app.terminal_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::tui::render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        // Everything from the warning sign on, right of its column.
+        let (x, y) = crate::test_support::find_text(buf, "\u{26a0}");
+        let shown: String = (y..buf.area.height)
+            .flat_map(|row| (x..buf.area.width).map(move |col| (col, row)))
+            .map(|at| buf.cell(at).unwrap().symbol().to_string())
+            .collect();
+        assert!(
+            squeeze(&shown).contains(&squeeze(&format!("\u{26a0} {msg}"))),
+            "{msg}\n---\n{shown}"
+        );
+    }
+}
+
+/// Regression: only a key in the browser released a failed operation's hold on
+/// listing failures. Opening a directory by double click, or closing the
+/// session and opening another, left every later listing failure silent.
+#[test]
+fn a_double_click_or_a_new_session_lets_listing_failures_show_again() {
+    use crate::sftp::model::{FileEntry, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    app.active_tab = 1;
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let mut state = SftpState::new("/srv", "/data");
+    state.remote.set_entries(vec![FileEntry {
+        name: "logs-dir".into(),
+        is_dir: true,
+        size: 0,
+        is_symlink: false,
+        perm: None,
+    }]);
+    app.sftp = Some(state);
+    let notice = |app: &App| app.sftp.as_ref().unwrap().notice.clone();
+
+    app.apply_sftp_event(SftpEvent::Error("delete /srv/a.bin: denied".into()));
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app).as_deref(), Some("delete /srv/a.bin: denied"));
+
+    app.terminal_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| crate::tui::render(f, &app)).unwrap();
+    let (x, y) = crate::test_support::find_text(term.backend().buffer(), "logs-dir");
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ]
+    .repeat(2)
+    {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::empty(),
+        })
+        .unwrap();
+    }
+    app.apply_sftp_event(SftpEvent::ListFailed("permission denied".into()));
+    assert_eq!(notice(&app).as_deref(), Some("permission denied"));
+
+    // An error lands while the disconnect is being confirmed; the next
+    // session must not inherit its hold.
+    app.apply_sftp_event(SftpEvent::Error("delete /srv/b.bin: denied".into()));
+    app.sftp_disconnect();
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp = Some(SftpState::new("/srv", "/data"));
+    app.apply_sftp_event(SftpEvent::ListFailed("no such file".into()));
+    assert_eq!(notice(&app).as_deref(), Some("no such file"));
+}
+
+/// Regression: a queued transfer holds bare paths, so switching the left pane
+/// to another endpoint used to retarget it: a download staged into a second
+/// server ran against the local disk instead.
+#[test]
+fn staged_transfers_pin_the_left_pane_endpoint() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![("dest-2", host("dest-2"))]);
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue.push(QueuedTransfer {
+        direction: Direction::Download,
+        src: "/srv/dump.sql".into(),
+        dst: "/data/dump.sql".into(),
+        name: "dump.sql".into(),
+        is_dir: false,
+    });
+    app.sftp = Some(state);
+
+    app.sftp_left_pane_to_local();
+    let idx = app.hosts.iter().position(|h| h.name() == "dest-2").unwrap();
+    app.sftp_connect_left_pane(idx).unwrap();
+
+    let s = app.sftp.as_ref().unwrap();
+    assert_eq!(s.left_host.as_deref(), Some("second-host"));
+    assert_eq!(s.queue.len(), 1);
+    assert!(s
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("run or unstage")));
+
+    // A left pane that never connected falls back to local on its own; what
+    // was staged against it goes with it instead of retargeting.
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    let s = app.sftp.as_ref().unwrap();
+    assert!(s.left_host.is_none());
+    assert!(s.queue.is_empty());
+}
+
+/// Regression: the pin looked only at the queue, and `u` empties the queue
+/// while a run is in flight (it keeps its own copy). Switching the left pane
+/// then sent the run's next leg to a different machine.
+#[test]
+fn a_running_transfer_pins_the_left_pane_after_unstaging() {
+    use crate::sftp::model::{FileEntry, Phase, SftpState, Side};
+    use crate::sftp::SftpCommand;
+
+    let mut app = test_app(vec![("dest-2", host("dest-2"))]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.remote.set_entries(vec![FileEntry {
+        name: "dump.sql".into(),
+        is_dir: false,
+        size: 42,
+        is_symlink: false,
+        perm: None,
+    }]);
+    state.remote.selected = 1; // past the ".." row
+    app.sftp = Some(state);
+    app.sftp
+        .as_mut()
+        .unwrap()
+        .stage_toward(Side::Local)
+        .unwrap();
+    app.sftp_run_queue();
+    assert!(app.sftp_relay.is_some(), "relay armed");
+    // What `u` does; it is allowed mid-run.
+    app.sftp.as_mut().unwrap().unstage(0);
+    assert!(app.sftp.as_ref().unwrap().queue.is_empty());
+
+    let idx = app.hosts.iter().position(|h| h.name() == "dest-2").unwrap();
+    app.sftp_connect_left_pane(idx).unwrap();
+    app.sftp_left_pane_to_local();
+
+    let s = app.sftp.as_ref().unwrap();
+    assert_eq!(s.left_host.as_deref(), Some("second-host"));
+    assert_eq!(s.phase, Phase::Running);
+    assert!(app.sftp_relay.is_some(), "the run was left alone");
 }
 
 /// The dotfile setting survives a restart: it is written to `ui_state` on

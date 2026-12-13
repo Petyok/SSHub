@@ -120,6 +120,35 @@ impl ProfileState {
     }
 }
 
+/// Lock `state.toml` against other instances and replace `state` with what is
+/// on disk. Profile mutations must start from this: a picker's cached state
+/// may predate another instance's rename, and acting on it (or saving it back
+/// whole) would delete or drop that instance's profiles. Held until the
+/// returned file is dropped.
+fn lock_and_reload_state(roots: &RootDirs, state: &mut ProfileState) -> Result<std::fs::File> {
+    let file = open_state_lock(&roots.data_root)?;
+    file.lock().context("lock profile state")?;
+    if let Some(fresh) = ProfileState::load(&roots.data_root)? {
+        *state = fresh;
+    }
+    Ok(file)
+}
+
+fn open_state_lock(data_root: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_root)?;
+    let lock_path = ProfileState::state_path(data_root).with_extension("toml.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))
+}
+
 fn write_exclusive_private(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     if path.exists() {
@@ -526,15 +555,8 @@ fn resolve_startup_at(
 /// Resolve the SSH config source for a profile: env override, then the
 /// profile's own `config.toml` (`[ssh] config_path`), then `~/.ssh/config`.
 pub fn ssh_config_path_for_profile(roots: &RootDirs, record: &ProfileRecord) -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SSHUB_SSH_CONFIG") {
-        if !path.trim().is_empty() {
-            return Ok(PathBuf::from(path));
-        }
-    }
-    if let Ok(path) = std::env::var("SSH_LAUNCHER_SSH_CONFIG") {
-        if !path.trim().is_empty() {
-            return Ok(PathBuf::from(path));
-        }
+    if let Some(path) = crate::ssh::ssh_config_env_override() {
+        return Ok(path);
     }
     let config_file = ProfilePaths::profile_dir(&roots.data_root, &record.name).join("config.toml");
     if let Ok(content) = std::fs::read_to_string(&config_file) {
@@ -675,6 +697,7 @@ pub fn create_profile(
 ) -> Result<ProfileRecord> {
     let name = name.trim().to_string();
     validate_profile_name(&name)?;
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.by_name(&name).is_none(),
         "profile '{name}' already exists"
@@ -746,6 +769,7 @@ pub fn rename_profile(
 ) -> Result<()> {
     let new_name = new_name.trim().to_string();
     validate_profile_name(&new_name)?;
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.by_name(&new_name).is_none(),
         "profile '{new_name}' already exists"
@@ -800,6 +824,7 @@ pub fn delete_profile_with_store(
     id: &str,
     credential_store: &dyn crate::credentials::PasswordStore,
 ) -> Result<()> {
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.profiles.len() > 1,
         "cannot delete the last remaining profile"
@@ -818,6 +843,14 @@ pub fn delete_profile_with_store(
             "profile path is not a directory: {}",
             dir.display()
         );
+        // A directory stamped with another id is not this profile's.
+        if let Some(found) = migrate::read_profile_id(&dir) {
+            anyhow::ensure!(
+                found == record.id,
+                "profile directory {} belongs to another profile",
+                dir.display()
+            );
+        }
     }
 
     stop_profile_tunnels(&dir)?;
@@ -882,34 +915,57 @@ fn stop_profile_tunnels(dir: &Path) -> Result<()> {
 
 /// Best-effort removal of keyring entries namespaced to a deleted profile.
 fn profile_credential_keys(dir: &Path, profile_id: &str) -> Vec<String> {
-    let db_path = dir.join("launcher.db");
-    if !db_path.exists() {
-        return Vec::new();
-    }
-    let conn = match rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) {
-        Ok(conn) => conn,
-        Err(_) => return Vec::new(),
-    };
     let prefix = format!("profile:{profile_id}:");
+    db_credential_keys(&dir.join("launcher.db"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|key| format!("{prefix}{key}"))
+        .collect()
+}
+
+/// Unprefixed credential keys (`host:N`, `identity:N`) of every row in the
+/// database at `db_path`; empty when it is missing. Any read failure is an
+/// error: a partial list would leave secrets behind unnoticed.
+pub(crate) fn db_credential_keys(db_path: &Path) -> Result<Vec<String>> {
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mut keys = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM hosts") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-            for id in rows.flatten() {
-                keys.push(format!("{prefix}host:{id}"));
-            }
+    for (table, key) in [
+        ("hosts", crate::credentials::host_key as fn(i64) -> String),
+        ("identities", crate::credentials::identity_key),
+    ] {
+        let mut stmt = conn.prepare(&format!("SELECT id FROM {table}"))?;
+        for id in stmt.query_map([], |row| row.get::<_, i64>(0))? {
+            keys.push(key(id?));
         }
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM identities") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-            for id in rows.flatten() {
-                keys.push(format!("{prefix}identity:{id}"));
-            }
-        }
+    Ok(keys)
+}
+
+/// Record `id` as the last-used profile, under the state lock so a profile
+/// change another instance just saved is not overwritten. Skipped while
+/// another instance holds the lock.
+pub fn set_last_used(data_root: &Path, id: &str) -> Result<()> {
+    let lock = open_state_lock(data_root)?;
+    // Best-effort, on the UI thread: another instance deleting a profile holds
+    // the lock across keyring calls that can block, so skip rather than wait.
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).context("lock profile state"),
     }
-    keys
+    let Some(mut state) = ProfileState::load(data_root)? else {
+        return Ok(());
+    };
+    if state.by_id(id).is_none() {
+        return Ok(());
+    }
+    state.last_used = Some(id.to_string());
+    state.save(data_root)
 }
 
 fn purge_profile_credential_keys(keys: &[String], store: &dyn crate::credentials::PasswordStore) {
@@ -950,6 +1006,40 @@ mod tests {
         };
         state.save(dir.path()).unwrap();
         assert_eq!(ProfileState::load(dir.path()).unwrap(), Some(state));
+    }
+
+    /// Recording the last-used profile is skipped while another instance holds
+    /// the state lock (a profile delete can hold it for long), and otherwise
+    /// applies to what that instance saved instead of saving an older state.
+    #[test]
+    fn last_used_neither_waits_for_nor_overwrites_a_profile_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ProfileState::default();
+        let work = create_profile(&roots(dir.path()), &mut state, "work").unwrap();
+        let lock = open_state_lock(dir.path()).unwrap();
+        lock.lock().unwrap();
+        // The other instance adds a profile and saves under the lock.
+        state.profiles.push(ProfileRecord {
+            id: "other-id".into(),
+            name: "personal".into(),
+        });
+        state.last_used = None;
+        state.save(dir.path()).unwrap();
+        let (data_root, id) = (dir.path().to_path_buf(), work.id.clone());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(set_last_used(&data_root, &id)));
+        let skipped = finished.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lock);
+        skipped.expect("set_last_used waited for the lock").unwrap();
+        assert_eq!(
+            ProfileState::load(dir.path()).unwrap().unwrap().last_used,
+            None
+        );
+
+        set_last_used(dir.path(), &work.id).unwrap();
+        let saved = ProfileState::load(dir.path()).unwrap().unwrap();
+        assert!(saved.by_name("personal").is_some());
+        assert_eq!(saved.last_used.as_deref(), Some(work.id.as_str()));
     }
 
     #[test]
@@ -1072,6 +1162,37 @@ mod tests {
             .data_root
             .join("profiles/missing/launcher.db")
             .exists());
+    }
+
+    #[test]
+    fn stale_state_delete_never_removes_a_replacement_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let mut live = ensure_layout(&roots).unwrap();
+        let work = create_profile(&roots, &mut live, "work").unwrap();
+        let mut stale = live.clone();
+
+        rename_profile(&roots, &mut live, &work.id, "client").unwrap();
+        let replacement = create_profile(&roots, &mut live, "work").unwrap();
+
+        delete_profile_with_store(
+            &roots,
+            &mut stale,
+            &work.id,
+            &crate::credentials::NoopPasswordStore,
+        )
+        .unwrap();
+
+        let work_dir = ProfilePaths::profile_dir(&roots.data_root, "work");
+        assert_eq!(
+            migrate::read_profile_id(&work_dir).as_deref(),
+            Some(replacement.id.as_str())
+        );
+        assert!(!ProfilePaths::profile_dir(&roots.data_root, "client").exists());
+        let saved = ProfileState::load(&roots.data_root).unwrap().unwrap();
+        assert!(saved.by_id(&work.id).is_none());
+        assert!(saved.by_id(&replacement.id).is_some());
+        assert_eq!(saved, stale);
     }
 
     #[test]

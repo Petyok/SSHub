@@ -782,8 +782,15 @@ mod tests {
 
     #[test]
     fn stages_secret_in_owner_only_file_and_cleans_up() {
+        // A runtime dir of its own, set in a child: changing it in this
+        // process would move every parallel test's staged files and links.
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        if !crate::ssh::test_in_child(
+            "session::askpass::tests::stages_secret_in_owner_only_file_and_cleans_up",
+            &[("XDG_RUNTIME_DIR", Some(dir.path().as_os_str()))],
+        ) {
+            return;
+        }
 
         let path;
         {
@@ -811,8 +818,6 @@ mod tests {
         }
         // Dropped guard removes the file.
         assert!(!path.exists());
-
-        std::env::remove_var("XDG_RUNTIME_DIR");
     }
 
     #[test]

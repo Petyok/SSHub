@@ -11,6 +11,18 @@ pub fn restrict_dir(path: &Path) {
     set_mode(path, 0o700);
 }
 
+/// Create `path` (and missing parents) for an output the user chose, owner-only
+/// when this call creates it. An existing directory keeps its mode: it may be
+/// a shared project directory other users still need.
+pub fn create_dir_private(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path)?;
+    restrict_dir(path);
+    Ok(())
+}
+
 /// Tighten a file to owner-only access (`0600`) on Unix. No-op elsewhere and
 /// on any error.
 pub fn restrict_file(path: &Path) {
@@ -36,6 +48,26 @@ fn set_mode(_path: &Path, _mode: u32) {}
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn create_dir_private_leaves_an_existing_directory_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_dir_private(&shared).unwrap();
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let fresh = shared.join("out");
+        create_dir_private(&fresh).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     #[test]
     fn restrict_dir_and_file_set_owner_only_modes() {

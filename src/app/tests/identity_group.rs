@@ -255,6 +255,49 @@ fn lookup_store(host_id: i64, answer: Result<&'static str, &'static str>) -> Loo
 }
 
 #[test]
+pub(crate) fn a_tunnel_unlocks_a_group_inherited_key_with_its_stored_passphrase() {
+    let store = test_store();
+    let identity = store
+        .create_identity(&crate::store::NewIdentity {
+            name: "ops-admin".into(),
+            username: Some("ops".into()),
+            private_key: Some("/nonexistent/id_ed25519".into()),
+            certificate: None,
+            sort_order: 0,
+            has_password: true,
+        })
+        .unwrap();
+    let group = store
+        .create_group(&crate::store::NewHostGroup {
+            name: "team-prod".into(),
+            default_identity_id: Some(identity.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let host = store
+        .create_host(&NewHost::launcher("dest-1", "192.0.2.41"))
+        .unwrap();
+    store.add_host_to_group(host.id, group.id).unwrap();
+    let host = store.get_host(host.id).unwrap().unwrap();
+    let pw = MapStore(Mutex::new(HashMap::new()));
+    crate::credentials::PasswordStore::set(
+        &pw,
+        &crate::credentials::identity_key(identity.id),
+        "key-pass",
+    )
+    .unwrap();
+
+    // The tunnel's argv carries the inherited key (`-i`), so its passphrase
+    // must come along too.
+    let resolved = store.resolve_connection(&host).unwrap();
+    let (secret, diag) = resolve_pending_secret_for_managed(&host, resolved.identity.as_ref(), &pw);
+    assert!(
+        matches!(&secret, Some(crate::session::PendingSecret::Passphrase(p)) if p == "key-pass"),
+        "got {secret:?} / {diag}"
+    );
+}
+
+#[test]
 pub(crate) fn secret_lookup_is_authoritative_for_the_host_password() {
     let store = test_store();
     let managed = host_with_lookup(&store, None);
@@ -263,7 +306,7 @@ pub(crate) fn secret_lookup_is_authoritative_for_the_host_password() {
     let found = lookup_store(managed.id, Ok("from-keepass"));
     for (secret, diag) in [
         resolve_pending_secret(&entry, None, &found),
-        resolve_pending_secret_for_managed(&managed, &found),
+        resolve_pending_secret_for_managed(&managed, None, &found),
     ] {
         assert!(
             matches!(&secret, Some(crate::session::PendingSecret::Password(p)) if p == "from-keepass"),
@@ -276,7 +319,7 @@ pub(crate) fn secret_lookup_is_authoritative_for_the_host_password() {
     let missing = lookup_store(managed.id, Err("no Secret Service entry has Title=db"));
     for (secret, diag) in [
         resolve_pending_secret(&entry, None, &missing),
-        resolve_pending_secret_for_managed(&managed, &missing),
+        resolve_pending_secret_for_managed(&managed, None, &missing),
     ] {
         assert!(secret.is_none(), "stored password leaked: {secret:?}");
         assert!(
@@ -510,7 +553,7 @@ pub(crate) fn group_form_cursor_follows_the_focused_field() {
         name: "team-prod".into(),
         sort_order: 0,
         default_identity_id: None,
-        default_username: Some("sm-adm".into()),
+        default_username: Some("deploy".into()),
         default_port: None,
         default_proxy_jump: None,
         default_transport: None,
@@ -524,7 +567,7 @@ pub(crate) fn group_form_cursor_follows_the_focused_field() {
     while app.group_form.as_ref().unwrap().field != GroupFormField::Username {
         app.handle_key(key(KeyCode::Down)).unwrap();
     }
-    for _ in 0.."sm-adm".len() + 1 {
+    for _ in 0.."deploy".len() + 1 {
         app.handle_key(key(KeyCode::Backspace)).unwrap();
     }
     assert_eq!(app.group_form.as_ref().unwrap().default_username, "");
@@ -822,4 +865,38 @@ fn group_manager_slash_filters_and_actions_follow_the_match() {
     );
     assert_eq!(app.mode, AppMode::GroupManage);
     assert_eq!(app.group_manage_view().len(), 3);
+}
+
+/// A rename onto a taken name fails in the database after the passphrase was
+/// already replaced; the identity must keep its own secret, and the form its
+/// input.
+#[test]
+fn failed_identity_rename_keeps_the_stored_passphrase() {
+    use crate::credentials::{identity_key, PasswordStore};
+    let (mut app, secrets) = test_app_with_secrets(vec![]);
+    let new_identity = |name: &str| crate::store::NewIdentity {
+        name: name.into(),
+        username: None,
+        private_key: None,
+        certificate: None,
+        sort_order: 0,
+        has_password: true,
+    };
+    let alpha = app.store.create_identity(&new_identity("alpha")).unwrap();
+    app.store.create_identity(&new_identity("beta")).unwrap();
+    secrets.set(&identity_key(alpha.id), "old").unwrap();
+    app.reload_identities().unwrap();
+
+    app.enter_identity_form(Some(&alpha)).unwrap();
+    let form = app.identity_form.as_mut().unwrap();
+    form.name = "beta".into();
+    form.password = "new".into();
+    app.save_identity_form().unwrap();
+
+    assert_eq!(
+        secrets.get(&identity_key(alpha.id)).unwrap().as_deref(),
+        Some("old")
+    );
+    assert_eq!(app.mode, AppMode::IdentityForm);
+    assert!(app.identity_notice.is_some());
 }

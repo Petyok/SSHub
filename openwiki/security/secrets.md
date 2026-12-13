@@ -56,9 +56,12 @@ only `has_password` flags and the `secret_lookup` spec, never secret material.
   store that cannot be read is shown as such, not as an empty field.
 - [Termius import](../domain/hosts-identities.md#imports-srcimport) re-stores
   secrets with write verification and reports `keyring_failures`.
-- `sshub db purge` orphans keyring entries by design; deleting a profile purges
-  its namespaced entries. A profile **move** transfer first carries the moved hosts'
-  and identities' `host:{id}` / `identity:{id}` secrets into the destination
+- `sshub db purge` first deletes the `host:{id}` / `identity:{id}` secrets of
+  every row in the database (`purge_profile_database_with_store`), so a reused id
+  never inherits an old secret; a failed delete stops the purge before the
+  database goes. Deleting a profile purges its namespaced entries. A profile
+  **move** transfer first carries the moved hosts' and identities'
+  `host:{id}` / `identity:{id}` secrets into the destination
   profile's store under the new ids (`apply_transfer_plan_with_secrets`), then
   deletes them from the source (`TransferResult::purge_source_secrets`). A row
   whose secret could not be carried is not deleted from the source at all, so

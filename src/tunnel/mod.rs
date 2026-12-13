@@ -21,6 +21,20 @@ pub use spawn::{
     write_tunnel_pid, TunnelRuntimeState,
 };
 
+/// The tunnel host `host_id` and its effective connection. A failed
+/// resolution is an error, never the stored row: that row may lack an
+/// inherited jump, and the tunnel would then go direct.
+pub fn resolve_tunnel_host(
+    store: &crate::store::LauncherStore,
+    host_id: i64,
+) -> Result<(ManagedHost, ResolvedConnection)> {
+    let host = store
+        .get_host(host_id)?
+        .ok_or_else(|| anyhow::anyhow!("No host associated with tunnel"))?;
+    let resolved = store.resolve_connection(&host)?;
+    Ok((host, resolved))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconnectEvent {
     Attempt {
@@ -120,6 +134,8 @@ fn read_stderr_lines(r: impl std::io::BufRead, buf: &Mutex<String>) {
 
 struct TunnelProcess {
     child: Child,
+    /// The definition the child was started with.
+    tunnel: Tunnel,
     started_at: Instant,
     status: TunnelStatus,
     /// True until the child survives [`TunnelReconnectConfig::stable_secs`].
@@ -134,6 +150,8 @@ pub struct TunnelManager {
     user_stopped: HashSet<i64>,
     /// Last error for tunnels without keep-alive (no live process entry).
     terminal_errors: HashMap<i64, String>,
+    /// The profile's selected ssh config, where a jump hop's name resolves.
+    ssh_config: std::path::PathBuf,
 }
 
 impl Default for TunnelManager {
@@ -149,7 +167,14 @@ impl TunnelManager {
             reconnect: HashMap::new(),
             user_stopped: HashSet::new(),
             terminal_errors: HashMap::new(),
+            ssh_config: crate::ssh::expand_tilde("~/.ssh/config"),
         }
+    }
+
+    /// Tunnels started from now on read `ssh_config` (the profile's selected
+    /// one) instead of ssh's default.
+    pub fn set_ssh_config(&mut self, ssh_config: std::path::PathBuf) {
+        self.ssh_config = ssh_config;
     }
 
     pub fn start(
@@ -164,8 +189,13 @@ impl TunnelManager {
             self.stop_process(tunnel.id)?;
         }
 
-        let mut args =
-            build_tunnel_argv(tunnel, host, resolved, secret.is_some() || !hops.is_empty())?;
+        let mut args = build_tunnel_argv(
+            tunnel,
+            host,
+            resolved,
+            secret.is_some() || !hops.is_empty(),
+            &self.ssh_config,
+        )?;
         let staged = stage_tunnel_askpass(&mut args, secret, hops)?;
 
         let mut cmd = Command::new(&args[0]);
@@ -192,6 +222,7 @@ impl TunnelManager {
             tunnel.id,
             TunnelProcess {
                 child,
+                tunnel: tunnel.clone(),
                 started_at: Instant::now(),
                 status: TunnelStatus::Up,
                 proving: true,
@@ -423,7 +454,7 @@ impl TunnelManager {
         &mut self,
         tunnels: &[Tunnel],
         cfg: &TunnelReconnectConfig,
-        resolve_host: impl Fn(i64) -> Option<(ManagedHost, ResolvedConnection)>,
+        resolve_host: impl Fn(i64) -> Result<(ManagedHost, ResolvedConnection)>,
         resolve_secret: impl Fn(
             &ManagedHost,
             &ResolvedConnection,
@@ -468,21 +499,20 @@ impl TunnelManager {
                 events.push(ReconnectEvent::Attempt { tunnel_id, attempt });
             }
 
-            let hosted = tunnel.host_id.and_then(&resolve_host);
-            let (secret, hops) = hosted
-                .as_ref()
-                .map(|(host, resolved)| resolve_secret(host, resolved))
-                .unwrap_or_default();
-            let Some((host, resolved)) = hosted.as_ref() else {
-                events.extend(self.record_tunnel_failure(
-                    tunnel_id,
-                    "No host associated with tunnel",
-                    cfg,
-                    Duration::ZERO,
-                ));
-                continue;
+            let hosted = match tunnel.host_id {
+                Some(id) => resolve_host(id),
+                None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
-            match self.start(tunnel, host, resolved, secret.as_ref(), &hops) {
+            let (host, resolved) = match hosted {
+                Ok(hosted) => hosted,
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    events.extend(self.record_tunnel_failure(tunnel_id, &err, cfg, Duration::ZERO));
+                    continue;
+                }
+            };
+            let (secret, hops) = resolve_secret(&host, &resolved);
+            match self.start(tunnel, &host, &resolved, secret.as_ref(), &hops) {
                 Ok(()) => {}
                 Err(e) => {
                     let err = format!("{e:#}");
@@ -550,6 +580,24 @@ impl TunnelManager {
 
     pub fn has_child(&self, tunnel_id: i64) -> bool {
         self.processes.contains_key(&tunnel_id)
+    }
+
+    /// Whether our child for `tunnel` forwards something other than `tunnel`
+    /// now says (host, type, ports, remote host): an edit made elsewhere. A
+    /// label or keep-alive change needs no new child.
+    pub fn forwards_stale(&self, tunnel: &Tunnel) -> bool {
+        let forward = |t: &Tunnel| {
+            (
+                t.host_id,
+                t.tunnel_type,
+                t.local_port,
+                t.remote_host.clone(),
+                t.remote_port,
+            )
+        };
+        self.processes
+            .get(&tunnel.id)
+            .is_some_and(|p| forward(&p.tunnel) != forward(tunnel))
     }
 
     pub fn is_running(&self, tunnel_id: i64) -> bool {
@@ -649,6 +697,18 @@ mod tests {
             1,
             TunnelProcess {
                 child,
+                tunnel: Tunnel {
+                    id: 1,
+                    host_id: None,
+                    tunnel_type: crate::store::TunnelType::Local,
+                    local_port: 18089,
+                    remote_host: "localhost".into(),
+                    remote_port: 80,
+                    label: None,
+                    auto_connect: true,
+                    created_at: 0,
+                    updated_at: 0,
+                },
                 started_at: Instant::now(),
                 status: TunnelStatus::Up,
                 proving: true,

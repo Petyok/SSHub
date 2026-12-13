@@ -16,13 +16,15 @@ pub trait HostResolver: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct SshConfigResolver {
     config_path: PathBuf,
+    /// Where a relative `Include` path resolves. OpenSSH reads every user
+    /// config (`-F` included) with relative includes under `~/.ssh`, whatever
+    /// directory the including file sits in.
+    include_base: PathBuf,
 }
 
 impl Default for SshConfigResolver {
     fn default() -> Self {
-        Self {
-            config_path: ssh_config_path().unwrap_or_else(|_| expand_tilde("~/.ssh/config")),
-        }
+        Self::with_config_path(ssh_config_path().unwrap_or_else(|_| expand_tilde("~/.ssh/config")))
     }
 }
 
@@ -34,7 +36,15 @@ impl SshConfigResolver {
     pub fn with_config_path(path: impl Into<PathBuf>) -> Self {
         Self {
             config_path: path.into(),
+            include_base: expand_tilde("~/.ssh"),
         }
+    }
+
+    /// Tests stand in a temp dir for `~/.ssh`.
+    #[cfg(test)]
+    fn with_include_base(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.include_base = dir.into();
+        self
     }
 
     pub fn config_path(&self) -> &Path {
@@ -48,7 +58,7 @@ impl HostResolver for SshConfigResolver {
             return Ok(Vec::new());
         }
         let mut hosts = Vec::new();
-        collect_host_aliases(&self.config_path, &mut hosts, 0);
+        collect_host_aliases(&self.config_path, &self.include_base, &mut hosts, 0);
         Ok(hosts)
     }
 
@@ -91,13 +101,23 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 /// Resolve SSH config path from `SSHUB_SSH_CONFIG` (or `SSH_LAUNCHER_SSH_CONFIG`) or `~/.ssh/config`.
 pub fn ssh_config_path() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SSHUB_SSH_CONFIG") {
-        return Ok(PathBuf::from(path));
-    }
-    if let Ok(path) = std::env::var("SSH_LAUNCHER_SSH_CONFIG") {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(expand_tilde("~/.ssh/config"))
+    Ok(ssh_config_env_override().unwrap_or_else(|| expand_tilde("~/.ssh/config")))
+}
+
+/// The config `SSHUB_SSH_CONFIG` (or `SSH_LAUNCHER_SSH_CONFIG`) names, if
+/// set and not blank.
+pub fn ssh_config_env_override() -> Option<PathBuf> {
+    config_override(|key| std::env::var_os(key))
+}
+
+/// Made absolute: the path is handed to processes that outlive this one or
+/// read it from elsewhere (a link to it, a detached tunnel).
+fn config_override(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["SSHUB_SSH_CONFIG", "SSH_LAUNCHER_SSH_CONFIG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|path| !path.to_string_lossy().trim().is_empty())
+        .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()))
 }
 
 /// Split a config line into its keyword and arguments the way OpenSSH does:
@@ -119,24 +139,31 @@ fn split_keyword(line: &str) -> (&str, &str) {
 /// Excludes `Host *`, `Host !*`, negated patterns, and wildcard aliases.
 pub fn parse_host_aliases(config: &str) -> Vec<String> {
     let mut hosts = Vec::new();
-    for line in config.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+    for (keyword, args) in config.lines().filter_map(config_line) {
+        if keyword.eq_ignore_ascii_case("host") {
+            hosts.extend(args.iter().filter_map(|a| listable_host_alias(a)));
         }
-        let (keyword, rest) = split_keyword(line);
-        if !keyword.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        hosts.extend(rest.split_whitespace().filter_map(listable_host_alias));
     }
     hosts
 }
 
+/// One config line as OpenSSH reads it: the keyword and its arguments, split
+/// by [`split_config_args`]. `None` for a blank or comment line, and for an
+/// unclosed quote, which ssh refuses.
+fn config_line(raw: &str) -> Option<(&str, Vec<String>)> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (keyword, rest) = split_keyword(line);
+    Some((keyword, split_config_args(rest)?))
+}
+
 /// Collect `Host` aliases from `path`, following `Include` directives (the
-/// plain [`parse_host_aliases`] only sees the top-level file). Bounded recursion
-/// guards against Include cycles.
-fn collect_host_aliases(path: &Path, out: &mut Vec<String>, depth: u8) {
+/// plain [`parse_host_aliases`] only sees the top-level file). A relative
+/// include resolves against `include_base` at every depth, as in OpenSSH.
+/// Bounded recursion guards against Include cycles.
+fn collect_host_aliases(path: &Path, include_base: &Path, out: &mut Vec<String>, depth: u8) {
     const MAX_DEPTH: u8 = 16;
     if depth > MAX_DEPTH {
         return;
@@ -144,35 +171,31 @@ fn collect_host_aliases(path: &Path, out: &mut Vec<String>, depth: u8) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    for raw in content.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (keyword, rest) = split_keyword(line);
+    for (keyword, args) in content.lines().filter_map(config_line) {
         if keyword.eq_ignore_ascii_case("host") {
-            out.extend(rest.split_whitespace().filter_map(listable_host_alias));
+            out.extend(args.iter().filter_map(|a| listable_host_alias(a)));
         } else if keyword.eq_ignore_ascii_case("include") {
-            for token in split_include_args(rest).unwrap_or_default() {
-                for inc in expand_include_token(&token, base_dir) {
-                    collect_host_aliases(&inc, out, depth + 1);
+            for token in args {
+                for inc in expand_include_token(&token, include_base) {
+                    collect_host_aliases(&inc, include_base, out, depth + 1);
                 }
             }
         }
     }
 }
 
-/// Split the arguments of an `Include` line the way OpenSSH's `argv_split`
-/// does: whitespace separates paths, except inside single or double quotes,
-/// which group their contents (`Include "my dir/*.conf"` is one path) and are
+/// Split a config line's arguments the way OpenSSH's `argv_split` does:
+/// whitespace separates words, except inside single or double quotes, which
+/// group their contents (`Include "my dir/*.conf"` is one path) and are
 /// dropped. A quote may open or close in the middle of a word, as in a shell.
 /// A backslash is dropped before a quote or another backslash, and before a
-/// space outside quotes (`my\ dir`); any other backslash is kept.
+/// space outside quotes (`my\ dir`); any other backslash is kept. A `#` that
+/// starts a word outside quotes begins a comment; inside a word or quotes it
+/// is literal (`Include "team#1.conf"`).
 ///
 /// Returns `None` when a quote is never closed: ssh refuses such a line
 /// ("invalid quotes"), so the caller skips it.
-fn split_include_args(args: &str) -> Option<Vec<String>> {
+fn split_config_args(args: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut in_word = false;
@@ -199,6 +222,7 @@ fn split_include_args(args: &str) -> Option<Vec<String>> {
                     in_word = false;
                 }
             }
+            None if c == '#' && !in_word => break,
             None => {
                 current.push(c);
                 in_word = true;
@@ -293,19 +317,15 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     dp[p.len()][t.len()]
 }
 
-/// Normalize one `Host` line token into a listable alias.
-///
-/// Strips the optional surrounding double quotes OpenSSH accepts (`Host "web"`
-/// resolves as `web`, so listing it verbatim would hand `ssh -G` an alias it
-/// rejects), then drops patterns that aren't a concrete host: wildcards and
-/// negations. A quoted pattern containing whitespace needs no handling —
-/// OpenSSH itself rejects such a host as having invalid characters.
-fn listable_host_alias(token: &str) -> Option<String> {
-    let alias = token
-        .strip_prefix('"')
-        .and_then(|a| a.strip_suffix('"'))
-        .unwrap_or(token);
-    if alias.is_empty() || alias.starts_with('!') || alias.contains('*') || alias.contains('?') {
+/// One unquoted `Host` argument as a listable alias: patterns that aren't a
+/// concrete host (wildcards, negations) are dropped, and so is a quoted name
+/// with whitespace, which OpenSSH rejects as having invalid characters.
+fn listable_host_alias(alias: &str) -> Option<String> {
+    if alias.is_empty()
+        || alias.starts_with('!')
+        || alias.contains(['*', '?'])
+        || alias.contains(char::is_whitespace)
+    {
         return None;
     }
     Some(alias.to_string())
@@ -414,7 +434,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolver = SshConfigResolver::with_config_path(top);
+        let resolver = SshConfigResolver::with_config_path(top).with_include_base(dir.path());
         let mut hosts = resolver.list_hosts().unwrap();
         hosts.sort();
         assert_eq!(hosts, vec!["direct", "extra", "work"]);
@@ -443,7 +463,7 @@ mod tests {
         let top = dir.path().join("config");
         fs::write(&top, "Include conf.d/*/hosts.conf\n").unwrap();
 
-        let resolver = SshConfigResolver::with_config_path(top);
+        let resolver = SshConfigResolver::with_config_path(top).with_include_base(dir.path());
         assert_eq!(
             resolver.list_hosts().unwrap(),
             vec!["alpha-box", "beta-box"]
@@ -458,7 +478,7 @@ mod tests {
         fs::write(dir.path().join("extra.conf"), "Host extra\n").unwrap();
         fs::write(dir.path().join("more.conf"), "Host more\n").unwrap();
 
-        let resolver = SshConfigResolver::with_config_path(top);
+        let resolver = SshConfigResolver::with_config_path(top).with_include_base(dir.path());
         assert_eq!(resolver.list_hosts().unwrap(), vec!["top", "extra", "more"]);
     }
 
@@ -477,6 +497,7 @@ mod tests {
         )
         .unwrap();
         let hosts = SshConfigResolver::with_config_path(&top)
+            .with_include_base(dir.path())
             .list_hosts()
             .unwrap();
         assert_eq!(
@@ -493,14 +514,15 @@ mod tests {
         let top = dir.path().join("config");
         fs::write(&top, "Include a.conf \"b.conf\nInclude b.conf\n").unwrap();
         let hosts = SshConfigResolver::with_config_path(&top)
+            .with_include_base(dir.path())
             .list_hosts()
             .unwrap();
         assert_eq!(hosts, ["from-b"]);
     }
 
     #[test]
-    fn split_include_args_follows_quoting() {
-        let args = |a: &str| split_include_args(a).unwrap();
+    fn split_config_args_follows_quoting() {
+        let args = |a: &str| split_config_args(a).unwrap();
         assert_eq!(args("a b"), ["a", "b"]);
         assert_eq!(args("\"a b\" c"), ["a b", "c"]);
         assert_eq!(args("'a b'"), ["a b"]);
@@ -518,10 +540,55 @@ mod tests {
         assert_eq!(args(r"x\"), [r"x\"]);
         assert_eq!(args("   "), Vec::<String>::new());
         // An unclosed quote makes ssh reject the line.
-        assert_eq!(split_include_args("a \"b"), None);
-        assert_eq!(split_include_args("'a b"), None);
-        assert_eq!(split_include_args(r#""a\""#), None);
-        assert_eq!(split_include_args(r"'a\'"), None);
+        assert_eq!(split_config_args("a \"b"), None);
+        assert_eq!(split_config_args("'a b"), None);
+        assert_eq!(split_config_args(r#""a\""#), None);
+        assert_eq!(split_config_args(r"'a\'"), None);
+        // `#` starts a comment only at the start of an unquoted word.
+        assert_eq!(args("a # b \"c"), ["a"]);
+        assert_eq!(args("a#b \"c#d\" '#e'"), ["a#b", "c#d", "#e"]);
+        assert_eq!(args("a \"b\"#c"), ["a", "b#c"]);
+    }
+
+    #[test]
+    fn a_relative_include_resolves_under_the_ssh_dir_at_any_depth() {
+        // OpenSSH resolves a relative Include against `~/.ssh`, also inside
+        // an included file in a subdirectory.
+        let dir = tempfile::tempdir().unwrap();
+        let inc = dir.path().join("config.d");
+        fs::create_dir(&inc).unwrap();
+        fs::write(inc.join("team.conf"), "Include shared.conf\n").unwrap();
+        fs::write(dir.path().join("shared.conf"), "Host shared\n").unwrap();
+        fs::write(inc.join("shared.conf"), "Host wrong-dir\n").unwrap();
+        let top = dir.path().join("config");
+        fs::write(&top, "Include config.d/team.conf\n").unwrap();
+        let resolver = SshConfigResolver::with_config_path(&top).with_include_base(dir.path());
+        assert_eq!(resolver.list_hosts().unwrap(), vec!["shared"]);
+
+        // A config outside the ssh dir still resolves includes under it.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let top = elsewhere.path().join("config");
+        fs::write(&top, "Include shared.conf\n").unwrap();
+        let resolver = SshConfigResolver::with_config_path(&top).with_include_base(dir.path());
+        assert_eq!(resolver.list_hosts().unwrap(), vec!["shared"]);
+    }
+
+    #[test]
+    fn a_quoted_include_with_a_hash_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("team#1.conf"), "Host team-one\n").unwrap();
+        fs::write(dir.path().join("team#2.conf"), "Host team-two\n").unwrap();
+        let top = dir.path().join("config");
+        fs::write(
+            &top,
+            "Include \"team#1.conf\" # comment\nInclude team#2.conf\nHost dev-lab # comment\n",
+        )
+        .unwrap();
+        let resolver = SshConfigResolver::with_config_path(&top).with_include_base(dir.path());
+        assert_eq!(
+            resolver.list_hosts().unwrap(),
+            vec!["team-one", "team-two", "dev-lab"]
+        );
     }
 
     #[test]
@@ -535,7 +602,7 @@ mod tests {
 
         let top = dir.path().join("config");
         fs::write(&top, "Include config.d/*\n").unwrap();
-        let resolver = SshConfigResolver::with_config_path(&top);
+        let resolver = SshConfigResolver::with_config_path(&top).with_include_base(dir.path());
         assert_eq!(resolver.list_hosts().unwrap(), vec!["real"]);
 
         fs::write(&top, "Include config.d/.*.conf\n").unwrap();
@@ -807,6 +874,38 @@ remotecommand tmux attach
         );
     }
 
+    /// A `#` inside a quoted or a word's Include path checked against real
+    /// `ssh -G`.
+    #[test]
+    fn hash_in_include_path_round_trip_through_real_ssh() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(
+            d.join("team#1.conf"),
+            "Host team-one\n    HostName 192.0.2.71\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("team#2.conf"),
+            "Host team-two\n    HostName 192.0.2.72\n",
+        )
+        .unwrap();
+        let top = d.join("config");
+        let cfg = format!(
+            "Include \"{0}/team#1.conf\" # comment\nInclude {0}/team#2.conf\n",
+            d.display()
+        );
+        fs::write(&top, cfg).unwrap();
+        assert_aliases_resolve_via_ssh(
+            &top,
+            &[("team-one", "192.0.2.71"), ("team-two", "192.0.2.72")],
+        );
+    }
+
     /// Include globs checked against real `ssh -G`: a glob in a directory
     /// component is followed, and `*` skips dotfiles and dot-directories.
     #[test]
@@ -858,9 +957,23 @@ remotecommand tmux attach
     }
 
     #[test]
-    fn ssh_config_path_honors_env_override() {
+    fn ssh_config_override_is_taken_from_the_env_and_made_absolute() {
         let path = fixture("tests/fixtures/ssh_config");
-        std::env::set_var("SSH_LAUNCHER_SSH_CONFIG", &path);
-        assert_eq!(ssh_config_path().unwrap(), path);
+        // A fake environment: the real one is shared by every test thread.
+        let env = |vars: Vec<(&'static str, std::ffi::OsString)>| {
+            move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            config_override(env(vec![
+                ("SSHUB_SSH_CONFIG", " ".into()),
+                ("SSH_LAUNCHER_SSH_CONFIG", path.clone().into()),
+            ])),
+            Some(path)
+        );
+        assert_eq!(
+            config_override(env(vec![("SSHUB_SSH_CONFIG", "rel d/ssh_config".into())])),
+            Some(std::env::current_dir().unwrap().join("rel d/ssh_config"))
+        );
+        assert_eq!(config_override(env(Vec::new())), None);
     }
 }

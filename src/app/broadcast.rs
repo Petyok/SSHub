@@ -324,6 +324,7 @@ impl App {
 
         let pw_store = self.password_store.as_ref();
         let launcher = &self.store;
+        let ssh_config = self.ssh_config_path();
         // Hosts whose ProxyJump cannot be resolved are left out: running ssh
         // without the jump would reach them directly, which nobody asked for.
         let mut refused: Vec<String> = Vec::new();
@@ -362,6 +363,7 @@ impl App {
                     &self.hosts,
                     pw_store,
                     effective.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+                    jump_is_expanded(entry),
                 );
                 Some(BroadcastCandidate {
                     host_id,
@@ -371,9 +373,9 @@ impl App {
                         (Some(m), Some(r)) => {
                             let mut r = r.clone();
                             r.transport = crate::session_transport::SessionTransport::Ssh;
-                            resolved_session_argv(m, &r)
+                            resolved_session_argv(m, &r, &ssh_config)
                         }
-                        _ => ssh_argv_for_entry(entry),
+                        _ => ssh_argv_for_entry(entry, &ssh_config),
                     },
                     secret,
                     hops,

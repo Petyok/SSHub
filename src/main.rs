@@ -121,6 +121,7 @@ fn run_db_purge(startup: &StartupOptions, confirmed: bool) -> Result<()> {
         eprintln!("This permanently deletes your SSHub database:");
         eprintln!("  - all managed hosts, groups, identities, and tunnels");
         eprintln!("  - the entire audit log");
+        eprintln!("  - the stored passwords and passphrases of those hosts and identities");
         eprintln!("It does NOT touch ~/.ssh/config or the hosts imported from it.");
         eprintln!();
         eprintln!("If you really mean it, re-run:");
@@ -130,19 +131,26 @@ fn run_db_purge(startup: &StartupOptions, confirmed: bool) -> Result<()> {
     }
 
     let paths = resolve_cli_profile(startup)?;
-    let removed = sshub::purge_profile_database(&paths)?;
-    if removed.is_empty() {
+    let report = sshub::purge_profile_database(&paths)?;
+    for warning in &report.warnings {
+        eprintln!("sshub: warning: {warning}");
+    }
+    if report.removed.is_empty() {
         println!(
             "Nothing to purge - no database found for profile '{}'.",
             paths.name
         );
     } else {
         println!("profile: {}", paths.name);
-        for path in &removed {
+        for path in &report.removed {
             println!("removed {}", path.display());
         }
         println!("Database purged. A fresh one is created on the next launch.");
-        println!("(Passwords in the OS keyring are left untouched.)");
+        if report.secrets_deleted > 0 {
+            println!(
+                "(Stored passwords and passphrases of its hosts and identities were deleted.)"
+            );
+        }
     }
     Ok(())
 }

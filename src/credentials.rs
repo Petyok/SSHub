@@ -59,19 +59,54 @@ impl StoreLocator {
     }
 }
 
+/// A profile's credential store and what opening it found.
+pub struct OpenedStore {
+    pub store: Box<dyn PasswordStore>,
+    /// False when the OS keyring was unusable and `credentials.json` serves.
+    pub keyring: bool,
+    /// Why moving `credentials.json` into the keyring did not fully succeed.
+    pub migration_error: Option<anyhow::Error>,
+}
+
 /// The credential store of one profile: the OS keyring when usable, else the
 /// profile's `credentials.json`, always under the profile's key prefix.
-pub fn open_for_profile(paths: &crate::profile::ProfilePaths) -> Box<dyn PasswordStore> {
+/// Reports instead of printing, for callers that own the screen.
+pub fn open_profile_store(paths: &crate::profile::ProfilePaths) -> OpenedStore {
     let prefix = paths.credential_prefix();
     if check_keyring_available() {
-        let _ = migrate_fallback_to_keyring(&paths.credentials_file());
-        Box::new(NamespacedPasswordStore::new(Box::new(OsKeyring), prefix))
+        OpenedStore {
+            migration_error: migrate_fallback_to_keyring(&paths.credentials_file()).err(),
+            store: Box::new(NamespacedPasswordStore::new(Box::new(OsKeyring), prefix)),
+            keyring: true,
+        }
     } else {
-        Box::new(NamespacedPasswordStore::new(
-            Box::new(FilePasswordStore::new(paths.credentials_file())),
-            prefix,
-        ))
+        OpenedStore {
+            store: Box::new(fallback_store(paths)),
+            keyring: false,
+            migration_error: None,
+        }
     }
+}
+
+/// The profile's `credentials.json`, under the profile's key prefix.
+pub fn fallback_store(paths: &crate::profile::ProfilePaths) -> NamespacedPasswordStore {
+    NamespacedPasswordStore::new(
+        Box::new(FilePasswordStore::new(paths.credentials_file())),
+        paths.credential_prefix(),
+    )
+}
+
+/// [`open_profile_store`] for command-line callers: a failed migration is
+/// printed to stderr.
+pub fn open_for_profile(paths: &crate::profile::ProfilePaths) -> Box<dyn PasswordStore> {
+    warn_migration(open_profile_store(paths), &mut std::io::stderr())
+}
+
+fn warn_migration(opened: OpenedStore, err: &mut dyn std::io::Write) -> Box<dyn PasswordStore> {
+    if let Some(e) = opened.migration_error {
+        let _ = writeln!(err, "sshub: warning: {e:#}");
+    }
+    opened.store
 }
 
 /// Which credential-store entry holds a secret: a stored key (`host:3`,
@@ -202,26 +237,41 @@ fn store_available(store: &dyn PasswordStore) -> bool {
 }
 
 pub fn migrate_fallback_to_keyring(path: &std::path::Path) -> Result<()> {
+    migrate_fallback_into(path, &OsKeyring)
+}
+
+/// Move every entry of the fallback file at `path` into `target`. Runs under
+/// the file's writer lock, so a concurrent fallback write is neither lost to
+/// the final removal nor raced. Entries that failed stay in the file alone:
+/// keeping the migrated ones would replay their old values over later
+/// changes on the next start.
+fn migrate_fallback_into(path: &std::path::Path, target: &dyn PasswordStore) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-
-    let content = fs::read_to_string(path)?;
-    let map: HashMap<String, String> = serde_json::from_str(&content)?;
-
-    let keyring_store = OsKeyring;
-    let mut failed = false;
-    for (key, password) in &map {
-        if let Err(e) = keyring_store.set(key, password) {
-            eprintln!("Failed to migrate key {key} to keyring: {e}");
-            failed = true;
-        }
+    let file = FilePasswordStore::new(path.to_path_buf());
+    let _lock = file.lock()?;
+    // A concurrent start may have migrated (and removed) it while we waited.
+    if !path.exists() {
+        return Ok(());
     }
-
-    if !failed {
-        let _ = fs::remove_file(path);
+    let mut map = file.read_map()?;
+    let total = map.len();
+    map.retain(|key, password| target.set(key, password).is_err());
+    if map.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
     }
-    Ok(())
+    if map.len() < total {
+        file.write_map(&map)?;
+    }
+    anyhow::bail!(
+        "{} of {total} stored secrets could not move to the OS keyring; they stay in {}",
+        map.len(),
+        path.display()
+    )
 }
 
 pub struct OsKeyring;
@@ -405,6 +455,37 @@ impl PasswordStore for NoopPasswordStore {
     }
 }
 
+/// Replace the secret under `key` (`None` removes it), then run `commit`, the
+/// database write that records the change. A failed commit puts the previous
+/// secret back, so a rejected edit never leaves its row with another secret.
+/// An unreadable previous secret does not block the change (that is how a
+/// user replaces it); only the restore is then impossible, and said so.
+pub fn change_secret_then<T>(
+    store: &dyn PasswordStore,
+    key: &str,
+    secret: Option<&str>,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let previous = store.get(key);
+    match secret {
+        Some(secret) => store.set(key, secret)?,
+        None => store.delete(key)?,
+    }
+    commit().map_err(|e| {
+        let restored = match &previous {
+            Ok(Some(previous)) => store.set(key, previous),
+            Ok(None) => store.delete(key),
+            Err(read) => Err(anyhow::anyhow!("the previous secret was unreadable: {read:#}")),
+        };
+        match restored {
+            Ok(()) => e,
+            Err(restore) => e.context(format!(
+                "the stored secret {key} no longer matches its row; restoring it failed: {restore:#}"
+            )),
+        }
+    })
+}
+
 pub fn identity_key(id: i64) -> String {
     format!("identity:{id}")
 }
@@ -463,6 +544,112 @@ mod tests {
             self.map.lock().unwrap().remove(key);
             Ok(())
         }
+    }
+
+    /// Refuses one key, like a keyring that rejects a single write.
+    #[derive(Default)]
+    struct RejectingStore {
+        inner: WorkingStore,
+        reject: &'static str,
+    }
+
+    impl PasswordStore for RejectingStore {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, password: &str) -> Result<()> {
+            anyhow::ensure!(key != self.reject, "rejected");
+            self.inner.set(key, password)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn partial_migration_keeps_only_the_failed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let fallback = FilePasswordStore::new(path.clone());
+        fallback.set("host:1", "old").unwrap();
+        fallback.set("host:2", "stuck").unwrap();
+        let keyring = RejectingStore {
+            reject: "host:2",
+            ..Default::default()
+        };
+
+        assert!(migrate_fallback_into(&path, &keyring).is_err());
+        keyring.set("host:1", "changed").unwrap();
+        assert!(migrate_fallback_into(&path, &keyring).is_err());
+
+        assert_eq!(keyring.get("host:1").unwrap().as_deref(), Some("changed"));
+        assert_eq!(fallback.get("host:1").unwrap(), None);
+        assert_eq!(fallback.get("host:2").unwrap().as_deref(), Some("stuck"));
+    }
+
+    /// An entry that cannot be read must still be replaceable.
+    #[test]
+    fn an_unreadable_secret_can_still_be_replaced() {
+        struct Unreadable(WorkingStore);
+        impl PasswordStore for Unreadable {
+            fn get(&self, _key: &str) -> Result<Option<String>> {
+                anyhow::bail!("not utf-8")
+            }
+            fn set(&self, key: &str, password: &str) -> Result<()> {
+                self.0.set(key, password)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.0.delete(key)
+            }
+        }
+        let store = Unreadable(WorkingStore::default());
+        change_secret_then(&store, "host:1", Some("new"), || Ok(())).unwrap();
+        assert_eq!(store.0.get("host:1").unwrap().as_deref(), Some("new"));
+    }
+
+    /// Two starts migrate at once: the one that waited finds the file gone and
+    /// has nothing to report.
+    #[test]
+    fn a_migration_that_lost_the_race_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let writer = FilePasswordStore::new(path.clone());
+        writer.set("host:1", "pw").unwrap();
+        let keyring = std::sync::Arc::new(WorkingStore::default());
+
+        let lock = writer.lock().unwrap();
+        let migration = {
+            let (path, keyring) = (path.clone(), keyring.clone());
+            std::thread::spawn(move || migrate_fallback_into(&path, keyring.as_ref()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::remove_file(&path).unwrap();
+        drop(lock);
+        migration.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn migration_waits_for_a_fallback_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let writer = FilePasswordStore::new(path.clone());
+        writer.set("host:1", "early").unwrap();
+        let keyring = std::sync::Arc::new(WorkingStore::default());
+
+        let lock = writer.lock().unwrap();
+        let migration = {
+            let (path, keyring) = (path.clone(), keyring.clone());
+            std::thread::spawn(move || migrate_fallback_into(&path, keyring.as_ref()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut map = writer.read_map().unwrap();
+        map.insert("host:2".into(), "late".into());
+        writer.write_map(&map).unwrap();
+        drop(lock);
+        migration.join().unwrap().unwrap();
+
+        assert_eq!(keyring.get("host:2").unwrap().as_deref(), Some("late"));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -577,5 +764,22 @@ mod tests {
             None
         );
         assert!(NoopPasswordStore.locator().is_none());
+    }
+
+    #[test]
+    fn a_failed_migration_is_reported_on_the_command_line() {
+        let mut err = Vec::new();
+        warn_migration(
+            OpenedStore {
+                store: Box::new(NoopPasswordStore),
+                keyring: true,
+                migration_error: Some(anyhow::anyhow!(
+                    "1 of 2 stored secrets could not move to the OS keyring"
+                )),
+            },
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("could not move to the OS keyring"), "{err:?}");
     }
 }

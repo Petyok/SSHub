@@ -214,11 +214,19 @@ impl App {
             return;
         }
         let secret = self.stored_secret_for_session(idx);
+        // The sidecar dials like the session: an ssh_config alias leaves the
+        // jump to the config, a saved host carries it expanded.
+        let expanded = self
+            .hosts
+            .iter()
+            .find(|h| h.managed_id().is_some() && h.managed_id() == session.meta.host_id)
+            .is_some_and(jump_is_expanded);
         let hops = hop_secrets(
             &self.store,
             &self.hosts,
             &*self.password_store,
             session.meta.proxy_jump.as_deref(),
+            expanded,
         );
         if let Err(e) = self.sessions[idx].start_net_share(
             secret.as_ref(),

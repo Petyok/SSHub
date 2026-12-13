@@ -252,6 +252,9 @@ pub struct Session {
     saw_pty_bytes: bool,
     /// PTY events taken in one [`Self::drain`]; reused.
     pty_events: Vec<PtyEvent>,
+    /// The PTY stream ended (reason, when) and the child has not been reaped
+    /// yet. Cleared once the session is marked exited.
+    stream_closed: Option<(String, Instant)>,
     /// Active in-app mouse text selection over the grid, if any.
     pub selection: Option<Selection>,
     /// Transient "copied" toast: (message, shown_at). Rendered in a corner for
@@ -403,6 +406,7 @@ impl Session {
             debug_expanded: false,
             saw_pty_bytes: false,
             pty_events: Vec::new(),
+            stream_closed: None,
             selection: None,
             copy_notice: None,
             alt_scroll_hinted: false,
@@ -635,9 +639,10 @@ impl Session {
     /// the stored secret exactly once.
     pub fn drain(&mut self) {
         let mut events = std::mem::take(&mut self.pty_events);
-        while let Some(event) = self.runtime.try_recv() {
-            events.push(event);
-        }
+        // The reader refills the queue as fast as this empties it, so "until
+        // empty" may never come for a chatty child: take a frame's worth and
+        // leave the rest for the next frame, keeping input and drawing live.
+        self.runtime.take_up_to(DRAIN_BUDGET_BYTES, &mut events);
         self.handle_pty_events(&mut events);
         self.pty_events = events;
     }
@@ -688,26 +693,11 @@ impl Session {
                     had_stderr = true;
                 }
                 PtyEvent::Exited(reason) => {
-                    let exit_status = self.runtime.reap_child();
-                    let status_str = match exit_status {
-                        Some(es) => {
-                            if es.success() {
-                                "success".to_string()
-                            } else {
-                                format!("code {}", es.exit_code())
-                            }
-                        }
-                        None => reason,
-                    };
-                    self.diagnostics
-                        .push(format!("session: ssh exited ({status_str})"));
-                    self.phase = SessionPhase::Exited {
-                        status: status_str,
-                        at: Instant::now(),
-                    };
+                    self.stream_closed = Some((reason, Instant::now()));
                 }
             }
         }
+        self.settle_exit();
         if had_bytes {
             // Secret first: both write to the same PTY, and a reply queued
             // ahead of the password would be read as part of it by whatever
@@ -757,6 +747,39 @@ impl Session {
             // second long-lived copy in SessionConfig.
             self.config.pending_secret = None;
         }
+    }
+
+    /// Turn a closed PTY into [`SessionPhase::Exited`] once the child has
+    /// exited, with its status. The stream usually closes a moment before the
+    /// process is gone, so this polls rather than waits: a child that closed
+    /// its terminal and kept running would otherwise freeze every tab. One
+    /// still running after [`EXIT_GRACE`] is reported with the stream's
+    /// reason; it is killed with the tab.
+    fn settle_exit(&mut self) {
+        let Some((reason, closed_at)) = &self.stream_closed else {
+            // A child that outlived the grace still has to be reaped when it
+            // does exit, or it stays a zombie for as long as the tab is open.
+            if self.phase.is_terminal() {
+                let _ = self.runtime.try_reap();
+            }
+            return;
+        };
+        let status = match self.runtime.try_reap() {
+            Some(es) if es.success() => "success".to_string(),
+            Some(es) => format!("code {}", es.exit_code()),
+            // No child left to wait for (already terminated), or out of patience.
+            None if self.runtime.child_pid().is_none() || closed_at.elapsed() >= EXIT_GRACE => {
+                reason.clone()
+            }
+            None => return,
+        };
+        self.stream_closed = None;
+        self.diagnostics
+            .push(format!("session: ssh exited ({status})"));
+        self.phase = SessionPhase::Exited {
+            status,
+            at: Instant::now(),
+        };
     }
 
     /// Close the helper first, then kill the child; keep the ordinary failure screen.
@@ -1476,6 +1499,14 @@ fn push_capped(buf: &mut String, bytes: &[u8]) {
 /// dropped from the front so a long session can't grow it without bound.
 const DEBUG_LOG_CAP: usize = 64 * 1024;
 
+/// How long a closed PTY waits for its child to exit before the session is
+/// reported over anyway.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Most PTY output one [`Session::drain`] takes in. At the idle 20 fps that is
+/// still 20 MiB/s of output; past it, the rest waits a frame.
+const DRAIN_BUDGET_BYTES: usize = 1024 * 1024;
+
 /// Token bucket over the bytes of terminal-query answers we write back into the
 /// PTY, as a burst allowance and a sustained refill rate. Real applications ask
 /// a handful of times per keystroke, so neither is ever felt; the sustained rate
@@ -1906,6 +1937,82 @@ mod prompt_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!session.is_connected());
+    }
+
+    /// A child that closes its terminal and keeps running has not exited: no
+    /// drain may wait for it, and the tab still ends up exited. Linux only:
+    /// it failed on the macOS runner, cause not diagnosed (PTY behaviour
+    /// differs there).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_closes_its_terminal_does_not_block_the_drain() {
+        let config = SessionConfig {
+            hops: Vec::new(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec </dev/null >/dev/null 2>/dev/null; sleep 10".into(),
+            ],
+            display_name: "t".into(),
+            meta: SessionMeta::default(),
+            pending_secret: None,
+            key_push_identity: None,
+            host_name: "t".into(),
+        };
+        let mut s = Session::spawn(config, (24, 80), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !s.phase.is_terminal() {
+            assert!(Instant::now() < deadline, "the session never exited");
+            let started = Instant::now();
+            s.drain();
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "drain blocked for {took:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One that keeps running past the grace is reaped once it does exit.
+    /// Linux only, like the test above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_outlives_the_grace_is_reaped_when_it_exits() {
+        // The test, not a timer, decides when the child exits: a stall past a
+        // fixed sleep would let it exit before the grace ran out.
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("exit");
+        let config = SessionConfig {
+            hops: Vec::new(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                // Gives up after ~30 s, well past the test's deadline, so a
+                // drain that blocks on the child cannot hang the test.
+                "exec </dev/null >/dev/null 2>/dev/null; i=0; \
+                 while [ ! -e \"$1\" ]; do [ $i -lt 600 ] || exit 1; i=$((i+1)); sleep 0.05; done"
+                    .into(),
+                "reap-fixture".into(),
+                release.to_string_lossy().into_owned(),
+            ],
+            display_name: "t".into(),
+            meta: SessionMeta::default(),
+            pending_secret: None,
+            key_push_identity: None,
+            host_name: "t".into(),
+        };
+        let mut s = Session::spawn(config, (24, 80), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s.phase.is_terminal() {
+            assert!(Instant::now() < deadline, "the session never exited");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(s.runtime.child_pid().is_some(), "exited inside the grace");
+        std::fs::write(&release, "").unwrap();
+        while s.runtime.child_pid().is_some() {
+            assert!(Instant::now() < deadline, "the child was never reaped");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

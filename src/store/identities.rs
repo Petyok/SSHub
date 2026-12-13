@@ -31,14 +31,7 @@ impl LauncherStore {
     }
 
     pub fn get_identity(&self, id: i64) -> Result<Option<Identity>> {
-        self.with_conn(|conn| {
-            conn.prepare(
-                "SELECT id, name, username, private_key, certificate, has_password FROM identities WHERE id = ?1",
-            )?
-            .query_row(params![id], row_to_identity)
-            .optional()
-            .map_err(Into::into)
-        })
+        self.with_conn(|conn| get_identity_on(conn, id))
     }
 
     pub fn get_identity_by_name(&self, name: &str) -> Result<Option<Identity>> {
@@ -192,6 +185,16 @@ pub(super) fn count_hosts_using_identity_on(conn: &rusqlite::Connection, id: i64
 pub(super) fn delete_identity_on(conn: &rusqlite::Connection, id: i64) -> Result<bool> {
     conn.execute("DELETE FROM identities WHERE id = ?1", params![id])?;
     Ok(conn.changes() > 0)
+}
+
+/// Connection-level [`LauncherStore::get_identity`] (caller holds the transaction).
+pub(super) fn get_identity_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<Identity>> {
+    conn.prepare(
+        "SELECT id, name, username, private_key, certificate, has_password FROM identities WHERE id = ?1",
+    )?
+    .query_row(params![id], row_to_identity)
+    .optional()
+    .map_err(Into::into)
 }
 
 fn row_to_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {

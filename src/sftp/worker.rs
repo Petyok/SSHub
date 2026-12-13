@@ -6,6 +6,8 @@
 //! when an event `send` fails or the command channel closes). All I/O lives
 //! here so the synchronous UI event loop never blocks.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -13,7 +15,7 @@ use std::thread;
 use anyhow::{Context, Result};
 
 use super::model::{QueuedTransfer, Side};
-use super::transport::{SftpTransport, Ssh2Transport};
+use super::transport::{session_lost, SftpTransport, Ssh2Transport};
 use crate::session::PendingSecret;
 use crate::ssh::agent::AgentInfo;
 use crate::ssh::SshHost;
@@ -70,7 +72,11 @@ pub enum SftpEvent {
     /// A remote file operation (remove/mkdir/rename) succeeded; the UI should
     /// refresh its panes.
     OpDone,
-    /// A recoverable error for the last command (listing/transfer/op).
+    /// A `ListDir` failed. Kept apart from `Error` because the usual answer to
+    /// an error is to re-list the panes, which for an unlistable directory
+    /// would only fail again, forever.
+    ListFailed(String),
+    /// A recoverable error for the last transfer or remote op.
     Error(String),
 }
 
@@ -109,7 +115,16 @@ fn worker_loop(
     cmd_rx: &Receiver<SftpCommand>,
     evt_tx: &Sender<SftpEvent>,
 ) {
-    while let Ok(cmd) = cmd_rx.recv() {
+    // Commands that arrived during a run, served after it in arrival order.
+    let mut deferred: VecDeque<SftpCommand> = VecDeque::new();
+    loop {
+        let cmd = match deferred.pop_front() {
+            Some(cmd) => cmd,
+            None => match cmd_rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => return,
+            },
+        };
         match cmd {
             SftpCommand::ListDir(side, path) => {
                 if side != Side::Remote {
@@ -117,7 +132,7 @@ fn worker_loop(
                 }
                 let evt = match transport.list_dir(&path) {
                     Ok(entries) => SftpEvent::DirListing(side, path, entries),
-                    Err(e) => SftpEvent::Error(format!("{e:#}")),
+                    Err(e) => SftpEvent::ListFailed(format!("{e:#}")),
                 };
                 if evt_tx.send(evt).is_err() {
                     return;
@@ -130,7 +145,20 @@ fn worker_loop(
                 }
             }
             SftpCommand::RunQueue(queue) => {
-                if run_queue(transport, cmd_rx, evt_tx, queue).is_err() {
+                // A Cancel deferred behind this run (before the next one) was
+                // sent to stop it: it never starts.
+                let cancel = deferred
+                    .iter()
+                    .take_while(|c| !matches!(c, SftpCommand::RunQueue(_)))
+                    .position(|c| matches!(c, SftpCommand::Cancel));
+                if let Some(i) = cancel {
+                    deferred.remove(i);
+                    if evt_tx.send(SftpEvent::QueueDone).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if run_queue(transport, cmd_rx, evt_tx, queue, &mut deferred).is_err() {
                     return;
                 }
             }
@@ -179,32 +207,59 @@ fn worker_loop(
     }
 }
 
-/// Run every transfer in `queue`, emitting throttled progress. Checks for a
-/// `Cancel` command between transfers. Returns `Err(())` only when an event
-/// can't be delivered (UI gone) so the caller can end the thread.
+/// Stop signal for one queue run. A `Cancel` drained at any level, or an event
+/// the UI is no longer there to receive, stays seen, so every loop (queue, tree
+/// walk, file list, the byte stream itself) stops, not only the one that
+/// noticed.
+struct Stop<'a> {
+    rx: &'a Receiver<SftpCommand>,
+    seen: Cell<bool>,
+    /// Where the other commands drained on the way go, to be served later.
+    deferred: RefCell<&'a mut VecDeque<SftpCommand>>,
+}
+
+impl Stop<'_> {
+    fn check(&self) -> bool {
+        if !self.seen.get() && drain_cancel(self.rx, &mut self.deferred.borrow_mut()) {
+            self.seen.set(true);
+        }
+        self.seen.get()
+    }
+}
+
+/// Run every transfer in `queue`, emitting throttled progress. A `Cancel` is
+/// honoured between transfers and mid-file (the progress callback aborts the
+/// stream). Returns `Err(())` only when an event can't be delivered (UI gone)
+/// so the caller can end the thread; that too aborts the transfer in flight.
 fn run_queue(
     transport: &mut dyn SftpTransport,
     cmd_rx: &Receiver<SftpCommand>,
     evt_tx: &Sender<SftpEvent>,
     queue: Vec<QueuedTransfer>,
+    deferred: &mut VecDeque<SftpCommand>,
 ) -> Result<(), ()> {
     use super::model::Direction;
 
+    let stop = Stop {
+        rx: cmd_rx,
+        seen: Cell::new(false),
+        deferred: RefCell::new(deferred),
+    };
     let total = queue.len();
     for (index, item) in queue.into_iter().enumerate() {
-        // Honour a Cancel queued between transfers.
-        if drain_cancel(cmd_rx) {
+        if stop.check() {
             break;
         }
 
         let mut last_emit: u64 = 0;
-        let mut deliver_err = false;
+        let mut ui_gone = false;
         let result = {
             // Cumulative progress emitter: `transferred`/`size` are totals for
             // this queue item (a whole directory tree, or a single file).
+            // Returns false to abort the transfer.
             let mut emit = |transferred: u64, size: u64| {
-                if deliver_err {
-                    return;
+                if stop.check() {
+                    return false;
                 }
                 let done = transferred >= size && size > 0;
                 if transferred.saturating_sub(last_emit) >= PROGRESS_STEP
@@ -221,40 +276,42 @@ fn run_queue(
                         })
                         .is_err()
                     {
-                        deliver_err = true;
+                        ui_gone = true;
+                        stop.seen.set(true);
+                        return false;
                     }
                 }
+                true
             };
             if item.is_dir {
-                transfer_dir(transport, &item, cmd_rx, &mut emit)
+                transfer_dir(transport, &item, &stop, &mut emit)
             } else {
                 match item.direction {
-                    Direction::Download => transport
-                        .download(&item.src, &item.dst, &mut emit)
-                        .map(|_| false),
-                    Direction::Upload => transport
-                        .upload(&item.src, &item.dst, &mut emit)
-                        .map(|_| false),
+                    Direction::Download => transport.download(&item.src, &item.dst, &mut emit),
+                    Direction::Upload => transport.upload(&item.src, &item.dst, &mut emit),
                 }
             }
         };
-        if deliver_err {
+        if ui_gone {
             return Err(());
         }
+        // A cancelled transfer is neither done nor an error.
+        if stop.seen.get() {
+            break;
+        }
 
-        match result {
-            // `true` = a Cancel landed mid-directory → stop the whole queue.
-            Ok(true) => break,
-            Ok(false) => {
-                if evt_tx.send(SftpEvent::TransferDone(index)).is_err() {
-                    return Err(());
-                }
-            }
-            Err(e) => {
-                if evt_tx.send(SftpEvent::Error(format!("{e:#}"))).is_err() {
-                    return Err(());
-                }
-            }
+        // A lost session fails everything after it; the rest of the queue
+        // stays queued for after a reconnect.
+        let lost = result.as_ref().err().is_some_and(session_lost);
+        let evt = match result {
+            Ok(()) => SftpEvent::TransferDone(index),
+            Err(e) => SftpEvent::Error(format!("{e:#}")),
+        };
+        if evt_tx.send(evt).is_err() {
+            return Err(());
+        }
+        if lost {
+            break;
         }
     }
 
@@ -267,14 +324,13 @@ fn run_queue(
 /// Transfer a whole directory recursively. Plans the file list + total byte
 /// count first (so progress is a real fraction of the tree), then streams each
 /// file, reporting cumulative bytes against the total via `emit`.
-/// Returns `Ok(true)` if a `Cancel` was seen mid-tree (so the caller stops the
-/// queue), `Ok(false)` on normal completion.
+/// Returns early (`Ok`) once `stop` is seen; the caller checks it.
 fn transfer_dir(
     transport: &mut dyn SftpTransport,
     item: &QueuedTransfer,
-    cmd_rx: &Receiver<SftpCommand>,
-    emit: &mut dyn FnMut(u64, u64),
-) -> Result<bool> {
+    stop: &Stop,
+    emit: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<()> {
     use super::model::Direction;
 
     let mut files: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
@@ -282,29 +338,16 @@ fn transfer_dir(
     // Planning walks the whole tree (potentially slow on a deep remote dir), so
     // it polls Cancel too — otherwise an abort wouldn't be honoured until the
     // enumeration finished.
-    let mut cancelled = false;
     match item.direction {
         Direction::Download => plan_download(
-            transport,
-            &item.src,
-            &item.dst,
-            &mut files,
-            &mut total,
-            cmd_rx,
-            &mut cancelled,
+            transport, &item.src, &item.dst, &mut files, &mut total, stop,
         )?,
         Direction::Upload => plan_upload(
-            transport,
-            &item.src,
-            &item.dst,
-            &mut files,
-            &mut total,
-            cmd_rx,
-            &mut cancelled,
+            transport, &item.src, &item.dst, &mut files, &mut total, stop,
         )?,
     }
-    if cancelled {
-        return Ok(true);
+    if stop.seen.get() {
+        return Ok(());
     }
 
     let mut base: u64 = 0;
@@ -314,8 +357,8 @@ fn transfer_dir(
     for (src, dst, size) in files {
         // Honour Cancel between individual files, not just between queue items —
         // a directory tree can be thousands of files / many GB.
-        if drain_cancel(cmd_rx) {
-            return Ok(true);
+        if stop.check() {
+            return Ok(());
         }
         let r = match item.direction {
             Direction::Download => {
@@ -326,6 +369,9 @@ fn transfer_dir(
         // One unreadable file must not abort the rest of the tree — skip it,
         // keep going, and report a summary at the end.
         if let Err(e) = r {
+            if session_lost(&e) {
+                return Err(e);
+            }
             failed += 1;
             if first_err.is_none() {
                 first_err = Some(format!("{e:#}"));
@@ -337,33 +383,28 @@ fn transfer_dir(
     if let Some(first) = first_err {
         anyhow::bail!("{failed} file(s) failed (first: {first})");
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Walk a remote directory tree, creating the mirrored local directories and
 /// collecting `(remote_file, local_file, size)` for every file. `readdir`
-/// yields file names, so child paths are `dir.join(name)`. Sets `*cancelled`
-/// and returns early if a `Cancel` arrives mid-walk.
+/// yields file names, so child paths are `dir.join(name)`. Returns early once
+/// `stop` is seen mid-walk.
 fn plan_download(
     transport: &mut dyn SftpTransport,
     remote_dir: &Path,
     local_dir: &Path,
     out: &mut Vec<(PathBuf, PathBuf, u64)>,
     total: &mut u64,
-    cmd_rx: &Receiver<SftpCommand>,
-    cancelled: &mut bool,
+    stop: &Stop,
 ) -> Result<()> {
-    if *cancelled {
-        return Ok(());
-    }
-    if drain_cancel(cmd_rx) {
-        *cancelled = true;
+    if stop.check() {
         return Ok(());
     }
     std::fs::create_dir_all(local_dir)
         .with_context(|| format!("failed to create {}", local_dir.display()))?;
     for e in transport.list_dir(remote_dir)? {
-        if *cancelled {
+        if stop.seen.get() {
             return Ok(());
         }
         let rpath = remote_dir.join(&e.name);
@@ -379,7 +420,7 @@ fn plan_download(
                 out.push((rpath, lpath, size));
             }
         } else if e.is_dir {
-            plan_download(transport, &rpath, &lpath, out, total, cmd_rx, cancelled)?;
+            plan_download(transport, &rpath, &lpath, out, total, stop)?;
         } else {
             *total += e.size;
             out.push((rpath, lpath, e.size));
@@ -399,14 +440,9 @@ fn plan_upload(
     remote_dir: &Path,
     out: &mut Vec<(PathBuf, PathBuf, u64)>,
     total: &mut u64,
-    cmd_rx: &Receiver<SftpCommand>,
-    cancelled: &mut bool,
+    stop: &Stop,
 ) -> Result<()> {
-    if *cancelled {
-        return Ok(());
-    }
-    if drain_cancel(cmd_rx) {
-        *cancelled = true;
+    if stop.check() {
         return Ok(());
     }
     if let Err(e) = transport.mkdir(remote_dir) {
@@ -420,7 +456,7 @@ fn plan_upload(
     let entries = std::fs::read_dir(local_dir)
         .with_context(|| format!("failed to read {}", local_dir.display()))?;
     for entry in entries {
-        if *cancelled {
+        if stop.seen.get() {
             return Ok(());
         }
         let entry = entry?;
@@ -442,7 +478,7 @@ fn plan_upload(
                 _ => {}
             }
         } else if ftype.is_dir() {
-            plan_upload(transport, &lpath, &rpath, out, total, cmd_rx, cancelled)?;
+            plan_upload(transport, &lpath, &rpath, out, total, stop)?;
         } else {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             *total += size;
@@ -453,13 +489,22 @@ fn plan_upload(
 }
 
 /// Non-blocking check for a pending `Cancel` command. Returns true if one was
-/// seen. Non-cancel commands drained here are dropped (a run is in flight).
-fn drain_cancel(cmd_rx: &Receiver<SftpCommand>) -> bool {
+/// seen. Other commands drained here are kept in `deferred` for after the run:
+/// dropping them would lose a listing, a refresh or the next relay leg.
+/// A Cancel that arrives after a deferred `RunQueue` is meant for that run,
+/// so it is deferred with it.
+fn drain_cancel(cmd_rx: &Receiver<SftpCommand>, deferred: &mut VecDeque<SftpCommand>) -> bool {
     let mut cancelled = false;
     loop {
         match cmd_rx.try_recv() {
-            Ok(SftpCommand::Cancel) => cancelled = true,
-            Ok(_) => {} // ignore other commands mid-run
+            Ok(SftpCommand::Cancel)
+                if !deferred
+                    .iter()
+                    .any(|c| matches!(c, SftpCommand::RunQueue(_))) =>
+            {
+                cancelled = true
+            }
+            Ok(cmd) => deferred.push_back(cmd),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
     }
@@ -482,7 +527,7 @@ mod tests {
 
     use super::*;
     use crate::sftp::model::{Direction, FileEntry};
-    use crate::sftp::transport::SftpTransport;
+    use crate::sftp::transport::{SessionLost, SftpTransport};
 
     /// A record of one download/upload the mock was asked to perform.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +563,13 @@ mod tests {
         fail_on: Option<usize>,
         seen: usize,
         connected: bool,
+        /// Sent once the first transfer has moved its first chunk, to land a
+        /// command in the middle of a file.
+        mid_file: Option<(Sender<SftpCommand>, SftpCommand)>,
+        /// Transfer ordinal (0-based) whose session times out, if any.
+        lost_on: Option<usize>,
+        /// Bytes moved when a transfer was aborted by its progress callback.
+        aborted_at: Option<u64>,
     }
 
     impl MockTransport {
@@ -531,6 +583,9 @@ mod tests {
                 fail_on: None,
                 seen: 0,
                 connected: false,
+                mid_file: None,
+                lost_on: None,
+                aborted_at: None,
             }
         }
 
@@ -559,7 +614,7 @@ mod tests {
             direction: Direction,
             src: &Path,
             dst: &Path,
-            progress: &mut dyn FnMut(u64, u64),
+            progress: &mut dyn FnMut(u64, u64) -> bool,
         ) -> Result<()> {
             let ordinal = self.seen;
             self.seen += 1;
@@ -571,14 +626,24 @@ mod tests {
             if self.fail_on == Some(ordinal) {
                 return Err(anyhow!("boom on transfer {ordinal}"));
             }
+            if self.lost_on == Some(ordinal) {
+                return Err(anyhow!("stalled").context(SessionLost));
+            }
             let total = self.transfer_size;
-            progress(0, total);
             let step = PROGRESS_STEP;
             let mut moved = 0u64;
-            while moved < total {
+            let mut go = progress(0, total);
+            while go && moved < total {
                 // sub-PROGRESS_STEP increments to exercise throttling
                 moved = (moved + step / 2).min(total);
-                progress(moved, total);
+                if let Some((tx, cmd)) = self.mid_file.take() {
+                    tx.send(cmd).unwrap();
+                }
+                go = progress(moved, total);
+            }
+            if !go {
+                self.aborted_at = Some(moved);
+                return Err(anyhow!("transfer cancelled"));
             }
             Ok(())
         }
@@ -608,7 +673,7 @@ mod tests {
             &mut self,
             remote: &Path,
             local: &Path,
-            progress: &mut dyn FnMut(u64, u64),
+            progress: &mut dyn FnMut(u64, u64) -> bool,
         ) -> Result<()> {
             self.fake_transfer(Direction::Download, remote, local, progress)
         }
@@ -617,7 +682,7 @@ mod tests {
             &mut self,
             local: &Path,
             remote: &Path,
-            progress: &mut dyn FnMut(u64, u64),
+            progress: &mut dyn FnMut(u64, u64) -> bool,
         ) -> Result<()> {
             self.fake_transfer(Direction::Upload, local, remote, progress)
         }
@@ -761,7 +826,7 @@ mod tests {
 
     #[test]
     fn list_dir_error_is_recoverable() {
-        // No canned listing for this path → Error event, loop keeps going.
+        // No canned listing for this path → ListFailed event, loop keeps going.
         let mut t = MockTransport::new(0);
         let events = drive(
             &mut t,
@@ -771,7 +836,7 @@ mod tests {
             )],
         );
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], SftpEvent::Error(_)));
+        assert!(matches!(events[0], SftpEvent::ListFailed(_)));
     }
 
     #[test]
@@ -895,21 +960,112 @@ mod tests {
         assert!(matches!(events.last(), Some(SftpEvent::QueueDone)));
     }
 
+    /// Regression: after a timeout the session's request state is stale, but
+    /// the queue went on to the next file over it (picking up the stalled
+    /// request's reply, or waiting out another timeout per file).
+    #[test]
+    fn a_lost_session_stops_the_queue() {
+        let mut t = MockTransport::new(PROGRESS_STEP);
+        t.lost_on = Some(0);
+        let calls = t.calls_handle();
+        let events = drive(
+            &mut t,
+            vec![SftpCommand::RunQueue(vec![
+                dl("/srv/a.txt", "/home/a.txt"),
+                dl("/srv/b.txt", "/home/b.txt"),
+            ])],
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "went on past a lost session"
+        );
+        assert!(events.iter().any(|e| matches!(e, SftpEvent::Error(_))));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::TransferDone(_))));
+        assert!(matches!(events.last(), Some(SftpEvent::QueueDone)));
+    }
+
+    #[test]
+    fn a_lost_session_stops_a_tree() {
+        let base = tempfile::tempdir().unwrap();
+        let mut t = MockTransport::new(PROGRESS_STEP).with_listing(
+            "/srv/proj",
+            vec![entry("a.txt", false), entry("b.txt", false)],
+        );
+        t.lost_on = Some(0);
+        let calls = t.calls_handle();
+        let item = QueuedTransfer {
+            direction: Direction::Download,
+            src: PathBuf::from("/srv/proj"),
+            dst: base.path().join("proj"),
+            name: "proj".into(),
+            is_dir: true,
+        };
+        let events = drive(&mut t, vec![SftpCommand::RunQueue(vec![item])]);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "went on past a lost session"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::Error(m) if m.contains("SFTP session was closed"))));
+    }
+
     #[test]
     fn run_queue_stops_when_ui_gone() {
         // If the event receiver is dropped, run_queue returns Err(()) and the
-        // worker exits without panicking.
+        // worker exits without panicking -- and without finishing the file it
+        // was streaming for nobody.
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
         drop(evt_rx); // UI gone: every send fails
-        let mut t = MockTransport::new(PROGRESS_STEP);
+        let mut t = MockTransport::new(4 * PROGRESS_STEP);
         let res = run_queue(
             &mut t,
             &cmd_rx,
             &evt_tx,
             vec![dl("/srv/a.txt", "/home/a.txt")],
+            &mut VecDeque::new(),
         );
         assert!(res.is_err());
+        assert_eq!(t.aborted_at, Some(0), "the stream was not aborted");
+    }
+
+    /// Regression: Cancel used to be honoured only between files, so a large
+    /// transfer ran to its end after the user (or a relay abort) stopped it.
+    #[test]
+    fn cancel_mid_file_aborts_the_stream_and_the_queue() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
+        let mut t = MockTransport::new(4 * PROGRESS_STEP);
+        t.mid_file = Some((cmd_tx, SftpCommand::Cancel));
+        let calls = t.calls_handle();
+        let res = run_queue(
+            &mut t,
+            &cmd_rx,
+            &evt_tx,
+            vec![
+                dl("/srv/a.txt", "/home/a.txt"),
+                dl("/srv/b.txt", "/home/b.txt"),
+            ],
+            &mut VecDeque::new(),
+        );
+        drop(evt_tx);
+        assert!(res.is_ok());
+        assert!(
+            t.aborted_at.is_some_and(|at| at < 4 * PROGRESS_STEP),
+            "the stream ran to its end: {:?}",
+            t.aborted_at
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "the queue went on");
+        let events: Vec<_> = evt_rx.into_iter().collect();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::TransferDone(_) | SftpEvent::Error(_))));
+        assert!(matches!(events.last(), Some(SftpEvent::QueueDone)));
     }
 
     #[test]
@@ -919,10 +1075,82 @@ mod tests {
             .send(SftpCommand::ListDir(Side::Remote, PathBuf::from("/x")))
             .unwrap();
         cmd_tx.send(SftpCommand::Cancel).unwrap();
-        // Both a stray command and a Cancel are drained; Cancel is detected.
-        assert!(drain_cancel(&cmd_rx));
+        // Both a stray command and a Cancel are drained; Cancel is detected and
+        // the other command is kept for later.
+        let mut deferred = VecDeque::new();
+        assert!(drain_cancel(&cmd_rx, &mut deferred));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(SftpCommand::ListDir(Side::Remote, p)) if p == Path::new("/x")
+        ));
         // Channel now empty → no cancel seen.
-        assert!(!drain_cancel(&cmd_rx));
+        assert!(!drain_cancel(&cmd_rx, &mut deferred));
+        assert!(deferred.is_empty());
+    }
+
+    /// Regression: commands that arrived while a file streamed were drained
+    /// with the Cancel check and thrown away, so a listing asked for during a
+    /// transfer (or the next relay leg after an abort) never happened.
+    #[test]
+    fn commands_sent_mid_transfer_run_after_it() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
+        let mut t =
+            MockTransport::new(4 * PROGRESS_STEP).with_listing("/srv", vec![entry("a.txt", false)]);
+        t.mid_file = Some((
+            cmd_tx.clone(),
+            SftpCommand::ListDir(Side::Remote, PathBuf::from("/srv")),
+        ));
+        cmd_tx
+            .send(SftpCommand::RunQueue(vec![dl("/srv/a.txt", "/home/a.txt")]))
+            .unwrap();
+        drop(cmd_tx);
+        worker_loop(&mut t, &cmd_rx, &evt_tx);
+        drop(evt_tx);
+        let events: Vec<_> = evt_rx.into_iter().collect();
+        let done = events
+            .iter()
+            .position(|e| matches!(e, SftpEvent::QueueDone))
+            .expect("run finished");
+        let listed = events
+            .iter()
+            .position(|e| matches!(e, SftpEvent::DirListing(..)))
+            .expect("the listing was dropped");
+        assert!(done < listed, "served after the run");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::TransferDone(0))));
+    }
+
+    /// Regression: with `[Cancel, RunQueue(next), Cancel]` pending mid-run,
+    /// both Cancels were folded into the current run, so the next run went
+    /// ahead in full although the app had aborted it too.
+    #[test]
+    fn a_cancel_after_a_deferred_run_stops_that_run() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
+        let mut t = MockTransport::new(PROGRESS_STEP);
+        let calls = t.calls_handle();
+        for cmd in [
+            SftpCommand::RunQueue(vec![dl("/srv/a.txt", "/home/a.txt")]),
+            SftpCommand::Cancel,
+            SftpCommand::RunQueue(vec![dl("/srv/b.txt", "/home/b.txt")]),
+            SftpCommand::Cancel,
+        ] {
+            cmd_tx.send(cmd).unwrap();
+        }
+        drop(cmd_tx);
+        worker_loop(&mut t, &cmd_rx, &evt_tx);
+        drop(evt_tx);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a cancelled run transferred"
+        );
+        let done = evt_rx
+            .into_iter()
+            .filter(|e| matches!(e, SftpEvent::QueueDone))
+            .count();
+        assert_eq!(done, 2, "each run still answers with QueueDone");
     }
 
     #[test]
@@ -939,6 +1167,7 @@ mod tests {
             &cmd_rx,
             &evt_tx,
             vec![dl("/srv/a.txt", "/home/a.txt")],
+            &mut VecDeque::new(),
         );
         drop(evt_tx);
         assert!(res.is_ok());

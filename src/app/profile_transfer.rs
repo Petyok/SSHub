@@ -473,13 +473,11 @@ impl crate::app::App {
             .map(|identity| identity.name.clone())
     }
 
+    /// The selected tunnel's id token: a label or port may be shared by other
+    /// tunnels, which the engine would transfer (and a move delete) as well.
     pub(crate) fn transfer_tunnel_name(&self) -> Option<String> {
-        self.selected_tunnel().map(|tunnel| {
-            tunnel
-                .label
-                .clone()
-                .unwrap_or_else(|| format!(":{}", tunnel.local_port))
-        })
+        self.selected_tunnel()
+            .map(|tunnel| format!("tunnel#{}", tunnel.id))
     }
 
     /// Validate the typed destination profile name and resolve its database.

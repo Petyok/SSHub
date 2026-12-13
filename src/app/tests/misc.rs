@@ -1477,6 +1477,11 @@ fn keygen_reports_a_failed_passphrase_store() {
 
     let notice = app.identity_notice.clone().unwrap_or_default();
     assert!(notice.contains("storing the passphrase failed"), "{notice}");
+    let identity = app.store.get_identity_by_name("k").unwrap().unwrap();
+    assert!(
+        !identity.has_password,
+        "flagged without a stored passphrase"
+    );
 }
 
 /// #8/#20: the tunnel form refuses a tunnel with no SSH server or a garbage

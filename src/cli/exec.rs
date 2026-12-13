@@ -57,10 +57,7 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
             let secs: u64 = raw
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid --timeout '{raw}' (whole seconds)"))?;
-            if secs == 0 {
-                parse::usage("--timeout must be at least 1 second");
-            }
-            Some(Duration::from_secs(secs))
+            Some(timeout_limit(secs).unwrap_or_else(|msg| parse::usage(msg)))
         }
         None => None,
     };
@@ -120,10 +117,11 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         &ctx.hosts,
         ctx.password_store(),
         resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+        crate::app::jump_is_expanded(&entry),
     );
     let base_argv = match (entry.managed(), resolved.as_ref()) {
-        (Some(m), Some(r)) => resolved_session_argv(m, r),
-        _ => session_argv_for_entry(&entry),
+        (Some(m), Some(r)) => resolved_session_argv(m, r, &ctx.profile.ssh_config),
+        _ => session_argv_for_entry(&entry, &ctx.profile.ssh_config),
     };
     let argv = exec_argv(
         prepare_cli_connect_argv(base_argv, pending_secret.is_some(), verbose),
@@ -136,17 +134,6 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         // redirecting stdin does not save a script from hanging forever.
         pending_secret.is_none() && hops.is_empty(),
     );
-
-    let mut askpass_guard = None;
-    let mut extra_env: Vec<(String, String)> = Vec::new();
-    if pending_secret.is_some() || !hops.is_empty() {
-        if let Ok(exe) = crate::session::askpass::helper_exe() {
-            if let Ok(guard) = AskpassSecret::staged(pending_secret.as_ref(), &hops) {
-                extra_env = guard.env(&exe);
-                askpass_guard = Some(guard);
-            }
-        }
-    }
 
     let json = matches!(fmt, OutputFormat::Json);
     let program = argv.first().context("empty exec argv")?;
@@ -165,9 +152,7 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     } else {
         Stdio::inherit()
     });
-    for (k, v) in &extra_env {
-        cmd.env(k, v);
-    }
+    let askpass_guard = stage_askpass(&mut cmd, pending_secret.as_ref(), &hops)?;
     if timeout.is_some() {
         spawn_group(&mut cmd);
     }
@@ -267,6 +252,39 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     Ok(exit_code)
 }
 
+/// Stage the stored secret and the hops' own for ssh's askpass helper and point
+/// `cmd` at it. The guard has to stay alive until ssh has exited; nothing to
+/// stage is `None`. A failure is an error, not a quiet fallback: the caller has
+/// already left BatchMode off because an answer was promised, and without one
+/// ssh sits on a prompt nobody will see.
+pub(crate) fn stage_askpass(
+    cmd: &mut Command,
+    secret: Option<&crate::session::PendingSecret>,
+    hops: &[crate::session::hop_auth::HopSecret],
+) -> Result<Option<AskpassSecret>> {
+    if secret.is_none() && hops.is_empty() {
+        return Ok(None);
+    }
+    let exe = crate::session::askpass::helper_exe().context("askpass helper")?;
+    let guard = AskpassSecret::staged(secret, hops).context("stage the stored credential")?;
+    cmd.envs(guard.env(&exe));
+    Ok(Some(guard))
+}
+
+/// `--timeout` seconds as a limit `wait_or_kill` can turn into a deadline. A
+/// value past what `Instant` holds would panic there, after ssh is already
+/// running, so it is refused here as a usage error instead.
+fn timeout_limit(secs: u64) -> Result<Duration, &'static str> {
+    if secs == 0 {
+        return Err("--timeout must be at least 1 second");
+    }
+    let limit = Duration::from_secs(secs);
+    match Instant::now().checked_add(limit) {
+        Some(_) => Ok(limit),
+        None => Err("--timeout is too large"),
+    }
+}
+
 /// Split argv at the first `--`: everything before it is ours, everything after
 /// is the remote command, joined with spaces exactly the way ssh joins its own
 /// trailing arguments. `None` when there is no `--` at all.
@@ -353,7 +371,10 @@ fn wait_or_kill(child: &mut Child, timeout: Option<Duration>) -> Result<(ExitSta
     let Some(limit) = timeout else {
         return Ok((child.wait().context("wait exec child")?, false));
     };
-    let deadline = Instant::now() + limit;
+    // `timeout_limit` checked this fits; time has only moved on a little since.
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .context("--timeout is too large")?;
     loop {
         if let Some(status) = child.try_wait().context("poll exec child")? {
             return Ok((status, false));
@@ -626,6 +647,28 @@ mod tests {
             "unexpected refusal: {}",
             String::from_utf8_lossy(&refused.stderr)
         );
+    }
+
+    #[test]
+    fn stage_askpass_reports_a_secret_it_cannot_stage() {
+        let mut cmd = Command::new("ssh");
+        assert!(stage_askpass(&mut cmd, None, &[]).unwrap().is_none());
+        assert_eq!(cmd.get_envs().count(), 0);
+
+        // A line break cannot go through the askpass file: that has to stop the
+        // run, not hand ssh a BatchMode=no command line with no answer behind it.
+        let broken = crate::session::PendingSecret::Password("a\nb".into());
+        let Err(err) = stage_askpass(&mut cmd, Some(&broken), &[]) else {
+            panic!("a secret that cannot be staged must be an error");
+        };
+        assert!(format!("{err:#}").contains("line break"), "{err:#}");
+    }
+
+    #[test]
+    fn timeout_limit_refuses_a_deadline_instant_cannot_hold() {
+        assert_eq!(timeout_limit(0), Err("--timeout must be at least 1 second"));
+        assert_eq!(timeout_limit(30), Ok(Duration::from_secs(30)));
+        assert_eq!(timeout_limit(u64::MAX), Err("--timeout is too large"));
     }
 
     #[test]

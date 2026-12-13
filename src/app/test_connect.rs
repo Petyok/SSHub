@@ -264,7 +264,7 @@ impl App {
                     Arc::clone(&self.password_store),
                 );
                 step.hops = Some(Arc::new(move || {
-                    hop_secrets(&store, &entries, passwords.as_ref(), Some(&before))
+                    hop_secrets(&store, &entries, passwords.as_ref(), Some(&before), true)
                 }));
             }
             let via: Vec<&str> = hops[..i.min(hops.len())]
@@ -294,7 +294,11 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_test(steps.clone(), Arc::new(test_runner()), Arc::clone(&cancel));
+        let rx = spawn_test(
+            steps.clone(),
+            Arc::new(test_runner(&self.ssh_config_path())),
+            Arc::clone(&cancel),
+        );
         self.test_run = Some(TestRun {
             owner,
             title,
@@ -789,13 +793,13 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let mut own = NewHost::launcher("own", "10.0.0.1");
+        let mut own = NewHost::launcher("own", "192.0.2.1");
         own.proxy_jump = Some(hostile.clone());
-        let mut grouped = NewHost::launcher("grouped", "10.0.0.2");
+        let mut grouped = NewHost::launcher("grouped", "192.0.2.2");
         grouped.group_id = Some(group.id);
-        let mut hop = NewHost::launcher("hop", "10.0.0.3");
+        let mut hop = NewHost::launcher("hop", "192.0.2.3");
         hop.username = Some(user.clone());
-        let mut via_hop = NewHost::launcher("via-hop", "10.0.0.4");
+        let mut via_hop = NewHost::launcher("via-hop", "192.0.2.4");
         via_hop.proxy_jump = Some("hop".into());
         let mut hosts = Vec::new();
         for nh in [own, grouped, hop, via_hop] {
@@ -809,7 +813,11 @@ mod tests {
                 Err(_) => true,
                 Ok(r) => {
                     if r.jump_error.is_none() {
-                        run_ssh(&crate::app::resolved_session_argv(h, &r));
+                        run_ssh(&crate::app::resolved_session_argv(
+                            h,
+                            &r,
+                            &app.ssh_config_path(),
+                        ));
                     }
                     r.jump_error.is_some()
                 }
@@ -823,7 +831,11 @@ mod tests {
         for h in &hosts {
             let r = crate::store::ResolvedConnection::from_stored(h);
             if r.jump_error.is_none() {
-                run_ssh(&crate::app::resolved_session_argv(h, &r));
+                run_ssh(&crate::app::resolved_session_argv(
+                    h,
+                    &r,
+                    &app.ssh_config_path(),
+                ));
             }
         }
 

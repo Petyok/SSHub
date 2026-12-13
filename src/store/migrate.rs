@@ -125,9 +125,16 @@ fn prune_backups(launcher_path: &Path) {
     if backups.len() <= KEPT_BACKUPS {
         return;
     }
-    // The name ends in the unix timestamp it was taken at, so the byte order
-    // is the time order — no metadata call needed.
-    backups.sort();
+    // Names are `<prefix><version>-<unix seconds>`: byte order would put
+    // `v10` before `v9`, so order by the parsed timestamp, then version.
+    backups.sort_by_key(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let (version, ts) = name[prefix.len()..].split_once('-').unwrap_or(("", ""));
+        (
+            ts.parse::<i64>().unwrap_or(0),
+            version.parse::<i64>().unwrap_or(0),
+        )
+    });
     for old in &backups[..backups.len() - KEPT_BACKUPS] {
         let _ = std::fs::remove_file(old);
     }
@@ -1162,6 +1169,25 @@ INSERT INTO host_groups (name, sort_order, reserved, created_at)
                 .all(|p| !p.file_name().unwrap().to_string_lossy().ends_with("-1")),
             "the oldest must be the one dropped: {kept:?}"
         );
+    }
+
+    /// `bak-v9` sorts after `bak-v10` as text; retention must go by the time
+    /// the snapshot was taken, or the newest is pruned first.
+    #[test]
+    fn pruning_keeps_the_newest_backups_across_a_version_digit_change() {
+        let dir = temp_dir();
+        let db_path = dir.path().join("launcher.db");
+        for name in ["v8-100", "v9-200", "v10-300", "v11-400"] {
+            std::fs::write(dir.path().join(format!("launcher.db.bak-{name}")), b"x").unwrap();
+        }
+        prune_backups(&db_path);
+        assert!(!dir.path().join("launcher.db.bak-v8-100").exists());
+        for name in ["v9-200", "v10-300", "v11-400"] {
+            assert!(
+                dir.path().join(format!("launcher.db.bak-{name}")).exists(),
+                "{name}"
+            );
+        }
     }
 
     /// Rows a host owns must survive the v16 table rebuild.

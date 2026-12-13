@@ -141,8 +141,11 @@ fn resolve_secret_lookup(
 }
 
 /// Same as [`resolve_pending_secret`] but for a [`ManagedHost`] row (tunnels).
+/// `effective_identity` is the resolved (group-inherited) identity, the one
+/// whose key the tunnel's argv carries.
 pub fn resolve_pending_secret_for_managed(
     managed: &crate::store::ManagedHost,
+    effective_identity: Option<&crate::store::Identity>,
     password_store: &dyn crate::credentials::PasswordStore,
 ) -> (Option<crate::session::PendingSecret>, String) {
     if let Some(spec) = managed.secret_lookup.as_deref() {
@@ -176,7 +179,7 @@ pub fn resolve_pending_secret_for_managed(
         Ok(None) | Err(_) => {}
     }
 
-    if let Some(identity) = managed.identity.as_ref() {
+    if let Some(identity) = effective_identity.or(managed.identity.as_ref()) {
         let key = crate::credentials::identity_key(identity.id);
         let has_key = identity.private_key.is_some();
         match password_store.get(&key) {
@@ -258,18 +261,28 @@ pub(crate) fn session_meta_for_entry(entry: &HostEntry) -> crate::session::Sessi
     }
 }
 
-/// Build the bare `mosh` argv for a host entry.
-pub fn mosh_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+/// `mosh` argv with explicit connection fields, its inner ssh reading the
+/// profile's `ssh_config` (a stored jump's hop names resolve there).
+fn managed_mosh_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec<String> {
+    crate::ssh::build_mosh_from_ssh_argv(&crate::ssh::with_ssh_config(
+        crate::ssh::build_ssh_argv(host),
+        ssh_config,
+    ))
+}
+
+/// Build the bare `mosh` argv for a host entry. `ssh_config` is the profile's
+/// selected config, the one an alias resolves in.
+pub fn mosh_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry {
         HostEntry::Managed(m) => {
             let ssh_host = managed_to_ssh_host(m);
             if m.source == HostSource::SshConfig {
-                crate::ssh::build_mosh_alias_argv(&ssh_host)
+                crate::ssh::build_mosh_alias_argv(&ssh_host, ssh_config)
             } else {
-                crate::ssh::build_mosh_argv(&ssh_host)
+                managed_mosh_argv(&ssh_host, ssh_config)
             }
         }
-        HostEntry::Legacy { host, .. } => crate::ssh::build_mosh_alias_argv(host),
+        HostEntry::Legacy { host, .. } => crate::ssh::build_mosh_alias_argv(host, ssh_config),
     }
 }
 
@@ -381,22 +394,23 @@ fn keep_login_shell(argv: &mut [String]) {
 pub fn resolved_session_argv(
     m: &ManagedHost,
     resolved: &crate::store::ResolvedConnection,
+    ssh_config: &std::path::Path,
 ) -> Vec<String> {
     let ssh_host = resolved_to_ssh_host(m, resolved);
     let alias = m.source == HostSource::SshConfig;
     match resolved.transport {
         crate::session_transport::SessionTransport::Ssh => {
             if alias {
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, ssh_config)
             } else {
-                crate::ssh::build_ssh_argv(&ssh_host)
+                crate::ssh::with_ssh_config(crate::ssh::build_ssh_argv(&ssh_host), ssh_config)
             }
         }
         crate::session_transport::SessionTransport::Mosh => {
             if alias {
-                crate::ssh::build_mosh_alias_argv(&ssh_host)
+                crate::ssh::build_mosh_alias_argv(&ssh_host, ssh_config)
             } else {
-                crate::ssh::build_mosh_argv(&ssh_host)
+                managed_mosh_argv(&ssh_host, ssh_config)
             }
         }
     }
@@ -405,10 +419,10 @@ pub fn resolved_session_argv(
 /// Build session argv (`ssh` or `mosh`) from the stored transport setting.
 /// Prefer [`resolved_session_argv`] on connect paths: this stored-only
 /// variant misses a group-level transport default.
-pub fn session_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+pub fn session_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry.session_transport() {
-        crate::session_transport::SessionTransport::Ssh => ssh_argv_for_entry(entry),
-        crate::session_transport::SessionTransport::Mosh => mosh_argv_for_entry(entry),
+        crate::session_transport::SessionTransport::Ssh => ssh_argv_for_entry(entry, ssh_config),
+        crate::session_transport::SessionTransport::Mosh => mosh_argv_for_entry(entry, ssh_config),
     }
 }
 
@@ -419,17 +433,17 @@ pub fn session_argv_for_entry(entry: &HostEntry) -> Vec<String> {
 /// - SSH-config-sourced hosts: alias-only argv via `build_ssh_alias_argv` so
 ///   ssh inherits all options from the user's config.
 /// - Legacy entries (ssh_config only, not in launcher DB): alias-only argv.
-pub fn ssh_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+pub fn ssh_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry {
         HostEntry::Managed(m) => {
             let ssh_host = managed_to_ssh_host(m);
             if m.source == HostSource::SshConfig {
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, ssh_config)
             } else {
-                crate::ssh::build_ssh_argv(&ssh_host)
+                crate::ssh::with_ssh_config(crate::ssh::build_ssh_argv(&ssh_host), ssh_config)
             }
         }
-        HostEntry::Legacy { host, .. } => crate::ssh::build_ssh_alias_argv(host),
+        HostEntry::Legacy { host, .. } => crate::ssh::build_ssh_alias_argv(host, ssh_config),
     }
 }
 
@@ -1078,7 +1092,13 @@ impl HopSpec {
         use crate::session::PendingSecret;
         match class {
             PromptClass::Password => {
-                match resolve_pending_secret_for_managed(&self.managed, passwords).0 {
+                match resolve_pending_secret_for_managed(
+                    &self.managed,
+                    self.identity.as_ref(),
+                    passwords,
+                )
+                .0
+                {
                     Some(PendingSecret::Password(pw)) => Some(PendingSecret::Password(pw)),
                     _ => None,
                 }
@@ -1184,11 +1204,17 @@ impl HopSpec {
 
 /// The hops of `jump` (a stored ProxyJump: names, `user@name`, `user@host`)
 /// that are saved hosts. Anything else, such as a raw `user@address` hop, has
-/// no saved credential and is left out.
+/// no saved credential and is left out. `expanded`: the destination's argv
+/// carries `jump` as [`LauncherStore::expand_jump`] writes it (see
+/// [`jump_is_expanded`]); otherwise ssh reads the jump from ssh_config and
+/// runs each hop for its name as written.
+///
+/// [`LauncherStore::expand_jump`]: crate::store::LauncherStore::expand_jump
 pub fn hop_specs(
     store: &crate::store::LauncherStore,
     hosts: &[HostEntry],
     jump: &str,
+    expanded: bool,
 ) -> Vec<HopSpec> {
     let by_name = |n: &str| {
         hosts
@@ -1200,10 +1226,17 @@ pub fn hop_specs(
         .filter_map(|token| {
             let raw = crate::map::parse_raw_hop(token);
             // What ssh's own process for this hop is given as its host: the
-            // host part of a raw `[user@]host[:port]`, else the saved name.
-            let via = raw
-                .as_ref()
-                .map_or_else(|| token.clone(), |r| r.host.clone());
+            // host part of the hop as the argv carries it (`-J` names a
+            // launcher-only host by its address), else the token as written.
+            let carried = if expanded {
+                store
+                    .expand_jump(token)
+                    .ok()
+                    .and_then(|hop| crate::map::parse_raw_hop(&hop))
+            } else {
+                raw.clone()
+            };
+            let via = carried.map_or_else(|| token.clone(), |r| r.host);
             // By name, or by the host part of the token, or (written as an
             // address) by the one saved host that has that address.
             let managed = by_name(token)
@@ -1236,6 +1269,15 @@ pub fn hop_specs(
         .collect()
 }
 
+/// Whether `entry`'s session argv carries its jump expanded (`-J` with
+/// launcher-only hops as addresses). An ssh_config alias gets no `-J`: ssh
+/// takes the jump from the config. Tunnels always build the expanded `-J`.
+pub fn jump_is_expanded(entry: &HostEntry) -> bool {
+    entry
+        .managed()
+        .is_some_and(|m| m.source != HostSource::SshConfig)
+}
+
 /// The jump hosts' secret references for `jump`, for ssh children that read
 /// them from a staged file (tunnels, exec, broadcast, key push). Nothing is
 /// read from the credential store here: the helper does that when a hop asks.
@@ -1244,9 +1286,10 @@ pub fn hop_secrets(
     hosts: &[HostEntry],
     passwords: &dyn crate::credentials::PasswordStore,
     jump: Option<&str>,
+    expanded: bool,
 ) -> Vec<crate::session::hop_auth::HopSecret> {
     jump.map(|j| {
-        hop_specs(store, hosts, j)
+        hop_specs(store, hosts, j, expanded)
             .iter()
             .flat_map(|spec| spec.secrets(passwords))
             .collect()

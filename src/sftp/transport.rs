@@ -6,6 +6,7 @@
 //! and implements the app's trust-on-first-use (TOFU) host-key policy: an
 //! unknown key is recorded and accepted, only a *changed* key is refused.
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -29,19 +30,21 @@ pub trait SftpTransport {
     fn list_dir(&mut self, path: &Path) -> Result<Vec<FileEntry>>;
 
     /// Download `remote` to `local`, reporting `(transferred, total)` as it goes.
+    /// `progress` returning false aborts the transfer (an error, `local` untouched).
     fn download(
         &mut self,
         remote: &Path,
         local: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()>;
 
     /// Upload `local` to `remote`, reporting `(transferred, total)` as it goes.
+    /// `progress` returning false aborts the transfer (an error, `remote` untouched).
     fn upload(
         &mut self,
         local: &Path,
         remote: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()>;
 
     /// Remove a remote path. A file is unlinked; a directory is removed
@@ -63,8 +66,99 @@ pub trait SftpTransport {
     fn chmod(&mut self, path: &Path, mode: u32) -> Result<()>;
 }
 
+/// Whether reaching `host` needs a ProxyJump, which this transport cannot
+/// chain. `none` is OpenSSH's explicit "connect directly" (it cancels an
+/// inherited jump), so it is no jump at all.
+pub fn needs_proxy_jump(host: &SshHost) -> bool {
+    host.proxy_jump
+        .as_deref()
+        .is_some_and(|j| !crate::map::is_jump_none(j))
+}
+
 /// Chunk size for streaming transfers (also the progress throttle granularity).
 const CHUNK: usize = 64 * 1024;
+
+/// Limit for any single blocking libssh2 call (handshake, auth, one read or
+/// write). A stalled server then fails the call instead of holding the worker,
+/// and the transfer it was serving, forever.
+const IO_TIMEOUT_MS: u32 = 30_000;
+
+/// The same limit while connecting. Authentication through an agent is one
+/// call that includes the agent's own wait (a key touch, a confirmation or a
+/// passphrase dialog), so it gets more room than a single read.
+const CONNECT_TIMEOUT_MS: u32 = 120_000;
+
+/// A call ran into [`IO_TIMEOUT_MS`], so the session was closed. libssh2 does
+/// not reset its per-request state on a timeout: the next call of the same kind
+/// would pick up the stalled request's reply instead of sending its own. The
+/// session is therefore never used again, and the worker stops the run.
+#[derive(Debug)]
+pub struct SessionLost;
+
+impl std::fmt::Display for SessionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server stopped answering and the SFTP session was closed; reconnect")
+    }
+}
+
+impl std::error::Error for SessionLost {}
+
+/// Whether `e` means the session is gone (see [`SessionLost`]).
+pub fn session_lost(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SessionLost>().is_some() || e.chain().any(is_timeout)
+}
+
+/// libssh2's API timeout. Its file handles turn it into a bare `io::Error`
+/// that a local file could return too, so those are recorded where they are
+/// read or written ([`Remote::note_io`]), not recognised here.
+fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<ssh2::Error>()
+        .is_some_and(|s| s.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT))
+}
+
+/// `LIBSSH2_ERROR_TIMEOUT` from libssh2.h.
+const LIBSSH2_ERROR_TIMEOUT: std::os::raw::c_int = -9;
+
+/// The SFTP handle for one transport call. Records a timeout even from calls
+/// whose error is otherwise ignored (cleanup, best-effort stats), so the
+/// session is still retired.
+struct Remote<'a> {
+    sftp: &'a ssh2::Sftp,
+    timed_out: Cell<bool>,
+}
+
+impl Remote<'_> {
+    fn note<T>(&self, r: Result<T, ssh2::Error>) -> Result<T, ssh2::Error> {
+        if let Err(e) = &r {
+            if is_timeout(e) {
+                self.timed_out.set(true);
+            }
+        }
+        r
+    }
+
+    /// [`note`](Self::note) for a read or write on an SFTP file handle.
+    fn note_io<T>(&self, r: std::io::Result<T>) -> std::io::Result<T> {
+        if r.as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            self.timed_out.set(true);
+        }
+        r
+    }
+}
+
+/// An SFTP file read through [`Remote::note_io`].
+struct NotedRead<'r, 'a> {
+    r: &'r Remote<'a>,
+    file: &'r mut ssh2::File,
+}
+
+impl Read for NotedRead<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.r.note_io(self.file.read(buf))
+    }
+}
 
 /// libssh2-backed transport over `ssh2::Session` / `ssh2::Sftp`.
 pub struct Ssh2Transport {
@@ -73,6 +167,11 @@ pub struct Ssh2Transport {
     agent: AgentInfo,
     session: Option<Session>,
     sftp: Option<ssh2::Sftp>,
+    /// Set once a call timed out; every later call fails with [`SessionLost`].
+    lost: bool,
+    /// The call limit in force as each connect phase started.
+    #[cfg(test)]
+    phase_timeouts: Vec<(&'static str, u32)>,
 }
 
 impl Ssh2Transport {
@@ -86,6 +185,9 @@ impl Ssh2Transport {
             agent,
             session: None,
             sftp: None,
+            lost: false,
+            #[cfg(test)]
+            phase_timeouts: Vec::new(),
         }
     }
 
@@ -114,10 +216,34 @@ impl Ssh2Transport {
         crate::known_hosts::known_hosts_path()
     }
 
-    fn sftp_ref(&mut self) -> Result<&ssh2::Sftp> {
-        self.sftp
-            .as_ref()
-            .ok_or_else(|| anyhow!("SFTP subsystem not opened"))
+    /// Run one operation on the SFTP handle. If any call in it timed out, the
+    /// session is retired (see [`SessionLost`]) and a failure says so.
+    fn with_sftp<T>(&mut self, op: impl FnOnce(&Remote) -> Result<T>) -> Result<T> {
+        if self.lost {
+            return Err(anyhow!(SessionLost));
+        }
+        let Some(sftp) = self.sftp.as_ref() else {
+            return Err(anyhow!("SFTP subsystem not opened"));
+        };
+        let remote = Remote {
+            sftp,
+            timed_out: Cell::new(false),
+        };
+        let r = op(&remote);
+        let lost = remote.timed_out.get() || r.as_ref().err().is_some_and(session_lost);
+        if !lost {
+            return r;
+        }
+        // Closing still talks to the server; do not wait the full timeout for
+        // one that has stopped answering.
+        if let Some(session) = self.session.as_ref() {
+            session.set_timeout(1_000);
+        }
+        self.sftp = None;
+        self.session = None;
+        self.lost = true;
+        // A result that did land (only cleanup timed out) still stands.
+        r.map_err(|e| e.context(SessionLost))
     }
 
     /// Host-key algorithms already recorded in known_hosts for this host
@@ -277,7 +403,7 @@ impl Ssh2Transport {
 
 impl SftpTransport for Ssh2Transport {
     fn connect(&mut self) -> Result<()> {
-        if self.host.proxy_jump.is_some() {
+        if needs_proxy_jump(&self.host) {
             return Err(anyhow!("SFTP via ProxyJump isn't supported yet"));
         }
 
@@ -292,6 +418,7 @@ impl SftpTransport for Ssh2Transport {
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
             .with_context(|| format!("could not connect to {host}:{port}"))?;
         let mut session = Session::new().context("failed to create SSH session")?;
+        session.set_timeout(CONNECT_TIMEOUT_MS);
         if let Some(prefs) = Self::known_hostkey_prefs(&host, port) {
             // libssh2 reports Mismatch when the negotiated key type differs
             // from the stored one; ask the server for the type we already trust.
@@ -299,11 +426,16 @@ impl SftpTransport for Ssh2Transport {
             let _ = session.method_pref(ssh2::MethodType::HostKey, &prefs);
         }
         session.set_tcp_stream(tcp);
+        #[cfg(test)]
+        self.phase_timeouts.push(("handshake", session.timeout()));
         session.handshake().context("SSH handshake failed")?;
 
         Self::verify_host_key(&session, &host, port)?;
 
         self.session = Some(session);
+        #[cfg(test)]
+        self.phase_timeouts
+            .push(("auth", self.session.as_ref().unwrap().timeout()));
         self.authenticate()?;
 
         let sftp = self
@@ -312,15 +444,17 @@ impl SftpTransport for Ssh2Transport {
             .unwrap()
             .sftp()
             .context("failed to open SFTP subsystem")?;
+        self.session.as_ref().unwrap().set_timeout(IO_TIMEOUT_MS);
         self.sftp = Some(sftp);
         Ok(())
     }
 
     fn list_dir(&mut self, path: &Path) -> Result<Vec<FileEntry>> {
-        let sftp = self.sftp_ref()?;
-        let raw = sftp
-            .readdir(path)
-            .with_context(|| format!("failed to list {}", path.display()))?;
+        let raw = self.with_sftp(|r| {
+            r.sftp
+                .readdir(path)
+                .with_context(|| format!("failed to list {}", path.display()))
+        })?;
 
         let mut entries: Vec<FileEntry> = raw
             .into_iter()
@@ -353,145 +487,62 @@ impl SftpTransport for Ssh2Transport {
         &mut self,
         remote: &Path,
         local: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()> {
-        let sftp = self.sftp_ref()?;
-        let mut remote_file = sftp
-            .open(remote)
-            .with_context(|| format!("failed to open remote {}", remote.display()))?;
-        let total = remote_file.stat().ok().and_then(|s| s.size).unwrap_or(0);
-
-        if let Some(parent) = local.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Stream to a sibling temp, then rename over the destination on success —
-        // an aborted/failed transfer never truncates an existing local file.
-        let tmp = temp_sibling(local);
-        let stream = (|| -> Result<()> {
-            let mut out = std::fs::File::create(&tmp)
-                .with_context(|| format!("failed to create local {}", tmp.display()))?;
-            let mut buf = vec![0u8; CHUNK];
-            let mut transferred: u64 = 0;
-            progress(0, total);
-            loop {
-                let n = remote_file
-                    .read(&mut buf)
-                    .with_context(|| format!("read error on {}", remote.display()))?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])
-                    .with_context(|| format!("write error on {}", local.display()))?;
-                transferred += n as u64;
-                progress(transferred, total.max(transferred));
-            }
-            out.flush().ok();
-            Ok(())
-        })();
-        match stream {
-            Ok(()) => std::fs::rename(&tmp, local)
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                })
-                .with_context(|| format!("failed to finalize {}", local.display())),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        self.with_sftp(|r| download_with(r, remote, local, progress))
     }
 
     fn upload(
         &mut self,
         local: &Path,
         remote: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()> {
-        let mut in_file = std::fs::File::open(local)
-            .with_context(|| format!("failed to open local {}", local.display()))?;
-        let total = in_file.metadata().map(|m| m.len()).unwrap_or(0);
-
-        let sftp = self.sftp_ref()?;
-        // Upload to a remote sibling temp, then rename over the destination.
-        let tmp = temp_sibling(remote);
-        let stream = (|| -> Result<()> {
-            let mut remote_file = sftp
-                .create(&tmp)
-                .with_context(|| format!("failed to create remote {}", tmp.display()))?;
-            let mut buf = vec![0u8; CHUNK];
-            let mut transferred: u64 = 0;
-            progress(0, total);
-            loop {
-                let n = in_file
-                    .read(&mut buf)
-                    .with_context(|| format!("read error on {}", local.display()))?;
-                if n == 0 {
-                    break;
-                }
-                remote_file
-                    .write_all(&buf[..n])
-                    .with_context(|| format!("write error on {}", remote.display()))?;
-                transferred += n as u64;
-                progress(transferred, total.max(transferred));
-            }
-            Ok(())
-        })();
-        match stream {
-            Ok(()) => {
-                // Prefer an atomic overwrite; fall back to unlink+rename for SFTP
-                // servers without the posix-rename/overwrite extension.
-                let renamed = sftp
-                    .rename(&tmp, remote, Some(ssh2::RenameFlags::OVERWRITE))
-                    .or_else(|_| {
-                        let _ = sftp.unlink(remote);
-                        sftp.rename(&tmp, remote, None)
-                    });
-                if renamed.is_err() {
-                    let _ = sftp.unlink(&tmp);
-                }
-                renamed.with_context(|| format!("failed to finalize remote {}", remote.display()))
-            }
-            Err(e) => {
-                let _ = sftp.unlink(&tmp);
-                Err(e)
-            }
-        }
+        self.with_sftp(|r| upload_with(r, local, remote, &temp_sibling(remote), progress))
     }
 
     fn stat(&mut self, path: &Path) -> Result<(bool, u64)> {
-        let sftp = self.sftp_ref()?;
-        let st = sftp
-            .stat(path)
-            .with_context(|| format!("failed to stat {}", path.display()))?;
+        let st = self.with_sftp(|r| {
+            r.sftp
+                .stat(path)
+                .with_context(|| format!("failed to stat {}", path.display()))
+        })?;
         Ok((st.is_dir(), st.size.unwrap_or(0)))
     }
 
     fn remove(&mut self, path: &Path, is_dir: bool) -> Result<()> {
-        let sftp = self.sftp_ref()?;
-        if is_dir {
-            remove_dir_recursive(sftp, path)
-        } else {
-            sftp.unlink(path)
-                .with_context(|| format!("failed to delete {}", path.display()))
-        }
+        self.with_sftp(|r| {
+            if is_dir {
+                remove_dir_recursive(r.sftp, path)
+            } else {
+                r.sftp
+                    .unlink(path)
+                    .with_context(|| format!("failed to delete {}", path.display()))
+            }
+        })
     }
 
     fn mkdir(&mut self, path: &Path) -> Result<()> {
-        let sftp = self.sftp_ref()?;
-        sftp.mkdir(path, 0o755)
-            .with_context(|| format!("failed to create {}", path.display()))
+        self.with_sftp(|r| {
+            r.sftp
+                .mkdir(path, 0o755)
+                .with_context(|| format!("failed to create {}", path.display()))
+        })
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
-        let sftp = self.sftp_ref()?;
-        // No flags → the server refuses to clobber an existing target, so a
-        // rename onto an existing name surfaces an error instead of destroying it.
-        sftp.rename(from, to, None)
-            .with_context(|| format!("failed to rename {} to {}", from.display(), to.display()))
+        // libssh2 speaks SFTP v3, which has no rename flags: whether a rename
+        // onto an existing name fails is the server's choice (OpenSSH refuses).
+        // Empty flags state the intent if flags are ever sent; `None` would ask
+        // for OVERWRITE.
+        self.with_sftp(|r| {
+            r.sftp
+                .rename(from, to, Some(ssh2::RenameFlags::empty()))
+                .with_context(|| format!("failed to rename {} to {}", from.display(), to.display()))
+        })
     }
 
     fn chmod(&mut self, path: &Path, mode: u32) -> Result<()> {
-        let sftp = self.sftp_ref()?;
         let stat = ssh2::FileStat {
             size: None,
             uid: None,
@@ -500,8 +551,296 @@ impl SftpTransport for Ssh2Transport {
             atime: None,
             mtime: None,
         };
-        sftp.setstat(path, stat)
-            .with_context(|| format!("failed to chmod {} to {:o}", path.display(), mode))
+        self.with_sftp(|r| {
+            r.sftp
+                .setstat(path, stat)
+                .with_context(|| format!("failed to chmod {} to {:o}", path.display(), mode))
+        })
+    }
+}
+
+/// Download `remote` to `local` through a sibling temp (see `SftpTransport::download`).
+fn download_with(
+    r: &Remote,
+    remote: &Path,
+    local: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<()> {
+    let mut remote_file = r
+        .sftp
+        .open(remote)
+        .with_context(|| format!("failed to open remote {}", remote.display()))?;
+    let total = r
+        .note(remote_file.stat())
+        .ok()
+        .and_then(|s| s.size)
+        .unwrap_or(0);
+    if r.timed_out.get() {
+        anyhow::bail!("timed out reading the size of {}", remote.display());
+    }
+
+    if let Some(parent) = local.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = temp_sibling(local);
+    let mut src = NotedRead {
+        r,
+        file: &mut remote_file,
+    };
+    let saved = save_via_temp(&mut src, total, remote, local, &tmp, progress);
+    // `Drop` would close it too but discard the result, so a close that timed
+    // out would go unrecorded. The download stands either way.
+    let _ = r.note(remote_file.close());
+    saved
+}
+
+/// Stream `src` (`total` bytes, read from `remote`) to `local` through `tmp`, then
+/// rename over the destination on success: an aborted or failed transfer never
+/// truncates an existing local file.
+fn save_via_temp(
+    src: &mut dyn Read,
+    total: u64,
+    remote: &Path,
+    local: &Path,
+    tmp: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<()> {
+    // Created outside the cleanup scope below: if the name is somehow taken,
+    // that file is not ours to remove.
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .with_context(|| format!("failed to create local {}", tmp.display()))?;
+    let stream = (|| -> Result<()> {
+        let mut buf = vec![0u8; CHUNK];
+        let mut transferred: u64 = 0;
+        if !progress(0, total) {
+            anyhow::bail!("transfer cancelled");
+        }
+        loop {
+            let n = src
+                .read(&mut buf)
+                .with_context(|| format!("read error on {}", remote.display()))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .with_context(|| format!("write error on {}", local.display()))?;
+            transferred += n as u64;
+            if !progress(transferred, total.max(transferred)) {
+                anyhow::bail!("transfer cancelled");
+            }
+        }
+        out.flush().ok();
+        Ok(())
+    })();
+    drop(out);
+    match stream {
+        Ok(()) => std::fs::rename(tmp, local)
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(tmp);
+            })
+            .with_context(|| format!("failed to finalize {}", local.display())),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Upload `local` to `remote` through the sibling temp `tmp`, then rename it
+/// over the destination (see `SftpTransport::upload`).
+fn upload_with(
+    r: &Remote,
+    local: &Path,
+    remote: &Path,
+    tmp: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<()> {
+    let mut in_file = std::fs::File::open(local)
+        .with_context(|| format!("failed to open local {}", local.display()))?;
+    let total = in_file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    let sftp = r.sftp;
+    // Created outside the cleanup scope below: if the name is somehow taken,
+    // that file is not ours to remove.
+    let mut remote_file = sftp
+        .open_mode(
+            tmp,
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            0o644,
+            ssh2::OpenType::File,
+        )
+        .with_context(|| format!("failed to create remote {}", tmp.display()))?;
+    let stream = (|| -> Result<()> {
+        let mut buf = vec![0u8; CHUNK];
+        let mut transferred: u64 = 0;
+        if !progress(0, total) {
+            anyhow::bail!("transfer cancelled");
+        }
+        loop {
+            let n = in_file
+                .read(&mut buf)
+                .with_context(|| format!("read error on {}", local.display()))?;
+            if n == 0 {
+                break;
+            }
+            r.note_io(remote_file.write_all(&buf[..n]))
+                .with_context(|| format!("write error on {}", remote.display()))?;
+            transferred += n as u64;
+            if !progress(transferred, total.max(transferred)) {
+                anyhow::bail!("transfer cancelled");
+            }
+        }
+        Ok(())
+    })();
+    // Close the handle (flushing the last writes) before the rename. Not in
+    // `Drop`, which discards the result: a close that failed or timed out
+    // must not be finalized. Closed after a failed stream too: a close that
+    // timed out there must stop the cleanup below.
+    let close = r
+        .note(remote_file.close())
+        .with_context(|| format!("failed to close remote {}", tmp.display()));
+    let stream = stream.and(close);
+    drop(remote_file);
+    match stream {
+        Ok(()) => finalize_upload(r, tmp, remote)
+            .with_context(|| format!("failed to finalize remote {}", remote.display())),
+        // After a timeout the session takes no more calls; say where the
+        // partial upload is instead.
+        Err(e) if r.timed_out.get() || session_lost(&e) => {
+            Err(e).with_context(|| format!("the partial upload may remain at {}", tmp.display()))
+        }
+        Err(e) => {
+            if r.note(sftp.unlink(tmp)).is_err() {
+                return Err(e).with_context(|| {
+                    format!("the partial upload may remain at {}", tmp.display())
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The remote calls upload finalization makes, so its fallback can be tested
+/// without a server.
+trait FinalizeFs {
+    /// Rename; with `overwrite` false the server must refuse an existing `to`.
+    fn rename(&self, from: &Path, to: &Path, overwrite: bool) -> Result<()>;
+    /// `Some(is_dir)` when `path` exists (a symlink is not followed).
+    fn kind(&self, path: &Path) -> Option<bool>;
+    fn unlink(&self, path: &Path) -> Result<()>;
+    /// A call timed out: the session takes no further calls.
+    fn dead(&self) -> bool;
+}
+
+impl FinalizeFs for Remote<'_> {
+    fn rename(&self, from: &Path, to: &Path, overwrite: bool) -> Result<()> {
+        // Only SFTP v5+ carries these flags and libssh2 speaks v3, so both are
+        // a plain rename on the wire today; they state the intent. `None`
+        // would mean libssh2's default, which includes OVERWRITE.
+        let flags = if overwrite {
+            ssh2::RenameFlags::OVERWRITE
+        } else {
+            ssh2::RenameFlags::empty()
+        };
+        Ok(self.note(self.sftp.rename(from, to, Some(flags)))?)
+    }
+
+    fn kind(&self, path: &Path) -> Option<bool> {
+        self.note(self.sftp.lstat(path)).ok().map(|s| s.is_dir())
+    }
+
+    fn unlink(&self, path: &Path) -> Result<()> {
+        Ok(self.note(self.sftp.unlink(path))?)
+    }
+
+    fn dead(&self) -> bool {
+        self.timed_out.get()
+    }
+}
+
+/// Move a finished upload from `tmp` onto `remote`. The existing file is never
+/// removed before its replacement is in place: SFTP v3 servers (OpenSSH) cannot
+/// rename over an existing file, so the old one is first moved aside, then
+/// deleted only once the new one landed, or moved back if it did not. `tmp` is
+/// removed on failure.
+///
+/// Once a call times out nothing more is sent (see [`SessionLost`]); the error
+/// then says where the upload and the previous file may be.
+fn finalize_upload(fs: &dyn FinalizeFs, tmp: &Path, remote: &Path) -> Result<()> {
+    let upload_at = || format!("the upload may remain at {}", tmp.display());
+    let Err(err) = fs.rename(tmp, remote, true) else {
+        return Ok(());
+    };
+    if fs.dead() {
+        return Err(err).with_context(upload_at);
+    }
+    // Nothing to overwrite (or a directory, which is not ours to replace): the
+    // error was not about overwriting.
+    let replaceable = fs.kind(remote) == Some(false);
+    if fs.dead() {
+        return Err(err).with_context(upload_at);
+    }
+    if !replaceable {
+        let _ = fs.unlink(tmp);
+        if fs.dead() {
+            return Err(err).with_context(upload_at);
+        }
+        return Err(err);
+    }
+    let aside = temp_sibling(remote);
+    if let Err(e) = fs.rename(remote, &aside, false) {
+        // A failed reply does not prove the move did not happen.
+        let maybe_aside = || {
+            format!(
+                "the previous file may now be at {}, {}",
+                aside.display(),
+                upload_at()
+            )
+        };
+        if fs.dead() {
+            return Err(e).with_context(maybe_aside);
+        }
+        let _ = fs.unlink(tmp);
+        if fs.dead() {
+            return Err(e).with_context(maybe_aside);
+        }
+        if fs.kind(&aside).is_some() && fs.rename(&aside, remote, false).is_err() {
+            return Err(e)
+                .with_context(|| format!("the previous file is kept as {}", aside.display()));
+        }
+        return Err(e);
+    }
+    let kept_aside = || {
+        format!(
+            "the previous file is kept as {}, {}",
+            aside.display(),
+            upload_at()
+        )
+    };
+    match fs.rename(tmp, remote, false) {
+        Ok(()) => {
+            let _ = fs.unlink(&aside);
+            Ok(())
+        }
+        Err(e) if fs.dead() => Err(e).with_context(kept_aside),
+        Err(e) => {
+            let _ = fs.unlink(tmp);
+            if fs.dead() {
+                return Err(e).with_context(kept_aside);
+            }
+            if let Err(restore) = fs.rename(&aside, remote, false) {
+                return Err(e).with_context(|| {
+                    format!(
+                        "the previous file is kept as {} (moving it back failed: {restore:#})",
+                        aside.display()
+                    )
+                });
+            }
+            Err(e)
+        }
     }
 }
 
@@ -539,12 +878,36 @@ fn remove_dir_recursive(sftp: &ssh2::Sftp, dir: &Path) -> Result<()> {
 }
 
 /// A hidden sibling temp path next to `path`, for atomic write-then-rename.
+/// Unique per call, so concurrent transfers to one destination never share a
+/// temp; callers still create it exclusively, so a clash fails instead of
+/// clobbering a file that happens to have the name. The name part is cut short
+/// when needed so the temp fits the usual 255-byte limit wherever the
+/// destination name does.
 fn temp_sibling(path: &Path) -> PathBuf {
-    let name = path
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    const NAME_MAX: usize = 255;
+    let mut name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_name = format!(".{name}.sshub-part");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let suffix = format!(
+        ".{:x}-{:x}-{nanos:x}.sshub-part",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let room = NAME_MAX - 1 - suffix.len();
+    if name.len() > room {
+        let mut cut = room;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name.truncate(cut);
+    }
+    let tmp_name = format!(".{name}{suffix}");
     match path.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -616,9 +979,497 @@ fn b64encode(data: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
+
+    /// The worker's message for an upload whose finalize timed out while the
+    /// previous file was moved aside: the chain `upload_with` and `with_sftp`
+    /// wrap around it, formatted like the worker does.
+    pub(crate) fn timed_out_finalize_notice() -> String {
+        let remote = Path::new("/srv/releases/2026-12/app-bundle-x86_64.tar.gz");
+        let tmp = temp_sibling(remote);
+        let mut fs = V3Fs::new(
+            &[
+                (tmp.to_str().unwrap(), "new"),
+                (remote.to_str().unwrap(), "old"),
+            ],
+            None,
+        );
+        fs.lost_reply = Some((remote.to_path_buf(), true));
+        let err = finalize_upload(&fs, &tmp, remote)
+            .with_context(|| format!("failed to finalize remote {}", remote.display()))
+            .context(SessionLost)
+            .unwrap_err();
+        format!("{err:#}")
+    }
+
+    /// A remote filesystem that, like an SFTP v3 server, never renames over an
+    /// existing file. Any rename *from* `broken` fails, to stand in for the
+    /// replacement rename failing part-way.
+    struct V3Fs {
+        files: std::cell::RefCell<std::collections::HashMap<PathBuf, &'static str>>,
+        broken: Option<PathBuf>,
+        /// A rename *from* this path is carried out but reports failure (its
+        /// reply was lost); `true` = the failure is a timeout.
+        lost_reply: Option<(PathBuf, bool)>,
+        /// An unlink of this path times out.
+        unlink_dies: Option<PathBuf>,
+        dead: Cell<bool>,
+        /// Calls made after a timeout, which must never happen.
+        calls_when_dead: Cell<usize>,
+    }
+
+    impl V3Fs {
+        fn new(files: &[(&str, &'static str)], broken: Option<&str>) -> Self {
+            Self {
+                files: std::cell::RefCell::new(
+                    files.iter().map(|(p, c)| (PathBuf::from(p), *c)).collect(),
+                ),
+                broken: broken.map(PathBuf::from),
+                lost_reply: None,
+                unlink_dies: None,
+                dead: Cell::new(false),
+                calls_when_dead: Cell::new(0),
+            }
+        }
+
+        fn call(&self) {
+            if self.dead.get() {
+                self.calls_when_dead.set(self.calls_when_dead.get() + 1);
+            }
+        }
+
+        fn snapshot(&self) -> Vec<(PathBuf, &'static str)> {
+            let mut v: Vec<_> = self.files.borrow().clone().into_iter().collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl FinalizeFs for V3Fs {
+        fn rename(&self, from: &Path, to: &Path, _overwrite: bool) -> Result<()> {
+            self.call();
+            let mut files = self.files.borrow_mut();
+            if self.broken.as_deref() == Some(from) || files.contains_key(to) {
+                return Err(anyhow!("failure"));
+            }
+            let content = files.remove(from).ok_or_else(|| anyhow!("no such file"))?;
+            files.insert(to.to_path_buf(), content);
+            match &self.lost_reply {
+                Some((p, timeout)) if p == from => {
+                    self.dead.set(*timeout);
+                    Err(anyhow!("no reply"))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn kind(&self, path: &Path) -> Option<bool> {
+            self.call();
+            self.files.borrow().contains_key(path).then_some(false)
+        }
+
+        fn unlink(&self, path: &Path) -> Result<()> {
+            self.call();
+            if self.unlink_dies.as_deref() == Some(path) {
+                self.dead.set(true);
+                return Err(anyhow!("timed out"));
+            }
+            self.files.borrow_mut().remove(path);
+            Ok(())
+        }
+
+        fn dead(&self) -> bool {
+            self.dead.get()
+        }
+    }
+
+    #[test]
+    fn upload_replaces_an_existing_file_without_an_overwrite_rename() {
+        let fs = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).unwrap();
+        assert_eq!(fs.snapshot(), vec![(PathBuf::from("/srv/a.txt"), "new")]);
+    }
+
+    /// A move-aside whose reply is lost may still have happened: the old file
+    /// is moved back rather than left under the hidden name.
+    #[test]
+    fn a_move_aside_that_reports_failure_is_undone() {
+        let mut fs = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        fs.lost_reply = Some((PathBuf::from("/srv/a.txt"), false));
+        assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
+        assert_eq!(fs.snapshot(), vec![(PathBuf::from("/srv/a.txt"), "old")]);
+    }
+
+    /// Regression: after a timeout the session's request state is stale, yet
+    /// finalizing went on calling it; and a move-aside lost that way left the
+    /// old file under a hidden name the error never mentioned.
+    #[test]
+    fn a_timed_out_finalize_stops_and_names_both_copies() {
+        let mut fs = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        fs.lost_reply = Some((PathBuf::from("/srv/a.txt"), true));
+        let err =
+            finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).unwrap_err();
+        assert_eq!(fs.calls_when_dead.get(), 0, "called a dead session");
+        let aside = fs
+            .snapshot()
+            .into_iter()
+            .find(|(_, c)| *c == "old")
+            .unwrap()
+            .0;
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&aside.display().to_string()), "{msg}");
+        assert!(msg.contains("/srv/.part"), "{msg}");
+    }
+
+    /// Regression: removing the upload temp after a failed rename could time
+    /// out, and finalizing went on calling the dead session (to look for or
+    /// move back the previous file) without saying where the upload was.
+    #[test]
+    fn a_timed_out_temp_cleanup_stops_and_names_the_upload() {
+        let part = Path::new("/srv/.part");
+        // No file to replace; the replacement rename fails; the move-aside
+        // fails (but happened).
+        let no_file = V3Fs::new(&[("/srv/.part", "new")], Some("/srv/.part"));
+        let rename_fails = V3Fs::new(
+            &[("/srv/.part", "new"), ("/srv/a.txt", "old")],
+            Some("/srv/.part"),
+        );
+        let mut aside_fails = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        aside_fails.lost_reply = Some((PathBuf::from("/srv/a.txt"), false));
+        for mut fs in [no_file, rename_fails, aside_fails] {
+            fs.unlink_dies = Some(part.to_path_buf());
+            let err = finalize_upload(&fs, part, Path::new("/srv/a.txt")).unwrap_err();
+            assert_eq!(fs.calls_when_dead.get(), 0, "called a dead session");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("/srv/.part"), "{msg}");
+            if let Some((aside, _)) = fs.snapshot().into_iter().find(|(_, c)| *c == "old") {
+                assert!(msg.contains(&aside.display().to_string()), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn timeouts_mean_the_session_is_lost() {
+        let timeout = ssh2::Error::new(
+            ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT),
+            "API timeout expired",
+        );
+        assert!(session_lost(
+            &anyhow::Error::new(timeout).context("failed to list /srv")
+        ));
+        assert!(session_lost(&anyhow!(SessionLost).context("delete /srv/a")));
+        let denied = ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "permission denied");
+        assert!(!session_lost(
+            &anyhow::Error::new(denied).context("failed to list /srv")
+        ));
+        // Regression: a local file on a stalled network mount says the same as
+        // libssh2's file handles do, and retired a healthy session.
+        let local = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(!session_lost(
+            &anyhow::Error::new(local).context("read error on /data/a.txt")
+        ));
+    }
+
+    /// Regression: the fallback used to delete the existing file before the
+    /// replacement rename, so when that rename failed both the old file and the
+    /// upload were gone.
+    #[test]
+    fn a_failed_upload_finalize_keeps_the_existing_file() {
+        let fs = V3Fs::new(
+            &[("/srv/.part", "new"), ("/srv/a.txt", "old")],
+            Some("/srv/.part"),
+        );
+        assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
+        assert_eq!(fs.snapshot(), vec![(PathBuf::from("/srv/a.txt"), "old")]);
+    }
+
+    #[test]
+    fn a_failed_upload_finalize_with_no_existing_file_cleans_up() {
+        let fs = V3Fs::new(&[("/srv/.part", "new")], Some("/srv/.part"));
+        assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
+        assert!(fs.snapshot().is_empty());
+    }
+
+    /// Regression: the exclusive create of the temp sat inside the scope that
+    /// removes the temp on failure, so a clash failed and then deleted the
+    /// file that already had the name.
+    #[test]
+    fn a_temp_name_clash_leaves_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, tmp) = (dir.path().join("a.txt"), dir.path().join(".a.txt.part"));
+        std::fs::write(&tmp, "someone else's").unwrap();
+        let mut src = std::io::Cursor::new(b"payload".to_vec());
+        let r = save_via_temp(
+            &mut src,
+            7,
+            Path::new("/srv/a.txt"),
+            &local,
+            &tmp,
+            &mut |_, _| true,
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "someone else's");
+        assert!(!local.exists());
+
+        // Without a clash the same path lands the content and leaves no temp.
+        std::fs::remove_file(&tmp).unwrap();
+        let mut src = std::io::Cursor::new(b"payload".to_vec());
+        save_via_temp(
+            &mut src,
+            7,
+            Path::new("/srv/a.txt"),
+            &local,
+            &tmp,
+            &mut |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "payload");
+        assert!(!tmp.exists());
+    }
+
+    /// A transport for `sshd`, keyed with its user key (no agent, no secret).
+    fn sshd_transport(sshd: &crate::test_support::TempdirSshd) -> Ssh2Transport {
+        let mut host = SshHost::new("dest-1");
+        host.hostname = Some("127.0.0.1".into());
+        host.port = Some(sshd.port);
+        host.user = Some(crate::test_support::current_user());
+        host.identity_file = Some(sshd.user_key.display().to_string());
+        Ssh2Transport::new(host, None, AgentInfo::default())
+    }
+
+    /// Connecting and signing in run under the long limit (agent sign-in waits
+    /// on the agent inside one call); transfers get the short one once SFTP is
+    /// open.
+    #[test]
+    fn connect_runs_under_the_long_limit_and_transfers_under_the_short() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap_or_else(|e| {
+                panic!(
+                    "{e:#}\n{}",
+                    std::fs::read_to_string(&sshd.log).unwrap_or_default()
+                )
+            });
+            assert_eq!(
+                t.phase_timeouts,
+                vec![
+                    ("handshake", CONNECT_TIMEOUT_MS),
+                    ("auth", CONNECT_TIMEOUT_MS)
+                ]
+            );
+            assert_eq!(t.session.as_ref().unwrap().timeout(), IO_TIMEOUT_MS);
+        });
+    }
+
+    /// A call that times out retires the session: later calls fail at once
+    /// instead of reading the stalled request's reply. A timeout in cleanup
+    /// whose error is ignored does too, and the result that landed stands.
+    #[test]
+    fn a_timeout_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let timeout = || {
+            ssh2::Error::new(
+                ssh2::ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT),
+                "API timeout expired",
+            )
+        };
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let failed = t.with_sftp(|_| -> Result<()> { Err(anyhow::Error::new(timeout())) });
+            assert!(failed.unwrap_err().downcast_ref::<SessionLost>().is_some());
+            assert!(t.session.is_none() && t.sftp.is_none());
+            let later = t.list_dir(home.path()).unwrap_err();
+            assert!(later.downcast_ref::<SessionLost>().is_some(), "{later:#}");
+
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let landed = t.with_sftp(|r| {
+                let _ = r.note::<()>(Err(timeout()));
+                Ok(7)
+            });
+            assert_eq!(landed.unwrap(), 7);
+            assert!(t.session.is_none());
+            assert!(t.list_dir(home.path()).is_err());
+        });
+    }
+
+    /// Regression: a timeout from a local file retired a healthy session; only
+    /// one read or written on the server does.
+    #[test]
+    fn only_a_remote_file_timeout_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+            let local = t.with_sftp(|_| -> Result<()> {
+                Err(anyhow::Error::new(timed_out()).context("read error on /data/a.txt"))
+            });
+            assert!(local.is_err());
+            assert!(t.session.is_some(), "a local timeout retired the session");
+            t.list_dir(home.path()).unwrap();
+
+            let remote = t.with_sftp(|r| -> Result<()> {
+                r.note_io::<()>(Err(timed_out()))
+                    .context("read error on /srv/a.txt")
+            });
+            assert!(remote.unwrap_err().downcast_ref::<SessionLost>().is_some());
+            assert!(t.session.is_none());
+        });
+    }
+
+    /// Regression: the exclusive create of the remote temp sat inside the scope
+    /// that unlinks the temp on failure, so a clash deleted the file that
+    /// already had the name.
+    #[test]
+    fn an_upload_temp_clash_leaves_the_existing_remote_file() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let (local, remote, tmp) = (
+            files.path().join("src.txt"),
+            files.path().join("a.txt"),
+            files.path().join(".a.txt.part"),
+        );
+        std::fs::write(&local, "payload").unwrap();
+        std::fs::write(&tmp, "someone else's").unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let clash = t.with_sftp(|r| upload_with(r, &local, &remote, &tmp, &mut |_, _| true));
+            assert!(clash.is_err());
+            assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "someone else's");
+            assert!(!remote.exists());
+
+            // Without a clash the same path lands the content and leaves no temp.
+            std::fs::remove_file(&tmp).unwrap();
+            t.with_sftp(|r| upload_with(r, &local, &remote, &tmp, &mut |_, _| true))
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&remote).unwrap(), "payload");
+            assert!(!tmp.exists());
+        });
+    }
+
+    /// Regression: after a failed upload stream the remote file was closed by
+    /// `Drop`, which drops the result, so a close that timed out went unseen:
+    /// the temp cleanup ran on the stalled session, and once the server
+    /// answered again the session stayed in use.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_timing_out_after_a_failed_upload_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        // The sshd processes serving our connection: the listener's descendants.
+        let listener: i32 = std::fs::read_to_string(sshd.dir.path().join("sshd.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let session_pids =
+            move || {
+                let parent_of = |pid: i32| -> Option<i32> {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    stat.rsplit_once(')')?
+                        .1
+                        .split_whitespace()
+                        .nth(1)?
+                        .parse()
+                        .ok()
+                };
+                let all: Vec<i32> = std::fs::read_dir("/proc")
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect();
+                let mut tree = vec![listener];
+                while let Some(next) = all.iter().copied().find(|p| {
+                    !tree.contains(p) && parent_of(*p).is_some_and(|pp| tree.contains(&pp))
+                }) {
+                    tree.push(next);
+                }
+                tree.remove(0);
+                tree
+            };
+        fn signal(pids: &[i32], sig: libc::c_int) {
+            for &pid in pids {
+                // SAFETY: plain kill(2) on processes this test started.
+                unsafe { libc::kill(pid, sig) };
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let (local, remote) = (files.path().join("src.txt"), files.path().join("a.txt"));
+        std::fs::write(&local, "payload").unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            // Close times out at 4 s, the server answers at 6 s, before a
+            // cleanup call on the stalled session would time out (8 s): 2 s of
+            // margin each way under load.
+            t.session.as_ref().unwrap().set_timeout(4_000);
+            // Cancel the upload with the server stalled, so the close of the
+            // temp times out; it answers again before a cleanup call would.
+            let mut stalled = None;
+            let err = t
+                .upload(&local, &remote, &mut |_, _| {
+                    let pids = session_pids();
+                    assert!(!pids.is_empty(), "no sshd session process found");
+                    signal(&pids, libc::SIGSTOP);
+                    stalled = Some(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(6_000));
+                        signal(&pids, libc::SIGCONT);
+                    }));
+                    false
+                })
+                .unwrap_err();
+            stalled.unwrap().join().unwrap();
+            assert!(err.downcast_ref::<SessionLost>().is_some(), "{err:#}");
+            assert!(t.session.is_none(), "the session stayed in use");
+            assert!(format!("{err:#}").contains("the partial upload may remain at"));
+        });
+    }
+
+    /// Regression: every transfer to one destination used the same temp name,
+    /// so two at once wrote into, and truncated, each other's temp file.
+    #[test]
+    fn temp_siblings_are_unique_hidden_siblings() {
+        // Regression: the suffix pushed names close to the limit past 255
+        // bytes, so files that transferred before failed to.
+        for long in ["x".repeat(255), "ж".repeat(127)] {
+            let t = temp_sibling(&Path::new("/srv").join(&long));
+            let name = t.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            let head: String = long.chars().take(60).collect();
+            assert!(name.starts_with(&format!(".{head}")));
+        }
+
+        let dst = Path::new("/srv/a.txt");
+        let (a, b) = (temp_sibling(dst), temp_sibling(dst));
+        assert_ne!(a, b);
+        for t in [&a, &b] {
+            assert_eq!(t.parent(), dst.parent());
+            assert!(t
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".a.txt."));
+        }
+    }
 
     /// Minimal standard-base64 decode — only needed to turn a real `.pub` file
     /// back into the raw key blob `known_hosts_entry` takes. The encoder it

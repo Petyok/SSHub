@@ -384,6 +384,7 @@ impl App {
             &self.hosts,
             self.password_store.as_ref(),
             resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+            jump_is_expanded(entry),
         );
         let config = crate::session::SessionConfig {
             hops,
@@ -439,6 +440,7 @@ impl App {
     }
 
     pub(crate) fn ssh_argv_for_key_push(&self, entry: &HostEntry, remote_cmd: &str) -> Vec<String> {
+        let ssh_config = self.ssh_config_path();
         let mut base_argv = match entry {
             HostEntry::Managed(m) => {
                 // Group defaults apply to key pushes too; a resolution
@@ -450,17 +452,20 @@ impl App {
                 let mut ssh_host = ssh_host;
                 ssh_host.remote_command = None;
                 if m.source == HostSource::SshConfig {
-                    crate::ssh::build_ssh_alias_argv(&ssh_host)
+                    crate::ssh::build_ssh_alias_argv(&ssh_host, &ssh_config)
                 } else {
-                    crate::ssh::build_ssh_argv(&ssh_host)
+                    crate::ssh::with_ssh_config(crate::ssh::build_ssh_argv(&ssh_host), &ssh_config)
                 }
             }
             HostEntry::Legacy { host, .. } => {
                 let mut ssh_host = host.clone();
                 ssh_host.remote_command = None;
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, &ssh_config)
             }
         };
+        // An alias whose ssh_config sets `RemoteCommand` makes ssh refuse the
+        // push command outright; the command line has to clear it.
+        base_argv.splice(1..1, ["-o".to_string(), "RemoteCommand=none".to_string()]);
         base_argv.push("--".into());
         base_argv.push(remote_cmd.to_string());
         base_argv
@@ -656,5 +661,57 @@ impl KeyPush {
             }
             KeyPushState::Cancelled => format!("Push of key {id} to {host} cancelled."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::tests::{host, test_app};
+    use std::process::Command;
+
+    /// Asked of the real ssh: `-G` resolves the argv and exits without
+    /// connecting, and refuses it the way a real push would be refused when
+    /// the alias's config carries a `RemoteCommand`.
+    #[test]
+    fn key_push_argv_clears_a_config_remote_command() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "Host rc-host\n    HostName 192.0.2.11\n    RemoteCommand tmux attach\n",
+        )
+        .unwrap();
+        // The profile's own config, so the argv names it with `-F` and no
+        // other config (an env override from another test) can stand in.
+        let mut app = test_app(vec![("rc-host", host("rc-host"))]);
+        app.profile = Some(crate::profile::ProfilePaths {
+            data_root: dir.path().to_path_buf(),
+            id: "test".into(),
+            name: "dev-lab".into(),
+            config_file: dir.path().join("config.toml"),
+            ssh_config: cfg.clone(),
+            root: dir.path().to_path_buf(),
+            compat: false,
+        });
+        let argv = app.ssh_argv_for_key_push(&app.hosts[0], "true");
+        let cfg_arg = cfg.to_string_lossy();
+        assert!(
+            argv.windows(2).any(|w| w[0] == "-F" && w[1] == cfg_arg),
+            "{argv:?}"
+        );
+        let out = Command::new("ssh")
+            .arg("-G")
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ssh refused the key push argv {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
