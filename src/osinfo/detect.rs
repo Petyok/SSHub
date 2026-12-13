@@ -4,9 +4,10 @@
 //! `Receiver<OsDetectCmd>`, self-terminating when the command `Sender` drops.
 //! For each command it shells a short, non-interactive `ssh` probe that prints
 //! `/etc/os-release` (falling back to `uname -s`), feeds the output through
-//! [`crate::osinfo::parse_os`], and emits an [`OsDetectEvent::Detected`] only
-//! when a canonical id is recognised. Failures are silent — the host's
-//! `os_icon` stays empty and the probe is retried on the next connect.
+//! [`crate::osinfo::parse_os`], and emits [`OsDetectEvent::Detected`] when a
+//! canonical id is recognised, [`OsDetectEvent::Failed`] otherwise. A failure
+//! leaves the host's `os_icon` empty and the probe is retried on the next
+//! connect.
 
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -26,10 +27,12 @@ pub struct OsDetectCmd {
     pub secret: Option<PendingSecret>,
 }
 
-/// Result of a successful OS probe.
+/// Outcome of one OS probe; every command gets exactly one.
 pub enum OsDetectEvent {
     /// A canonical OS id was detected for `host_id`.
     Detected { host_id: i64, os: String },
+    /// The probe failed or its output was not recognised.
+    Failed { host_id: i64 },
 }
 
 /// How the probe is executed. Abstracted so tests can inject canned output
@@ -142,15 +145,17 @@ fn detect_loop<R: ProbeRunner>(
     // The for-loop ends when the command Sender drops, self-terminating the
     // thread.
     for cmd in cmd_rx {
-        let Some(out) = runner.run(&cmd.argv, cmd.secret.as_ref()) else {
-            continue; // probe failed — stay silent
-        };
-        let Some(os) = parse_os(&out) else {
-            continue; // unrecognised — stay silent
-        };
-        let event = OsDetectEvent::Detected {
-            host_id: cmd.host_id,
-            os: os.to_string(),
+        let host_id = cmd.host_id;
+        let event = match runner
+            .run(&cmd.argv, cmd.secret.as_ref())
+            .as_deref()
+            .and_then(parse_os)
+        {
+            Some(os) => OsDetectEvent::Detected {
+                host_id,
+                os: os.to_string(),
+            },
+            None => OsDetectEvent::Failed { host_id },
         };
         if event_tx.send(event).is_err() {
             return; // Receiver dropped, exit thread
@@ -194,6 +199,7 @@ mod tests {
                 assert_eq!(host_id, 42);
                 assert_eq!(os, "ubuntu");
             }
+            OsDetectEvent::Failed { .. } => panic!("expected a Detected event"),
         }
         assert!(rx.recv().is_err(), "no further events after Sender drops");
     }
@@ -255,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_failure_emits_no_event() {
+    fn probe_failure_emits_failed() {
         let runner = MockProbeRunner { output: None };
         let (tx, rx) = spawn_os_detect_worker_with(runner);
         tx.send(OsDetectCmd {
@@ -266,11 +272,17 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        assert!(rx.recv().is_err(), "failed probe must emit nothing");
+        // Without a terminal event the caller's inflight marker is never
+        // cleared and the host is never probed again.
+        assert!(matches!(
+            rx.recv(),
+            Ok(OsDetectEvent::Failed { host_id: 7 })
+        ));
+        assert!(rx.recv().is_err(), "one event per command");
     }
 
     #[test]
-    fn unrecognised_output_emits_no_event() {
+    fn unrecognised_output_emits_failed() {
         let runner = MockProbeRunner {
             output: Some("some totally unrelated banner text\n".to_string()),
         };
@@ -283,6 +295,10 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        assert!(rx.recv().is_err(), "unparsable output must emit nothing");
+        assert!(matches!(
+            rx.recv(),
+            Ok(OsDetectEvent::Failed { host_id: 1 })
+        ));
+        assert!(rx.recv().is_err(), "one event per command");
     }
 }

@@ -285,10 +285,17 @@ impl App {
         Ok(())
     }
 
-    /// Apply a background OS auto-detect result: persist the detected os_icon,
-    /// clear the inflight marker, and reload hosts so the UI reflects it.
+    /// Apply a background OS auto-detect result: clear the inflight marker so
+    /// a failed probe is retried on the next connect; on success persist the
+    /// detected os_icon and reload hosts so the UI reflects it.
     pub fn apply_os_detect(&mut self, ev: crate::osinfo::OsDetectEvent) -> Result<()> {
-        let crate::osinfo::OsDetectEvent::Detected { host_id, os } = ev;
+        let (host_id, os) = match ev {
+            crate::osinfo::OsDetectEvent::Detected { host_id, os } => (host_id, os),
+            crate::osinfo::OsDetectEvent::Failed { host_id } => {
+                self.os_detect_inflight.remove(&host_id);
+                return Ok(());
+            }
+        };
         self.store.update_host(
             host_id,
             &crate::store::HostUpdate {
