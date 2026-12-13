@@ -553,7 +553,7 @@ pub(crate) fn group_form_cursor_follows_the_focused_field() {
         name: "team-prod".into(),
         sort_order: 0,
         default_identity_id: None,
-        default_username: Some("sm-adm".into()),
+        default_username: Some("deploy".into()),
         default_port: None,
         default_proxy_jump: None,
         default_transport: None,
@@ -567,7 +567,7 @@ pub(crate) fn group_form_cursor_follows_the_focused_field() {
     while app.group_form.as_ref().unwrap().field != GroupFormField::Username {
         app.handle_key(key(KeyCode::Down)).unwrap();
     }
-    for _ in 0.."sm-adm".len() + 1 {
+    for _ in 0.."deploy".len() + 1 {
         app.handle_key(key(KeyCode::Backspace)).unwrap();
     }
     assert_eq!(app.group_form.as_ref().unwrap().default_username, "");
