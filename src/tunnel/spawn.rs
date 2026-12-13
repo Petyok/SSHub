@@ -500,7 +500,7 @@ mod tests {
     use super::*;
 
     fn default_ssh_config() -> PathBuf {
-        crate::ssh::expand_tilde("~/.ssh/config")
+        crate::ssh::openssh_default_config().unwrap().to_path_buf()
     }
 
     #[test]

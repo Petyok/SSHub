@@ -13,6 +13,8 @@ pub use export::{
     atomic_write_with_backup, export_launcher_hosts, export_launcher_hosts_to, exported_conf_path,
     exported_conf_path_in, render_launcher_hosts,
 };
+#[cfg(test)]
+pub(crate) use host::openssh_default_config;
 pub use host::{
     build_mosh_alias_argv, build_mosh_argv, build_mosh_from_ssh_argv, build_ssh_alias_argv,
     build_ssh_argv, destination_problem, inject_mosh_ssh_accept_new, safe_ssh_target,

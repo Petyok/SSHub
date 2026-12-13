@@ -3,7 +3,7 @@ use crate::session_transport::SessionTransport;
 use crate::store::{HostSource, NewHost};
 
 fn default_ssh_config() -> std::path::PathBuf {
-    crate::ssh::expand_tilde("~/.ssh/config")
+    crate::ssh::openssh_default_config().unwrap().to_path_buf()
 }
 
 /// Points `app` and its tunnels at a config whose every ssh stops at

@@ -173,12 +173,15 @@ pub fn try_with_ssh_config(
 }
 
 fn selects_config(argv: &[String], ssh_config: &std::path::Path) -> bool {
-    argv.first().map(String::as_str) == Some("ssh")
-        && Some(ssh_config) != OPENSSH_USER_CONFIG.as_deref()
+    argv.first().map(String::as_str) == Some("ssh") && Some(ssh_config) != openssh_default_config()
 }
 
 /// The config ssh reads without `-F`: `.ssh/config` in the home directory of
 /// the passwd entry, which ssh uses instead of `$HOME`.
+pub(crate) fn openssh_default_config() -> Option<&'static std::path::Path> {
+    OPENSSH_USER_CONFIG.as_deref()
+}
+
 static OPENSSH_USER_CONFIG: std::sync::LazyLock<Option<std::path::PathBuf>> =
     std::sync::LazyLock::new(openssh_user_config);
 
@@ -378,7 +381,7 @@ mod tests {
     }
 
     fn default_config() -> std::path::PathBuf {
-        crate::ssh::expand_tilde("~/.ssh/config")
+        openssh_default_config().unwrap().to_path_buf()
     }
 
     #[test]
