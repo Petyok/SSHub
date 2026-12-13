@@ -121,19 +121,8 @@ pub fn run_import(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
                 }
             };
             if dry_run {
-                let parse = if path.is_dir() {
-                    crate::import::putty::parse_sessions_dir(&path)
-                } else {
-                    let bytes = std::fs::read(&path)
-                        .with_context(|| format!("reading {}", path.display()))?;
-                    crate::import::putty::parse_reg(&crate::import::putty::decode_reg_bytes(&bytes))
-                };
-                let preview: Vec<(String, String, String, u16)> = parse
-                    .hosts
-                    .into_iter()
-                    .map(|h| (h.name, h.username, h.hostname, h.port))
-                    .collect();
-                print_dry_run_preview(&preview);
+                let (report, hosts) = crate::import::putty::preview_putty(&path, &ctx.store)?;
+                print_host_import_preview(&report, hosts);
             } else {
                 let report = crate::import::putty::import_putty(&path, &ctx.store)?;
                 print_host_import_report(&report);
@@ -146,15 +135,9 @@ pub fn run_import(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
                 None => fail("import: mremoteng needs a PATH to confCons.xml"),
             };
             if dry_run {
-                let xml = std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                let preview: Vec<(String, String, String, u16)> =
-                    crate::import::mremoteng::parse_conf_cons(&xml)
-                        .hosts
-                        .into_iter()
-                        .map(|h| (h.name, h.username, h.hostname, h.port))
-                        .collect();
-                print_dry_run_preview(&preview);
+                let (report, hosts) =
+                    crate::import::mremoteng::preview_mremoteng(&path, &ctx.store)?;
+                print_host_import_preview(&report, hosts);
             } else {
                 let report = crate::import::mremoteng::import_mremoteng(&path, &ctx.store)?;
                 print_host_import_report(&report);
@@ -249,6 +232,26 @@ fn print_csv_import_report(r: &crate::import::termius_csv::CsvImportReport) {
             r.keyring_failures
         );
     }
+}
+
+/// `--dry-run` for PuTTY / mRemoteNG: the hosts the import would insert, then
+/// what it would skip.
+fn print_host_import_preview(
+    report: &crate::import::HostImportReport,
+    hosts: Vec<crate::store::NewHost>,
+) {
+    let preview: Vec<(String, String, String, u16)> = hosts
+        .into_iter()
+        .map(|h| {
+            let port = h.port.unwrap_or(crate::store::DEFAULT_PORT);
+            (h.name, h.username.unwrap_or_default(), h.address, port)
+        })
+        .collect();
+    print_dry_run_preview(&preview);
+    println!(
+        "{} skipped (already exist), {} skipped (non-ssh), {} skipped (refused)",
+        report.skipped_existing, report.skipped_non_ssh, report.skipped_invalid
+    );
 }
 
 /// Preview printer for `--dry-run`: one `  name  user@host:port` line per host

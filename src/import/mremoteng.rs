@@ -421,45 +421,41 @@ fn resolve_entity(ent: &str) -> Option<char> {
 /// name already exists are skipped (never overwritten). Non-SSH connections are
 /// counted in [`HostImportReport::skipped_non_ssh`].
 pub fn import_mremoteng(path: &Path, store: &LauncherStore) -> Result<HostImportReport> {
+    let (rows, non_ssh) = mremoteng_rows(path)?;
+    Ok(super::import_hosts(store, rows, non_ssh, false)?.0)
+}
+
+/// What [`import_mremoteng`] would do, without writing: the report and the
+/// hosts it would insert.
+pub fn preview_mremoteng(
+    path: &Path,
+    store: &LauncherStore,
+) -> Result<(HostImportReport, Vec<NewHost>)> {
+    let (rows, non_ssh) = mremoteng_rows(path)?;
+    super::import_hosts(store, rows, non_ssh, true)
+}
+
+/// The rows an mRemoteNG import offers, plus how many non-SSH connections it
+/// skipped.
+fn mremoteng_rows(path: &Path) -> Result<(Vec<NewHost>, usize)> {
     let xml =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let parsed = parse_conf_cons(&xml);
-
-    let mut report = HostImportReport {
-        skipped_non_ssh: parsed.non_ssh_skipped,
-        ..Default::default()
-    };
-
-    for host in &parsed.hosts {
-        if store.get_host_by_name(&host.name)?.is_some() {
-            report.skipped_existing += 1;
-            continue;
-        }
-        let username = (!host.username.is_empty()).then(|| host.username.clone());
-        let new_host = NewHost {
-            name: host.name.clone(),
-            address: host.hostname.clone(),
+    let rows = parsed
+        .hosts
+        .into_iter()
+        .map(|host| NewHost {
+            username: (!host.username.is_empty()).then_some(host.username),
+            name: host.name,
+            address: host.hostname,
             port: Some(host.port),
-            username,
-            tags: host.folders.clone(),
+            tags: host.folders,
             notes: Some("Imported from mRemoteNG".into()),
             source: HostSource::Launcher,
             ..Default::default()
-        };
-        // A rejected row is skipped, not fatal: the rest of the file is still
-        // worth importing, and the count says something was dropped.
-        match super::check_destination(&new_host.address, new_host.username.as_deref())
-            .and_then(|()| store.create_host(&new_host))
-        {
-            Ok(_) => report.imported += 1,
-            Err(e) => {
-                eprintln!("sshub: skipping host '{}': {e:#}", host.name);
-                report.skipped_invalid += 1;
-            }
-        }
-    }
-
-    Ok(report)
+        })
+        .collect();
+    Ok((rows, parsed.non_ssh_skipped))
 }
 
 // ---------------------------------------------------------------------------
@@ -613,5 +609,41 @@ mod tests {
         assert_eq!(again.imported, 0);
         assert_eq!(again.skipped_existing, 2);
         assert_eq!(again.skipped_non_ssh, 1);
+    }
+
+    #[test]
+    fn preview_counts_what_the_import_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("confCons.xml");
+        std::fs::write(
+            &path,
+            r#"<mrng:Connections>
+  <Node Name="dev-lab" Type="Connection" Hostname="192.0.2.1" Protocol="SSH2" Port="22" />
+  <Node Name="dest-1" Type="Connection" Hostname="192.0.2.2" Protocol="SSH2" Port="22" />
+  <Node Name="dest-1" Type="Connection" Hostname="192.0.2.3" Protocol="SSH2" Port="22" />
+  <Node Name="-oProxyCommand=x" Type="Connection" Hostname="192.0.2.4" Protocol="SSH2" Port="22" />
+  <Node Name="hop-1" Type="Connection" Hostname="192.0.2.5" Protocol="SSH2" Port="22" />
+</mrng:Connections>"#,
+        )
+        .unwrap();
+        let store = LauncherStore::open_in_memory().unwrap();
+        store
+            .create_host(&NewHost::launcher("dev-lab", "198.51.100.1"))
+            .unwrap();
+
+        let (preview, hosts) = preview_mremoteng(&path, &store).unwrap();
+        assert_eq!(
+            store.list_hosts().unwrap().len(),
+            1,
+            "a preview writes nothing"
+        );
+        let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dest-1", "hop-1"]);
+
+        let report = import_mremoteng(&path, &store).unwrap();
+        assert_eq!(preview, report);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.skipped_existing, 2);
+        assert_eq!(report.skipped_invalid, 1);
     }
 }

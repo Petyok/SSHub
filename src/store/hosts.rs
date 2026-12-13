@@ -945,13 +945,20 @@ pub(super) fn delete_auth_events_since_on(
     )?)
 }
 
-/// Connection-level host insert + reload (caller holds the transaction).
-pub(super) fn create_host_on(conn: &rusqlite::Connection, host: &NewHost) -> Result<ManagedHost> {
+/// The checks [`create_host_on`] makes before it inserts, for an import
+/// preview that must refuse exactly what the import would.
+pub(crate) fn check_new_host(host: &NewHost) -> Result<()> {
     reject_option_like("name", &host.name)?;
     reject_option_like("address", &host.address)?;
     if let Some(user) = &host.username {
         reject_option_like("username", user)?;
     }
+    Ok(())
+}
+
+/// Connection-level host insert + reload (caller holds the transaction).
+pub(super) fn create_host_on(conn: &rusqlite::Connection, host: &NewHost) -> Result<ManagedHost> {
+    check_new_host(host)?;
     let now = now_ts();
     let tags_json = tags_to_json(&host.tags)?;
     let source = host.source.as_str();

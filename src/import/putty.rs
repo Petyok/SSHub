@@ -359,50 +359,43 @@ pub fn decode_reg_bytes(bytes: &[u8]) -> String {
 /// from PuTTY"`). Existing hosts (matched by name) are skipped, as are entries
 /// with an empty name or hostname; non-SSH entries are counted separately.
 pub fn import_putty(path: &Path, store: &LauncherStore) -> Result<HostImportReport> {
+    let (rows, non_ssh) = putty_rows(path)?;
+    Ok(super::import_hosts(store, rows, non_ssh, false)?.0)
+}
+
+/// What [`import_putty`] would do, without writing: the report and the hosts
+/// it would insert.
+pub fn preview_putty(
+    path: &Path,
+    store: &LauncherStore,
+) -> Result<(HostImportReport, Vec<NewHost>)> {
+    let (rows, non_ssh) = putty_rows(path)?;
+    super::import_hosts(store, rows, non_ssh, true)
+}
+
+/// The rows a PuTTY import offers, plus how many non-SSH sessions it skipped.
+fn putty_rows(path: &Path) -> Result<(Vec<NewHost>, usize)> {
     let parse = if path.is_dir() {
         parse_sessions_dir(path)
     } else {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         parse_reg(&decode_reg_bytes(&bytes))
     };
-
-    let mut report = HostImportReport {
-        skipped_non_ssh: parse.non_ssh_skipped,
-        ..Default::default()
-    };
-
-    for host in &parse.hosts {
-        if host.name.is_empty() || host.hostname.is_empty() {
-            continue;
-        }
-        if store.get_host_by_name(&host.name)?.is_some() {
-            report.skipped_existing += 1;
-            continue;
-        }
-        let username = (!host.username.is_empty()).then(|| host.username.clone());
-        let created =
-            super::check_destination(&host.hostname, username.as_deref()).and_then(|()| {
-                store.create_host(&NewHost {
-                    name: host.name.clone(),
-                    address: host.hostname.clone(),
-                    port: Some(host.port),
-                    username,
-                    notes: Some("Imported from PuTTY".into()),
-                    source: HostSource::Launcher,
-                    ..Default::default()
-                })
-            });
-        // Same as the mRemoteNG importer: one refused row does not cost the file.
-        match created {
-            Ok(_) => report.imported += 1,
-            Err(e) => {
-                eprintln!("sshub: skipping host '{}': {e:#}", host.name);
-                report.skipped_invalid += 1;
-            }
-        }
-    }
-
-    Ok(report)
+    let rows = parse
+        .hosts
+        .into_iter()
+        .filter(|host| !host.name.is_empty() && !host.hostname.is_empty())
+        .map(|host| NewHost {
+            username: (!host.username.is_empty()).then_some(host.username),
+            name: host.name,
+            address: host.hostname,
+            port: Some(host.port),
+            notes: Some("Imported from PuTTY".into()),
+            source: HostSource::Launcher,
+            ..Default::default()
+        })
+        .collect();
+    Ok((rows, parse.non_ssh_skipped))
 }
 
 // ---------------------------------------------------------------------------
