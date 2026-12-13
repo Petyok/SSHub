@@ -563,6 +563,18 @@ pub(crate) fn a_launcher_hop_is_answered_for_the_ssh_that_runs_for_its_address()
 
 #[test]
 pub(crate) fn a_group_inherited_identity_is_where_a_remembered_passphrase_goes() {
+    assert_eq!(
+        inherited_identity_passphrase_target(Some("/nonexistent/id_ed25519")),
+        (true, true)
+    );
+    // A keyless identity holds the group's shared login password: a key
+    // passphrase saved there would overwrite it.
+    assert_eq!(inherited_identity_passphrase_target(None), (true, false));
+}
+
+/// Connect a host that inherits an identity (with `key`, or keyless) from its
+/// group: (a session was armed, its passphrase target is that identity).
+fn inherited_identity_passphrase_target(key: Option<&str>) -> (bool, bool) {
     // Nothing listens on port 1: the session only has to exist.
     let mut app = crate::app::tests::test_app(vec![]);
     let identity = app
@@ -570,7 +582,7 @@ pub(crate) fn a_group_inherited_identity_is_where_a_remembered_passphrase_goes()
         .create_identity(&crate::store::NewIdentity {
             name: "ops-admin".into(),
             username: Some("ops".into()),
-            private_key: Some("/nonexistent/id_ed25519".into()),
+            private_key: key.map(Into::into),
             certificate: None,
             sort_order: 0,
             has_password: false,
@@ -592,7 +604,10 @@ pub(crate) fn a_group_inherited_identity_is_where_a_remembered_passphrase_goes()
     let entry = HostEntry::from_managed(app.store().get_host(host.id).unwrap().unwrap());
     app.connect_host_entry(entry).unwrap();
     let auth = app.sessions.last().unwrap().auth.as_ref().unwrap();
-    assert_eq!(auth.identity_id, Some(identity.id));
+    (
+        auth.host_id.is_some(),
+        auth.identity_id == Some(identity.id),
+    )
 }
 
 #[test]

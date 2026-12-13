@@ -157,7 +157,11 @@ impl App {
                         auth.host_id = entry.managed_id();
                         // The identity whose passphrase was looked up above,
                         // group-inherited included: a remembered one lands there.
-                        auth.identity_id = effective_identity.map(|i| i.id);
+                        // A keyless identity's secret is a shared login password,
+                        // never a key passphrase: it is no passphrase target.
+                        auth.identity_id = effective_identity
+                            .filter(|i| i.private_key.is_some())
+                            .map(|i| i.id);
                         // The jump hosts' own saved credentials: a hop that asks
                         // for its password gets that host's, never this one's.
                         if let Some(jump) = resolved.as_ref().and_then(|r| r.proxy_jump.as_deref())
