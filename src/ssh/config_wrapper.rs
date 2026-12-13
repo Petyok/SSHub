@@ -62,7 +62,9 @@ fn link_to(_: &Path) -> std::io::Result<PathBuf> {
 
 /// [`owned_dir`] in `base`; when someone else holds that name (anyone can
 /// pre-create it in a shared temp dir), a fresh private directory in `base`,
-/// made once per process and kept like the links in it.
+/// made once per process and kept like the links in it. It is checked again
+/// on every use: a temp cleaner may remove it, and someone else may then take
+/// its name.
 #[cfg(unix)]
 fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
     use std::collections::BTreeMap;
@@ -74,18 +76,21 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
     }
     let mut fresh = FRESH.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(dir) = fresh.get(base) {
-        return Ok(dir.clone());
+        if check_private(dir).is_ok() {
+            return Ok(dir.clone());
+        }
+        fresh.remove(base);
     }
     let uid = unsafe { libc::getuid() };
     // Created owner-only under a random name nobody can have taken.
     let dir = tempfile::Builder::new()
         .prefix(&format!("sshub-{uid}-"))
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(base)?
-        .keep();
-    if !shell_safe(&dir) {
+        .tempdir_in(base)?;
+    if !shell_safe(dir.path()) {
         return Err(std::io::Error::other("runtime directory is not shell-safe"));
     }
+    let dir = dir.keep();
     fresh.insert(base.to_path_buf(), dir.clone());
     Ok(dir)
 }
@@ -95,7 +100,7 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
 /// it is a real directory we own that nobody else can write.
 #[cfg(unix)]
 fn owned_dir(base: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     let uid = unsafe { libc::getuid() };
     let dir = base.join(format!("sshub-{uid}"));
     if !shell_safe(&dir) {
@@ -106,14 +111,23 @@ fn owned_dir(base: &Path) -> std::io::Result<PathBuf> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let meta = std::fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+    check_private(&dir)?;
+    Ok(dir)
+}
+
+/// `dir` is a real directory (not a link) of this user that nobody else can
+/// write.
+#[cfg(unix)]
+fn check_private(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
         return Err(std::io::Error::other(format!(
             "{} is not a private directory of this user",
             dir.display()
         )));
     }
-    Ok(dir)
+    Ok(())
 }
 
 /// The link to `ssh_config` (made absolute: a link resolves relative targets
@@ -175,6 +189,46 @@ mod tests {
         );
         // One per process, not one per argv.
         assert_eq!(private_dir(base.path()).unwrap(), dir);
+    }
+
+    /// The fresh directory is remembered, but trusted only while it still is
+    /// one: removed by a temp cleaner, swapped for a link or opened up, it is
+    /// replaced instead of reused.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_runtime_dir_that_changed_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let taken = owned_dir(base.path()).unwrap();
+        std::fs::set_permissions(&taken, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+
+        let removed = private_dir(base.path()).unwrap();
+        std::fs::remove_dir(&removed).unwrap();
+        let linked = private_dir(base.path()).unwrap();
+        assert_ne!(linked, removed);
+        std::fs::remove_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        let opened = private_dir(base.path()).unwrap();
+        assert_ne!(opened, linked);
+        std::fs::set_permissions(&opened, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fresh = private_dir(base.path()).unwrap();
+        assert_ne!(fresh, opened);
+        assert!(check_private(&fresh).is_ok());
+    }
+
+    /// A base whose fresh directory would not be shell-safe gets none: no
+    /// directory is left behind for the link that could not be made.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_base_that_is_not_shell_safe_is_left_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("run d");
+        std::fs::create_dir(&base).unwrap();
+        for _ in 0..2 {
+            assert!(private_dir(&base).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
     }
 
     /// What the real ssh reads through the `-F` the argv gets for `config`,
