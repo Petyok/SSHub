@@ -120,6 +120,32 @@ impl ProfileState {
     }
 }
 
+/// Lock `state.toml` against other instances and replace `state` with what is
+/// on disk. Profile mutations must start from this: a picker's cached state
+/// may predate another instance's rename, and acting on it (or saving it back
+/// whole) would delete or drop that instance's profiles. Held until the
+/// returned file is dropped.
+fn lock_and_reload_state(roots: &RootDirs, state: &mut ProfileState) -> Result<std::fs::File> {
+    std::fs::create_dir_all(&roots.data_root)?;
+    let lock_path = ProfileState::state_path(&roots.data_root).with_extension("toml.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    if let Some(fresh) = ProfileState::load(&roots.data_root)? {
+        *state = fresh;
+    }
+    Ok(file)
+}
+
 fn write_exclusive_private(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     if path.exists() {
@@ -675,6 +701,7 @@ pub fn create_profile(
 ) -> Result<ProfileRecord> {
     let name = name.trim().to_string();
     validate_profile_name(&name)?;
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.by_name(&name).is_none(),
         "profile '{name}' already exists"
@@ -746,6 +773,7 @@ pub fn rename_profile(
 ) -> Result<()> {
     let new_name = new_name.trim().to_string();
     validate_profile_name(&new_name)?;
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.by_name(&new_name).is_none(),
         "profile '{new_name}' already exists"
@@ -800,6 +828,7 @@ pub fn delete_profile_with_store(
     id: &str,
     credential_store: &dyn crate::credentials::PasswordStore,
 ) -> Result<()> {
+    let _lock = lock_and_reload_state(roots, state)?;
     anyhow::ensure!(
         state.profiles.len() > 1,
         "cannot delete the last remaining profile"
@@ -818,6 +847,14 @@ pub fn delete_profile_with_store(
             "profile path is not a directory: {}",
             dir.display()
         );
+        // A directory stamped with another id is not this profile's.
+        if let Some(found) = migrate::read_profile_id(&dir) {
+            anyhow::ensure!(
+                found == record.id,
+                "profile directory {} belongs to another profile",
+                dir.display()
+            );
+        }
     }
 
     stop_profile_tunnels(&dir)?;
@@ -1080,6 +1117,37 @@ mod tests {
             .data_root
             .join("profiles/missing/launcher.db")
             .exists());
+    }
+
+    #[test]
+    fn stale_state_delete_never_removes_a_replacement_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let mut live = ensure_layout(&roots).unwrap();
+        let work = create_profile(&roots, &mut live, "work").unwrap();
+        let mut stale = live.clone();
+
+        rename_profile(&roots, &mut live, &work.id, "client").unwrap();
+        let replacement = create_profile(&roots, &mut live, "work").unwrap();
+
+        delete_profile_with_store(
+            &roots,
+            &mut stale,
+            &work.id,
+            &crate::credentials::NoopPasswordStore,
+        )
+        .unwrap();
+
+        let work_dir = ProfilePaths::profile_dir(&roots.data_root, "work");
+        assert_eq!(
+            migrate::read_profile_id(&work_dir).as_deref(),
+            Some(replacement.id.as_str())
+        );
+        assert!(!ProfilePaths::profile_dir(&roots.data_root, "client").exists());
+        let saved = ProfileState::load(&roots.data_root).unwrap().unwrap();
+        assert!(saved.by_id(&work.id).is_none());
+        assert!(saved.by_id(&replacement.id).is_some());
+        assert_eq!(saved, stale);
     }
 
     #[test]
