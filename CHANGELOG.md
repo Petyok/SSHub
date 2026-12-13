@@ -15,10 +15,11 @@ All notable changes to SSHub are documented in this file.
 - **Stored passwords stay with their own hosts** - `sshub db purge` now deletes
   the stored passwords and passphrases of the purged hosts and identities, so a
   host created afterwards can no longer pick up an old host's password; it
-  warns when it cannot (unreadable database, keyring not reachable). Moving
-  `credentials.json` into the OS keyring no longer loses a password saved at the
-  same moment, and a partial failure no longer writes old passwords over newer
-  ones on the next start. A failed identity or host edit puts the previous
+  warns when it cannot (unreadable database, keyring not reachable) instead of
+  reporting them deleted. Moving `credentials.json` into the OS keyring no
+  longer loses a password saved at the same moment, and a partial failure no
+  longer writes old passwords over newer ones on the next start. A failed
+  identity or host edit puts the previous
   secret back, `host edit --clear-password` clears the password flag, and
   `host add`, `host edit` and the Termius import exit non-zero when a password
   could not be stored. `identity add --password-stdin`, key generation and the
@@ -28,9 +29,11 @@ All notable changes to SSHub are documented in this file.
 - **Profiles and profile moves keep your data** - deleting a profile from a
   picker opened before another SSHub window renamed it no longer deletes the
   wrong profile. A profile move keeps hosts whose inherited group identity
-  could not carry its passphrase, keeps hosts, identities, groups and tunnels
-  edited in another window during the move, keeps audit events written
-  meanwhile, and moves only the chosen tunnel when several share a label.
+  could not carry its passphrase, keeps hosts (a changed password included),
+  identities, groups and tunnels edited in another window during the move (an
+  edited tunnel together with its host), never loses an identity or group moved
+  next to a host that stays behind, keeps audit events written meanwhile, and
+  moves only the chosen tunnel when several share a label.
 
 - **SFTP transfers** - an upload never deletes the existing remote file when
   replacing it fails, and concurrent transfers to the same file no longer share
@@ -39,7 +42,12 @@ All notable changes to SSHub are documented in this file.
   directory that cannot be listed no longer loops, a stalled server times out
   instead of hanging (SFTP then asks you to reconnect rather than reuse a
   connection it can no longer trust), and stopping a transfer takes effect
-  mid-file. Hosts with `ProxyJump none` open in SFTP.
+  mid-file. When a transfer fails because the server stopped answering, its
+  message (which says where a partial upload was left) is no longer replaced by
+  the follow-up "reconnect" listing error. A file on a slow local network mount
+  no longer closes the SFTP session, and stopping a server-to-server transfer
+  while the second server disconnects no longer leaves the browser looking
+  busy. Hosts with `ProxyJump none` open in SFTP.
 
 - **Host keys and OS detection** - OS auto-detection runs after you have
   logged in, so it never saves a host key on its own and works on the first
@@ -48,9 +56,11 @@ All notable changes to SSHub are documented in this file.
   for systems it cannot recognise.
 
 - **Profile ssh config** - hosts and jump hosts from a profile's own ssh config
-  (`[ssh] config_path`) now connect, broadcast, push keys, run tunnels and
-  connection tests against that config instead of `~/.ssh/config`, also when
-  its path contains spaces.
+  (`[ssh] config_path` or `SSHUB_SSH_CONFIG`) now connect, broadcast, push keys,
+  run tunnels and connection tests against that config instead of
+  `~/.ssh/config`, also when its path contains spaces or other special
+  characters. Such hosts no longer read the system-wide `/etc/ssh/ssh_config`;
+  put shared settings in the profile's config (`Host *`).
 
 - **Tunnels** - a tunnel refuses to start or reconnect when its group route
   cannot be resolved, instead of connecting without the jump host. Tunnels use
