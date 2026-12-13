@@ -101,16 +101,20 @@ impl CliContext {
             .with_context(|| format!("identity '{name}' not found"))
     }
 
-    /// Resolve a tunnel by numeric id, label, or local port. Ambiguity is an error.
+    /// Resolve a tunnel by numeric id, label, or local port. A number is an id
+    /// first, then a local port. Ambiguity is an error.
     pub fn resolve_tunnel(&self, token: &str) -> Result<Tunnel> {
         if let Ok(id) = token.parse::<i64>() {
-            return self
-                .store
-                .get_tunnel(id)?
-                .with_context(|| format!("tunnel {id} not found"));
-        }
-        if let Ok(port) = token.parse::<u16>() {
-            let matches = self.store.find_tunnels_by_local_port(port)?;
+            if let Some(tunnel) = self.store.get_tunnel(id)? {
+                return Ok(tunnel);
+            }
+            let matches = match u16::try_from(id) {
+                Ok(port) => self.store.find_tunnels_by_local_port(port)?,
+                Err(_) => Vec::new(),
+            };
+            if matches.is_empty() {
+                anyhow::bail!("no tunnel with id or local port {id}");
+            }
             return pick_tunnel(matches, "local-port");
         }
         let matches = self.store.find_tunnels_by_label(token)?;
@@ -200,6 +204,27 @@ pub(crate) mod tests {
         }
         drop(store);
         CliContext::bootstrap_with(paths).unwrap()
+    }
+
+    #[test]
+    fn a_number_that_is_no_tunnel_id_selects_by_local_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = bootstrapped(dir.path(), &[]);
+        let id = ctx
+            .store
+            .create_tunnel(&crate::store::NewTunnel {
+                host_id: None,
+                tunnel_type: crate::store::TunnelType::Local,
+                local_port: 15432,
+                remote_host: "localhost".into(),
+                remote_port: 5432,
+                label: None,
+                auto_connect: false,
+            })
+            .unwrap();
+        assert_eq!(ctx.resolve_tunnel("15432").unwrap().id, id);
+        assert_eq!(ctx.resolve_tunnel(&id.to_string()).unwrap().id, id);
+        assert!(ctx.resolve_tunnel("15433").is_err());
     }
 
     /// #135: opening the store probes the OS keyring, which blocks forever on
