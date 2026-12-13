@@ -377,7 +377,10 @@ impl SftpTransport for Ssh2Transport {
         // an aborted/failed transfer never truncates an existing local file.
         let tmp = temp_sibling(local);
         let stream = (|| -> Result<()> {
-            let mut out = std::fs::File::create(&tmp)
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
                 .with_context(|| format!("failed to create local {}", tmp.display()))?;
             let mut buf = vec![0u8; CHUNK];
             let mut transferred: u64 = 0;
@@ -425,7 +428,12 @@ impl SftpTransport for Ssh2Transport {
         let tmp = temp_sibling(remote);
         let stream = (|| -> Result<()> {
             let mut remote_file = sftp
-                .create(&tmp)
+                .open_mode(
+                    &tmp,
+                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+                    0o644,
+                    ssh2::OpenType::File,
+                )
                 .with_context(|| format!("failed to create remote {}", tmp.display()))?;
             let mut buf = vec![0u8; CHUNK];
             let mut transferred: u64 = 0;
@@ -446,20 +454,8 @@ impl SftpTransport for Ssh2Transport {
             Ok(())
         })();
         match stream {
-            Ok(()) => {
-                // Prefer an atomic overwrite; fall back to unlink+rename for SFTP
-                // servers without the posix-rename/overwrite extension.
-                let renamed = sftp
-                    .rename(&tmp, remote, Some(ssh2::RenameFlags::OVERWRITE))
-                    .or_else(|_| {
-                        let _ = sftp.unlink(remote);
-                        sftp.rename(&tmp, remote, None)
-                    });
-                if renamed.is_err() {
-                    let _ = sftp.unlink(&tmp);
-                }
-                renamed.with_context(|| format!("failed to finalize remote {}", remote.display()))
-            }
+            Ok(()) => finalize_upload(sftp, &tmp, remote)
+                .with_context(|| format!("failed to finalize remote {}", remote.display())),
             Err(e) => {
                 let _ = sftp.unlink(&tmp);
                 Err(e)
@@ -514,6 +510,76 @@ impl SftpTransport for Ssh2Transport {
     }
 }
 
+/// The remote calls upload finalization makes, so its fallback can be tested
+/// without a server.
+trait FinalizeFs {
+    /// Rename; with `overwrite` false the server must refuse an existing `to`.
+    fn rename(&self, from: &Path, to: &Path, overwrite: bool) -> Result<()>;
+    /// `Some(is_dir)` when `path` exists (a symlink is not followed).
+    fn kind(&self, path: &Path) -> Option<bool>;
+    fn unlink(&self, path: &Path) -> Result<()>;
+}
+
+impl FinalizeFs for ssh2::Sftp {
+    fn rename(&self, from: &Path, to: &Path, overwrite: bool) -> Result<()> {
+        // `None` would mean libssh2's default, which includes OVERWRITE.
+        let flags = if overwrite {
+            ssh2::RenameFlags::OVERWRITE
+        } else {
+            ssh2::RenameFlags::empty()
+        };
+        Ok(ssh2::Sftp::rename(self, from, to, Some(flags))?)
+    }
+
+    fn kind(&self, path: &Path) -> Option<bool> {
+        self.lstat(path).ok().map(|s| s.is_dir())
+    }
+
+    fn unlink(&self, path: &Path) -> Result<()> {
+        Ok(ssh2::Sftp::unlink(self, path)?)
+    }
+}
+
+/// Move a finished upload from `tmp` onto `remote`. The existing file is never
+/// removed before its replacement is in place: SFTP v3 servers (OpenSSH) cannot
+/// rename over an existing file, so the old one is first moved aside, then
+/// deleted only once the new one landed, or moved back if it did not. `tmp` is
+/// removed on failure.
+fn finalize_upload(fs: &dyn FinalizeFs, tmp: &Path, remote: &Path) -> Result<()> {
+    let Err(err) = fs.rename(tmp, remote, true) else {
+        return Ok(());
+    };
+    // Nothing to overwrite (or a directory, which is not ours to replace): the
+    // error was not about overwriting.
+    if fs.kind(remote) != Some(false) {
+        let _ = fs.unlink(tmp);
+        return Err(err);
+    }
+    let aside = temp_sibling(remote);
+    if let Err(e) = fs.rename(remote, &aside, false) {
+        let _ = fs.unlink(tmp);
+        return Err(e);
+    }
+    match fs.rename(tmp, remote, false) {
+        Ok(()) => {
+            let _ = fs.unlink(&aside);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs.unlink(tmp);
+            if let Err(restore) = fs.rename(&aside, remote, false) {
+                return Err(e).with_context(|| {
+                    format!(
+                        "the previous file is kept as {} (moving it back failed: {restore:#})",
+                        aside.display()
+                    )
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
 /// S_IFLNK (0o120000) in the file-type bits of the mode. `readdir` returns
 /// lstat-style attributes, so this identifies the link itself, not its target.
 fn is_symlink(stat: &ssh2::FileStat) -> bool {
@@ -548,12 +614,24 @@ fn remove_dir_recursive(sftp: &ssh2::Sftp, dir: &Path) -> Result<()> {
 }
 
 /// A hidden sibling temp path next to `path`, for atomic write-then-rename.
+/// Unique per call, so concurrent transfers to one destination never share a
+/// temp; callers still create it exclusively, so a clash fails instead of
+/// clobbering a file that happens to have the name.
 fn temp_sibling(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_name = format!(".{name}.sshub-part");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_name = format!(
+        ".{name}.{}-{}-{nanos}.sshub-part",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     match path.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -628,6 +706,96 @@ fn b64encode(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// A remote filesystem that, like an SFTP v3 server, never renames over an
+    /// existing file. Any rename *from* `broken` fails, to stand in for the
+    /// replacement rename failing part-way.
+    struct V3Fs {
+        files: std::cell::RefCell<std::collections::HashMap<PathBuf, &'static str>>,
+        broken: Option<PathBuf>,
+    }
+
+    impl V3Fs {
+        fn new(files: &[(&str, &'static str)], broken: Option<&str>) -> Self {
+            Self {
+                files: std::cell::RefCell::new(
+                    files.iter().map(|(p, c)| (PathBuf::from(p), *c)).collect(),
+                ),
+                broken: broken.map(PathBuf::from),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<(PathBuf, &'static str)> {
+            let mut v: Vec<_> = self.files.borrow().clone().into_iter().collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl FinalizeFs for V3Fs {
+        fn rename(&self, from: &Path, to: &Path, _overwrite: bool) -> Result<()> {
+            let mut files = self.files.borrow_mut();
+            if self.broken.as_deref() == Some(from) || files.contains_key(to) {
+                return Err(anyhow!("failure"));
+            }
+            let content = files.remove(from).ok_or_else(|| anyhow!("no such file"))?;
+            files.insert(to.to_path_buf(), content);
+            Ok(())
+        }
+
+        fn kind(&self, path: &Path) -> Option<bool> {
+            self.files.borrow().contains_key(path).then_some(false)
+        }
+
+        fn unlink(&self, path: &Path) -> Result<()> {
+            self.files.borrow_mut().remove(path);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn upload_replaces_an_existing_file_without_an_overwrite_rename() {
+        let fs = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).unwrap();
+        assert_eq!(fs.snapshot(), vec![(PathBuf::from("/srv/a.txt"), "new")]);
+    }
+
+    /// Regression: the fallback used to delete the existing file before the
+    /// replacement rename, so when that rename failed both the old file and the
+    /// upload were gone.
+    #[test]
+    fn a_failed_upload_finalize_keeps_the_existing_file() {
+        let fs = V3Fs::new(
+            &[("/srv/.part", "new"), ("/srv/a.txt", "old")],
+            Some("/srv/.part"),
+        );
+        assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
+        assert_eq!(fs.snapshot(), vec![(PathBuf::from("/srv/a.txt"), "old")]);
+    }
+
+    #[test]
+    fn a_failed_upload_finalize_with_no_existing_file_cleans_up() {
+        let fs = V3Fs::new(&[("/srv/.part", "new")], Some("/srv/.part"));
+        assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
+        assert!(fs.snapshot().is_empty());
+    }
+
+    /// Regression: every transfer to one destination used the same temp name,
+    /// so two at once wrote into, and truncated, each other's temp file.
+    #[test]
+    fn temp_siblings_are_unique_hidden_siblings() {
+        let dst = Path::new("/srv/a.txt");
+        let (a, b) = (temp_sibling(dst), temp_sibling(dst));
+        assert_ne!(a, b);
+        for t in [&a, &b] {
+            assert_eq!(t.parent(), dst.parent());
+            assert!(t
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".a.txt."));
+        }
+    }
 
     /// Minimal standard-base64 decode — only needed to turn a real `.pub` file
     /// back into the raw key blob `known_hosts_entry` takes. The encoder it
