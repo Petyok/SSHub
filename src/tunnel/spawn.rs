@@ -230,9 +230,16 @@ pub fn write_tunnel_pid(path: &Path, pid: u32) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))?;
     // The start time rides on the second line so a recycled pid can be told
     // from the process that was started (`tunnel_pid_alive`).
-    match process_start(pid) {
-        Some(start) => write!(f, "{pid}\n{start}")?,
-        None => write!(f, "{pid}")?,
+    let written = match process_start(pid) {
+        Some(start) => write!(f, "{pid}\n{start}"),
+        None => write!(f, "{pid}"),
+    };
+    if let Err(e) = written {
+        // The file is ours (created just now): a truncated one would make
+        // every later start, stop and delete fail on an unreadable pid.
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e).with_context(|| format!("write {}", path.display()));
     }
     secure_fs::restrict_file(path);
     Ok(())
