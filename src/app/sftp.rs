@@ -893,7 +893,7 @@ impl App {
     pub(crate) fn sftp_connect_to(&mut self, entry: HostEntry) -> Result<()> {
         let ssh_host = sftp_ssh_host(self.resolver.as_ref(), &self.store, &entry);
 
-        if ssh_host.proxy_jump.is_some() {
+        if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
             self.host_notice =
                 Some("SFTP via ProxyJump isn't supported yet — pick a direct host.".into());
             return Ok(());
@@ -1004,7 +1004,7 @@ impl App {
             return Ok(());
         }
         let ssh_host = sftp_ssh_host(self.resolver.as_ref(), &self.store, &entry);
-        if ssh_host.proxy_jump.is_some() {
+        if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
             self.host_notice =
                 Some("SFTP via ProxyJump isn't supported yet — pick a direct host.".into());
             return Ok(());

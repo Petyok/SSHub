@@ -63,6 +63,15 @@ pub trait SftpTransport {
     fn chmod(&mut self, path: &Path, mode: u32) -> Result<()>;
 }
 
+/// Whether reaching `host` needs a ProxyJump, which this transport cannot
+/// chain. `none` is OpenSSH's explicit "connect directly" (it cancels an
+/// inherited jump), so it is no jump at all.
+pub fn needs_proxy_jump(host: &SshHost) -> bool {
+    host.proxy_jump
+        .as_deref()
+        .is_some_and(|j| !crate::map::is_jump_none(j))
+}
+
 /// Chunk size for streaming transfers (also the progress throttle granularity).
 const CHUNK: usize = 64 * 1024;
 
@@ -277,7 +286,7 @@ impl Ssh2Transport {
 
 impl SftpTransport for Ssh2Transport {
     fn connect(&mut self) -> Result<()> {
-        if self.host.proxy_jump.is_some() {
+        if needs_proxy_jump(&self.host) {
             return Err(anyhow!("SFTP via ProxyJump isn't supported yet"));
         }
 

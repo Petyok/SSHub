@@ -31,6 +31,29 @@ pub(crate) fn sftp_picker_search_connects_to_filtered_host() {
     assert_eq!(app.sftp_host.as_deref(), Some("charlie"));
 }
 
+/// Regression: `ProxyJump none` is an explicit direct connection (it cancels an
+/// inherited jump), so SFTP must open it rather than refuse it as a jump host.
+#[test]
+fn sftp_opens_a_host_whose_jump_is_none() {
+    let mut app = test_app(vec![]);
+    let mut nh = NewHost::launcher("dest-1", "192.0.2.10");
+    nh.proxy_jump = Some("none".into());
+    app.store().create_host(&nh).unwrap();
+    app.reload_hosts().unwrap();
+    let entry = app
+        .hosts
+        .iter()
+        .find(|h| h.name() == "dest-1")
+        .cloned()
+        .unwrap();
+
+    app.sftp_connect_to(entry).unwrap();
+
+    assert_eq!(app.host_notice, None);
+    assert_eq!(app.sftp_host.as_deref(), Some("dest-1"));
+    app.sftp_disconnect();
+}
+
 /// The SFTP progress bar sweeps toward the worker's chunked figure (#35),
 /// settles on it, and resets outright when the queue moves to the next file.
 #[test]
