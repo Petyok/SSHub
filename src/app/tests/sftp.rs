@@ -389,6 +389,37 @@ fn failed_transfer_stays_queued_after_the_run() {
     assert_eq!(app.sftp.as_ref().unwrap().queue, vec![item("a.bin")]);
 }
 
+/// Regression: a failed listing used to re-list the panes like any other
+/// error. When the current directory itself can no longer be listed, that
+/// re-list failed too and the two sides looped forever.
+#[test]
+fn failed_listing_is_not_listed_again() {
+    use crate::sftp::model::SftpState;
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    let (tx, rx) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    app.sftp = Some(state);
+
+    app.apply_sftp_event(SftpEvent::ListFailed("permission denied".into()));
+    app.apply_sftp_event_left(SftpEvent::ListFailed("no such file".into()));
+
+    assert!(rx.try_recv().is_err(), "the right pane was listed again");
+    assert!(
+        rx_left.try_recv().is_err(),
+        "the left pane was listed again"
+    );
+    assert_eq!(
+        app.sftp.as_ref().unwrap().notice.as_deref(),
+        Some("no such file")
+    );
+}
+
 /// The dotfile setting survives a restart: it is written to `ui_state` on
 /// toggle and read back when the next session builds its browser.
 #[test]

@@ -70,7 +70,11 @@ pub enum SftpEvent {
     /// A remote file operation (remove/mkdir/rename) succeeded; the UI should
     /// refresh its panes.
     OpDone,
-    /// A recoverable error for the last command (listing/transfer/op).
+    /// A `ListDir` failed. Kept apart from `Error` because the usual answer to
+    /// an error is to re-list the panes, which for an unlistable directory
+    /// would only fail again, forever.
+    ListFailed(String),
+    /// A recoverable error for the last transfer or remote op.
     Error(String),
 }
 
@@ -117,7 +121,7 @@ fn worker_loop(
                 }
                 let evt = match transport.list_dir(&path) {
                     Ok(entries) => SftpEvent::DirListing(side, path, entries),
-                    Err(e) => SftpEvent::Error(format!("{e:#}")),
+                    Err(e) => SftpEvent::ListFailed(format!("{e:#}")),
                 };
                 if evt_tx.send(evt).is_err() {
                     return;
@@ -761,7 +765,7 @@ mod tests {
 
     #[test]
     fn list_dir_error_is_recoverable() {
-        // No canned listing for this path → Error event, loop keeps going.
+        // No canned listing for this path → ListFailed event, loop keeps going.
         let mut t = MockTransport::new(0);
         let events = drive(
             &mut t,
@@ -771,7 +775,7 @@ mod tests {
             )],
         );
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], SftpEvent::Error(_)));
+        assert!(matches!(events[0], SftpEvent::ListFailed(_)));
     }
 
     #[test]

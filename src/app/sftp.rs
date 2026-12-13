@@ -1423,6 +1423,7 @@ impl App {
                 }
             }
             SftpEvent::OpDone => self.sftp_refresh_panes(),
+            SftpEvent::ListFailed(msg) => self.sftp_notice(&msg),
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
                 self.sftp_relay_abort(&msg);
@@ -1543,6 +1544,8 @@ impl App {
                 // A remote remove/mkdir/rename landed — re-list so it shows.
                 self.sftp_refresh_panes();
             }
+            // No re-list here: the directory that just failed would fail again.
+            SftpEvent::ListFailed(msg) => self.sftp_notice(&msg),
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
                 self.sftp_relay_abort(&msg);

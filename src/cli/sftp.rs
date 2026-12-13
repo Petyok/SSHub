@@ -142,7 +142,7 @@ fn cmd_ls(ctx: &CliContext, args: &[String]) -> Result<i32> {
                 }
                 return Ok(0);
             }
-            Ok(SftpEvent::Error(e)) => {
+            Ok(SftpEvent::ListFailed(e)) => {
                 eprintln!("sshub: {e}");
                 return Ok(1);
             }
