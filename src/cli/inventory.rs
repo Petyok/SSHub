@@ -200,9 +200,8 @@ pub fn run_export(ctx: &CliContext, args: &[String]) -> Result<i32> {
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
+            secure_fs::create_dir_private(parent)
                 .with_context(|| format!("create export directory {}", parent.display()))?;
-            secure_fs::restrict_dir(parent);
         }
     }
 

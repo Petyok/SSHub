@@ -133,9 +133,8 @@ fn write_cache(path: &str, names: &[String]) -> Result<()> {
     let p = PathBuf::from(path);
     if let Some(parent) = p.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
+            secure_fs::create_dir_private(parent)
                 .with_context(|| format!("create cache directory {}", parent.display()))?;
-            secure_fs::restrict_dir(parent);
         }
     }
     let mut body = String::from(CACHE_HEADER);
