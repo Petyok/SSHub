@@ -1113,6 +1113,15 @@ impl App {
     /// worker (async, applied on the `DirListing` event); local listings are
     /// read synchronously from the filesystem here.
     fn sftp_navigate(&mut self, side: Side, path: PathBuf) {
+        // Moving on (by key, click or the go-to prompt) after a failed run
+        // means its notice was seen: this listing's failure may show.
+        if !self
+            .sftp
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::sftp::model::Phase::Running)
+        {
+            self.sftp_run_failed = false;
+        }
         match side {
             Side::Remote => {
                 // Don't touch cwd/entries optimistically: the DirListing event
@@ -1436,6 +1445,7 @@ impl App {
         // Their workers are gone; nothing they owed will arrive.
         self.sftp_swallow_done = 0;
         self.sftp_swallow_done2 = 0;
+        self.sftp_run_failed = false;
     }
 
     /// An async connect failure lands whenever the handshake gives up, so it

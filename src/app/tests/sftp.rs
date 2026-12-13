@@ -566,6 +566,65 @@ fn a_failed_run_keeps_its_notice_over_the_relist_failure() {
     assert_eq!(notice(&app), "the upload may remain at /data/.b.part");
 }
 
+/// Regression: only a key in the browser released a failed operation's hold on
+/// listing failures. Opening a directory by double click, or closing the
+/// session and opening another, left every later listing failure silent.
+#[test]
+fn a_double_click_or_a_new_session_lets_listing_failures_show_again() {
+    use crate::sftp::model::{FileEntry, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    app.active_tab = 1;
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let mut state = SftpState::new("/srv", "/data");
+    state.remote.set_entries(vec![FileEntry {
+        name: "logs-dir".into(),
+        is_dir: true,
+        size: 0,
+        is_symlink: false,
+        perm: None,
+    }]);
+    app.sftp = Some(state);
+    let notice = |app: &App| app.sftp.as_ref().unwrap().notice.clone();
+
+    app.apply_sftp_event(SftpEvent::Error("delete /srv/a.bin: denied".into()));
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app).as_deref(), Some("delete /srv/a.bin: denied"));
+
+    app.terminal_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| crate::tui::render(f, &app)).unwrap();
+    let (x, y) = crate::test_support::find_text(term.backend().buffer(), "logs-dir");
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ]
+    .repeat(2)
+    {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::empty(),
+        })
+        .unwrap();
+    }
+    app.apply_sftp_event(SftpEvent::ListFailed("permission denied".into()));
+    assert_eq!(notice(&app).as_deref(), Some("permission denied"));
+
+    // An error lands while the disconnect is being confirmed; the next
+    // session must not inherit its hold.
+    app.apply_sftp_event(SftpEvent::Error("delete /srv/b.bin: denied".into()));
+    app.sftp_disconnect();
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp = Some(SftpState::new("/srv", "/data"));
+    app.apply_sftp_event(SftpEvent::ListFailed("no such file".into()));
+    assert_eq!(notice(&app).as_deref(), Some("no such file"));
+}
+
 /// Regression: a queued transfer holds bare paths, so switching the left pane
 /// to another endpoint used to retarget it: a download staged into a second
 /// server ran against the local disk instead.
