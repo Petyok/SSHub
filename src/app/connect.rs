@@ -259,40 +259,72 @@ impl App {
         self.auth_cache_updated = std::time::Instant::now() - std::time::Duration::from_secs(60);
         self.refresh_auth_cache();
 
-        // Kick off a background OS auto-detect probe for managed hosts whose
-        // os_icon is still empty. Only Managed hosts carry a stable host_id;
-        // Legacy/ssh_config hosts are skipped. Guarded by the inflight set so a
-        // rapid re-connect doesn't spawn duplicate probes.
-        if let Some(m) = entry.managed() {
+        // Queue a background OS auto-detect probe for managed hosts whose
+        // os_icon is still empty; it runs once this session has authenticated
+        // (the host key is then the one the user accepted). Only Managed hosts
+        // carry a stable host_id; Legacy/ssh_config hosts are skipped. mosh has
+        // no one-shot mode. Guarded by the inflight set so a rapid re-connect
+        // doesn't queue duplicate probes.
+        if let (Some(m), Some(session_id)) = (entry.managed(), self.sessions.last().map(|s| s.id)) {
             let empty = m.os_icon.as_deref().is_none_or(|s| s.is_empty());
-            if empty && !self.os_detect_inflight.contains(&m.id) {
-                if let Some(tx) = self.os_detect_tx.as_ref() {
-                    // Already resolved above: a second lookup would raise a
-                    // second Secret Service confirm prompt for a #142 host.
-                    let secret = pending_secret.clone();
-                    let argv = match resolved.as_ref() {
-                        Some(r) => resolved_session_argv(m, r, &ssh_config),
-                        None => ssh_argv_for_entry(&entry, &ssh_config),
-                    };
-                    if tx
-                        .send(crate::osinfo::OsDetectCmd {
-                            host_id: m.id,
-                            argv,
-                            secret,
-                        })
-                        .is_ok()
-                    {
-                        self.os_detect_inflight.insert(m.id);
-                    }
-                }
+            let argv = match resolved.as_ref() {
+                Some(r) => resolved_session_argv(m, r, &ssh_config),
+                None => ssh_argv_for_entry(&entry, &ssh_config),
+            };
+            let ssh = argv.first().map(String::as_str) == Some("ssh");
+            if empty && ssh && self.os_detect_tx.is_some() && self.os_detect_inflight.insert(m.id) {
+                let hops = hop_secrets(
+                    &self.store,
+                    &self.hosts,
+                    self.password_store.as_ref(),
+                    resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+                    jump_is_expanded(&entry),
+                );
+                // Already resolved above: a second lookup would raise a
+                // second Secret Service confirm prompt for a #142 host.
+                let cmd = crate::osinfo::OsDetectCmd {
+                    host_id: m.id,
+                    argv,
+                    secret: pending_secret.clone(),
+                    hops,
+                };
+                self.os_detect_pending.push((session_id, cmd));
             }
         }
 
         Ok(())
     }
 
+    /// Send each queued OS probe whose session has authenticated; drop the
+    /// ones whose session ended first (retried on the next connect).
+    pub(crate) fn dispatch_os_detect(&mut self) {
+        if self.os_detect_pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.os_detect_pending);
+        for (id, cmd) in pending {
+            match self.sessions.iter().find(|s| s.id == id) {
+                Some(s) if !s.is_connected() => self.os_detect_pending.push((id, cmd)),
+                Some(_) => {
+                    let host_id = cmd.host_id;
+                    let sent = self
+                        .os_detect_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(cmd).is_ok());
+                    if !sent {
+                        self.os_detect_inflight.remove(&host_id);
+                    }
+                }
+                None => {
+                    self.os_detect_inflight.remove(&cmd.host_id);
+                }
+            }
+        }
+    }
+
     /// Apply a background OS auto-detect result: clear the inflight marker so
-    /// a failed probe is retried on the next connect; on success persist the
+    /// a failed probe is retried on the next connect (unrecognised output keeps
+    /// it: asking again gives the same answer); on success persist the
     /// detected os_icon and reload hosts so the UI reflects it.
     pub fn apply_os_detect(&mut self, ev: crate::osinfo::OsDetectEvent) -> Result<()> {
         let (host_id, os) = match ev {
@@ -301,6 +333,7 @@ impl App {
                 self.os_detect_inflight.remove(&host_id);
                 return Ok(());
             }
+            crate::osinfo::OsDetectEvent::Unrecognised { .. } => return Ok(()),
         };
         self.store.update_host(
             host_id,

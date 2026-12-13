@@ -510,8 +510,12 @@ pub struct App {
     pub sftp_snapshot: std::cell::RefCell<Option<ratatui::buffer::Buffer>>,
     pub os_detect_tx: Option<std::sync::mpsc::Sender<crate::osinfo::OsDetectCmd>>,
     pub os_detect_rx: Option<Receiver<crate::osinfo::OsDetectEvent>>,
-    /// Host ids with an in-flight OS detection probe, to avoid re-probing.
+    /// Host ids with an in-flight OS detection probe, to avoid re-probing;
+    /// a host whose output was unrecognised stays here for the run.
     pub os_detect_inflight: std::collections::HashSet<i64>,
+    /// Probes waiting for their session to authenticate (see
+    /// [`App::dispatch_os_detect`]).
+    pub os_detect_pending: Vec<(crate::session::SessionId, crate::osinfo::OsDetectCmd)>,
     /// Release check and update install (#149).
     pub update: UpdateState,
     pub ssh_log: Vec<crate::ssh::probe::SshLogEntry>,
@@ -1171,6 +1175,7 @@ impl App {
             os_detect_tx: None,
             os_detect_rx: None,
             os_detect_inflight: std::collections::HashSet::new(),
+            os_detect_pending: Vec::new(),
             update: UpdateState::default(),
             ssh_log: Vec::new(),
             ssh_log_scroll: 0,

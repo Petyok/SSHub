@@ -22,6 +22,7 @@ pub struct AuthModal {
 impl App {
     /// Called after every session drain, including background sessions.
     pub(crate) fn poll_authentication(&mut self) {
+        self.dispatch_os_detect();
         let mut ready = Vec::new();
         for (index, session) in self.sessions.iter_mut().enumerate() {
             let connected = session.is_connected();

@@ -111,6 +111,81 @@ pub(crate) fn a_jump_hop_name_resolves_in_the_profiles_ssh_config() {
 }
 
 #[test]
+pub(crate) fn os_detection_waits_for_the_session_to_authenticate() {
+    use std::time::{Duration, Instant};
+    let mut app = crate::app::tests::test_app(vec![]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.os_detect_tx = Some(tx);
+    // Nothing listens on port 1: this session never authenticates.
+    let mut nh = NewHost::launcher("dest-1", "127.0.0.1");
+    nh.port = Some(1);
+    let host = app.store().create_host(&nh).unwrap();
+    app.reload_hosts().unwrap();
+    let connect = |app: &mut App| {
+        let entry = HostEntry::from_managed(app.store().get_host(host.id).unwrap().unwrap());
+        app.connect_host_entry(entry).unwrap();
+    };
+    connect(&mut app);
+    app.poll_authentication();
+    // Before authentication the host key may still be unanswered: no probe.
+    assert_eq!(app.os_detect_pending.len(), 1);
+    assert!(rx.try_recv().is_err());
+
+    // Hand the queued probe to a session that authenticates.
+    let fixture = crate::session::Session::spawn(
+        crate::session::SessionConfig {
+            hops: Vec::new(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf 'Authenticated to dest-1 using password.\\n' >&2; exec cat".into(),
+            ],
+            display_name: "dest-1".into(),
+            meta: crate::session::SessionMeta::default(),
+            pending_secret: None,
+            key_push_identity: None,
+            host_name: "dest-1".into(),
+        },
+        (24, 80),
+        None,
+    )
+    .unwrap();
+    app.os_detect_pending[0].0 = fixture.id;
+    app.sessions.push(fixture);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let sent = loop {
+        for session in &mut app.sessions {
+            session.drain();
+        }
+        app.poll_authentication();
+        if let Ok(cmd) = rx.try_recv() {
+            break cmd;
+        }
+        assert!(Instant::now() < deadline, "the probe was never sent");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(sent.host_id, host.id);
+    assert!(app.os_detect_pending.is_empty());
+
+    // Unrecognised output is not asked again this run; a failure is.
+    app.apply_os_detect(crate::osinfo::OsDetectEvent::Unrecognised { host_id: host.id })
+        .unwrap();
+    connect(&mut app);
+    assert!(app.os_detect_pending.is_empty());
+    app.apply_os_detect(crate::osinfo::OsDetectEvent::Failed { host_id: host.id })
+        .unwrap();
+    connect(&mut app);
+    assert_eq!(app.os_detect_pending.len(), 1);
+
+    // A session that ends before authenticating drops its probe.
+    let gone = app.os_detect_pending[0].0;
+    app.sessions.retain(|s| s.id != gone);
+    app.poll_authentication();
+    assert!(app.os_detect_pending.is_empty());
+    assert!(!app.os_detect_inflight.contains(&host.id));
+}
+
+#[test]
 pub(crate) fn legacy_host_mosh_uses_alias_argv() {
     let mut host = host("roam");
     host.hostname = Some("roam.example".into());

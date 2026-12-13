@@ -5,9 +5,10 @@
 //! For each command it shells a short, non-interactive `ssh` probe that prints
 //! `/etc/os-release` (falling back to `uname -s`), feeds the output through
 //! [`crate::osinfo::parse_os`], and emits [`OsDetectEvent::Detected`] when a
-//! canonical id is recognised, [`OsDetectEvent::Failed`] otherwise. A failure
-//! leaves the host's `os_icon` empty and the probe is retried on the next
-//! connect.
+//! canonical id is recognised, [`OsDetectEvent::Unrecognised`] for output it
+//! cannot map, and [`OsDetectEvent::Failed`] when the probe did not run. A
+//! failure leaves the host's `os_icon` empty and the probe is retried on the
+//! next connect; unrecognised output is not asked again.
 
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +16,7 @@ use std::thread;
 
 use crate::osinfo::parse_os;
 use crate::session::askpass::AskpassSecret;
+use crate::session::hop_auth::HopSecret;
 use crate::session::PendingSecret;
 
 /// Request to probe one host for its operating system.
@@ -25,14 +27,19 @@ pub struct OsDetectCmd {
     pub argv: Vec<String>,
     /// Stored credential to hand ssh via `SSH_ASKPASS`, if any.
     pub secret: Option<PendingSecret>,
+    /// The jump hosts' own stored secrets, staged with `secret`.
+    pub hops: Vec<HopSecret>,
 }
 
 /// Outcome of one OS probe; every command gets exactly one.
 pub enum OsDetectEvent {
     /// A canonical OS id was detected for `host_id`.
     Detected { host_id: i64, os: String },
-    /// The probe failed or its output was not recognised.
+    /// The probe did not run to completion (connect or auth failure).
     Failed { host_id: i64 },
+    /// The probe ran but its output maps to no known OS: asking again gives
+    /// the same answer.
+    Unrecognised { host_id: i64 },
 }
 
 /// How the probe is executed. Abstracted so tests can inject canned output
@@ -40,7 +47,12 @@ pub enum OsDetectEvent {
 pub trait ProbeRunner: Send {
     /// Run the probe for `argv` and return the combined stdout on success, or
     /// `None` on any failure (spawn error, non-zero exit).
-    fn run(&self, argv: &[String], secret: Option<&PendingSecret>) -> Option<String>;
+    fn run(
+        &self,
+        argv: &[String],
+        secret: Option<&PendingSecret>,
+        hops: &[HopSecret],
+    ) -> Option<String>;
 }
 
 /// Real probe: shells out to `ssh` with non-interactive options and a remote
@@ -48,8 +60,13 @@ pub trait ProbeRunner: Send {
 pub struct SshProbeRunner;
 
 impl ProbeRunner for SshProbeRunner {
-    fn run(&self, argv: &[String], secret: Option<&PendingSecret>) -> Option<String> {
-        let (mut cmd, _askpass) = probe_command(argv, secret).ok()??;
+    fn run(
+        &self,
+        argv: &[String],
+        secret: Option<&PendingSecret>,
+        hops: &[HopSecret],
+    ) -> Option<String> {
+        let (mut cmd, _askpass) = probe_command(argv, secret, hops).ok()??;
         let output = cmd.output().ok()?;
         if !output.status.success() {
             return None;
@@ -58,12 +75,14 @@ impl ProbeRunner for SshProbeRunner {
     }
 }
 
-/// Build the probe `ssh` command for a session `argv`, with `secret` staged
-/// through `SSH_ASKPASS`. `Ok(None)` when `argv` is not ssh. The returned
-/// guard owns the staged secret file and must outlive the child.
+/// Build the probe `ssh` command for a session `argv`, with `secret` and the
+/// hops' secrets staged through `SSH_ASKPASS`. `Ok(None)` when `argv` is not
+/// ssh. The returned guard owns the staged secret file and must outlive the
+/// child.
 fn probe_command(
     argv: &[String],
     secret: Option<&PendingSecret>,
+    hops: &[HopSecret],
 ) -> anyhow::Result<Option<(Command, Option<AskpassSecret>)>> {
     // mosh has no one-shot mode; a stored `remote_command` would run
     // instead of the probe.
@@ -79,13 +98,13 @@ fn probe_command(
     // (which would write over the TUI and hang this single-threaded worker
     // forever, since ConnectTimeout only bounds the TCP connect).
     //
-    // The probe races the interactive session, which asks the user before
-    // trusting a new host key: `StrictHostKeyChecking=yes` keeps the probe
-    // from recording a key the user has not accepted (or will decline). An
-    // unknown host fails the probe and is retried on the next connect.
+    // The probe runs once the interactive session has authenticated, so the
+    // host key the user accepted there is known: `StrictHostKeyChecking=yes`
+    // keeps the probe from ever recording a key on its own. A jump helper
+    // does not inherit BatchMode, so the hops' own secrets come along.
     // `RemoteCommand=none` clears an alias's configured RemoteCommand, which
     // would otherwise make ssh refuse the probe command outright.
-    let batchmode = if secret.is_some() {
+    let batchmode = if secret.is_some() || !hops.is_empty() {
         "BatchMode=no"
     } else {
         "BatchMode=yes"
@@ -106,7 +125,7 @@ fn probe_command(
 
     // With BatchMode=no and no askpass, ssh would prompt on the TUI's
     // terminal: a staging failure stops the probe instead.
-    let askpass = crate::cli::exec::stage_askpass(&mut cmd, secret, &[])?;
+    let askpass = crate::cli::exec::stage_askpass(&mut cmd, secret, hops)?;
     Ok(Some((cmd, askpass)))
 }
 
@@ -136,16 +155,15 @@ fn detect_loop<R: ProbeRunner>(
     // thread.
     for cmd in cmd_rx {
         let host_id = cmd.host_id;
-        let event = match runner
-            .run(&cmd.argv, cmd.secret.as_ref())
-            .as_deref()
-            .and_then(parse_os)
-        {
-            Some(os) => OsDetectEvent::Detected {
-                host_id,
-                os: os.to_string(),
-            },
+        let event = match runner.run(&cmd.argv, cmd.secret.as_ref(), &cmd.hops) {
             None => OsDetectEvent::Failed { host_id },
+            Some(out) => match parse_os(&out) {
+                Some(os) => OsDetectEvent::Detected {
+                    host_id,
+                    os: os.to_string(),
+                },
+                None => OsDetectEvent::Unrecognised { host_id },
+            },
         };
         if event_tx.send(event).is_err() {
             return; // Receiver dropped, exit thread
@@ -162,7 +180,12 @@ mod tests {
     }
 
     impl ProbeRunner for MockProbeRunner {
-        fn run(&self, _argv: &[String], _secret: Option<&PendingSecret>) -> Option<String> {
+        fn run(
+            &self,
+            _argv: &[String],
+            _secret: Option<&PendingSecret>,
+            _hops: &[HopSecret],
+        ) -> Option<String> {
             self.output.clone()
         }
     }
@@ -179,6 +202,7 @@ mod tests {
             host_id: 42,
             argv: vec!["ssh".to_string(), "host".to_string()],
             secret: None,
+            hops: Vec::new(),
         })
         .unwrap();
         drop(tx); // let the worker finish
@@ -189,7 +213,7 @@ mod tests {
                 assert_eq!(host_id, 42);
                 assert_eq!(os, "ubuntu");
             }
-            OsDetectEvent::Failed { .. } => panic!("expected a Detected event"),
+            _ => panic!("expected a Detected event"),
         }
         assert!(rx.recv().is_err(), "no further events after Sender drops");
     }
@@ -215,7 +239,7 @@ mod tests {
         drop(f);
 
         let argv = vec!["ssh".to_string(), "dev-lab".to_string()];
-        let (cmd, _) = probe_command(&argv, None).unwrap().unwrap();
+        let (cmd, _) = probe_command(&argv, None, &[]).unwrap().unwrap();
         let out = Command::new("ssh")
             .arg("-F")
             .arg(&cfg)
@@ -241,13 +265,13 @@ mod tests {
         // BatchMode=no and nothing to answer the prompt.
         let argv = vec!["ssh".to_string(), "dev-lab".to_string()];
         let secret = PendingSecret::Password("a\nb".to_string());
-        assert!(probe_command(&argv, Some(&secret)).is_err());
+        assert!(probe_command(&argv, Some(&secret), &[]).is_err());
     }
 
     #[test]
     fn non_ssh_argv_is_not_probed() {
         let argv = vec!["mosh".to_string(), "dev-lab".to_string()];
-        assert!(probe_command(&argv, None).unwrap().is_none());
+        assert!(probe_command(&argv, None, &[]).unwrap().is_none());
     }
 
     #[test]
@@ -258,6 +282,7 @@ mod tests {
             host_id: 7,
             argv: vec!["ssh".to_string(), "host".to_string()],
             secret: None,
+            hops: Vec::new(),
         })
         .unwrap();
         drop(tx);
@@ -272,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn unrecognised_output_emits_failed() {
+    fn unrecognised_output_emits_unrecognised() {
         let runner = MockProbeRunner {
             output: Some("some totally unrelated banner text\n".to_string()),
         };
@@ -281,13 +306,15 @@ mod tests {
             host_id: 1,
             argv: vec!["ssh".to_string(), "host".to_string()],
             secret: None,
+            hops: Vec::new(),
         })
         .unwrap();
         drop(tx);
 
+        // Not a failure: the same host gives the same output next time.
         assert!(matches!(
             rx.recv(),
-            Ok(OsDetectEvent::Failed { host_id: 1 })
+            Ok(OsDetectEvent::Unrecognised { host_id: 1 })
         ));
         assert!(rx.recv().is_err(), "one event per command");
     }
