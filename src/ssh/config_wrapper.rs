@@ -4,26 +4,33 @@
 //! `ssh -F <path> ... -W [%h]:%p <hop>`, with the `-F` path copied in
 //! unquoted, and runs it through `sh -c`. A selected config whose path has a
 //! space (macOS `Application Support`) or a shell character therefore breaks
-//! every jump host. Such a path is handed to ssh as a one-line wrapper config
-//! (`Include "<path>"`) at a shell-safe path in a per-user, owner-only
-//! runtime directory. The wrapper is kept: a detached tunnel's ssh may read it
-//! after the command that started it has exited.
+//! every jump host. Such a config is handed to ssh as a symlink to it at a
+//! shell-safe path in a per-user, owner-only runtime directory. ssh opens the
+//! link the way it opens the config itself: a missing file is still `Can't
+//! open user config file`, nothing in the path is expanded, and no extra
+//! permission check applies (an `Include` would do all three differently).
+//! The link is kept: a detached tunnel's ssh may read it after the command
+//! that started it has exited.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-/// `ssh_config` itself when a shell keeps it one word, else its wrapper.
-/// Falls back to `ssh_config` when no wrapper can be made: ssh then reports
-/// the unreadable config at the first jump instead of connecting elsewhere.
+/// `ssh_config` itself when a shell keeps it one word, else a link to it.
+/// When no link can be made, a path ssh refuses to open: every ssh of the
+/// profile then fails saying so, instead of a jump helper's shell splitting
+/// (or running) the raw path.
 pub(crate) fn argv_config_path(ssh_config: &Path) -> Cow<'_, Path> {
     if shell_safe(ssh_config) {
         return Cow::Borrowed(ssh_config);
     }
-    match runtime_dir().and_then(|dir| wrapper_in(&dir, ssh_config)) {
-        Ok(wrapper) => Cow::Owned(wrapper),
-        Err(_) => Cow::Borrowed(ssh_config),
+    match link_to(ssh_config) {
+        Ok(link) => Cow::Owned(link),
+        Err(_) => Cow::Borrowed(Path::new(NO_LINK)),
     }
 }
+
+/// ssh reports `Can't open user config file <this>`.
+const NO_LINK: &str = "/sshub-could-not-link-the-ssh-config-into-a-private-directory";
 
 /// Only characters `sh` takes literally inside a word, and no `%` (ssh
 /// expands those in a ProxyCommand) or leading `~`.
@@ -37,24 +44,55 @@ fn shell_safe(path: &Path) -> bool {
     })
 }
 
-/// `<base>/sshub-<uid>`, created owner-only. `base` is `$XDG_RUNTIME_DIR`
-/// (per-user already) or the system temp dir; in a shared one the directory
-/// may have been made by someone else, so an existing one is used only when
-/// it is a real directory we own that nobody else can write.
+/// The link for `ssh_config` in the runtime directory: `$XDG_RUNTIME_DIR`
+/// (per-user already) or the system temp dir.
 #[cfg(unix)]
-fn runtime_dir() -> std::io::Result<PathBuf> {
+fn link_to(ssh_config: &Path) -> std::io::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && shell_safe(p))
         .unwrap_or_else(std::env::temp_dir);
-    owned_dir(&base)
+    link_in(&private_dir(&base)?, ssh_config)
 }
 
 #[cfg(not(unix))]
-fn runtime_dir() -> std::io::Result<PathBuf> {
+fn link_to(_: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no per-user runtime directory"))
 }
 
+/// [`owned_dir`] in `base`; when someone else holds that name (anyone can
+/// pre-create it in a shared temp dir), a fresh private directory in `base`,
+/// made once per process and kept like the links in it.
+#[cfg(unix)]
+fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, PoisonError};
+    static FRESH: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+    if let Ok(dir) = owned_dir(base) {
+        return Ok(dir);
+    }
+    let mut fresh = FRESH.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(dir) = fresh.get(base) {
+        return Ok(dir.clone());
+    }
+    let uid = unsafe { libc::getuid() };
+    // Created owner-only under a random name nobody can have taken.
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("sshub-{uid}-"))
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(base)?
+        .keep();
+    if !shell_safe(&dir) {
+        return Err(std::io::Error::other("runtime directory is not shell-safe"));
+    }
+    fresh.insert(base.to_path_buf(), dir.clone());
+    Ok(dir)
+}
+
+/// `<base>/sshub-<uid>`, created owner-only. In a shared base the directory
+/// may have been made by someone else, so an existing one is used only when
+/// it is a real directory we own that nobody else can write.
 #[cfg(unix)]
 fn owned_dir(base: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -78,29 +116,25 @@ fn owned_dir(base: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The wrapper for `ssh_config` in `dir`, written (atomically) unless an
-/// identical one is there. One file per config path.
-fn wrapper_in(dir: &Path, ssh_config: &Path) -> std::io::Result<PathBuf> {
+/// The link to `ssh_config` (made absolute: a link resolves relative targets
+/// from its own directory) in `dir`, replaced atomically unless it already
+/// points there. One link per config path.
+#[cfg(unix)]
+fn link_in(dir: &Path, ssh_config: &Path) -> std::io::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
-    let text = ssh_config
-        .to_str()
-        .filter(|p| !p.contains(['"', '\n', '\r']));
-    let Some(text) = text else {
-        // `Include` has no way to quote these.
-        return Err(std::io::Error::other("config path cannot be included"));
-    };
-    let content = format!("Include \"{text}\"\n");
+    let target = std::path::absolute(ssh_config)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ssh_config.hash(&mut hasher);
+    target.hash(&mut hasher);
     let path = dir.join(format!("ssh-config-{:016x}.conf", hasher.finish()));
-    if std::fs::read_to_string(&path).is_ok_and(|c| c == content) {
+    if std::fs::read_link(&path).is_ok_and(|t| t == target) {
         return Ok(path);
     }
-    let mut tmp = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix(".ssh-config-")
-        .tempfile_in(dir)?;
-    std::io::Write::write_all(&mut tmp, content.as_bytes())?;
-    tmp.persist(&path).map_err(|e| e.error)?;
+        .make_in(dir, |tmp| std::os::unix::fs::symlink(&target, tmp))?
+        .into_temp_path()
+        .persist(&path)
+        .map_err(|e| e.error)?;
     Ok(path)
 }
 
@@ -121,20 +155,107 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_runtime_dir_someone_else_can_write_is_refused() {
+    fn a_runtime_dir_someone_else_can_write_is_replaced_by_a_fresh_private_one() {
         use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
-        let dir = owned_dir(base.path()).unwrap();
+        let taken = owned_dir(base.path()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&taken).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::set_permissions(&taken, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(owned_dir(base.path()).is_err());
+
+        let dir = private_dir(base.path()).unwrap();
+        assert_ne!(dir, taken);
+        assert!(dir.starts_with(base.path()) && shell_safe(&dir), "{dir:?}");
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(owned_dir(base.path()).is_err());
+        // One per process, not one per argv.
+        assert_eq!(private_dir(base.path()).unwrap(), dir);
+    }
+
+    /// What the real ssh reads through the `-F` the argv gets for `config`,
+    /// from a directory other than ours.
+    #[cfg(unix)]
+    fn ssh_g(config: &Path) -> (bool, String) {
+        let argv = crate::ssh::with_ssh_config(vec!["ssh".into(), "dest-1".into()], config);
+        assert_eq!(argv[1], "-F", "{argv:?}");
+        assert!(shell_safe(Path::new(&argv[2])), "{argv:?}");
+        let out = std::process::Command::new("ssh")
+            .args(&argv[1..3])
+            .args(["-G", "dest-1"])
+            .current_dir("/")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    /// Asked of the real ssh: each config path the jump helper's shell would
+    /// mangle reads exactly as `-F <path>` would, through the argv
+    /// [`crate::ssh::with_ssh_config`] builds.
+    #[cfg(unix)]
+    #[test]
+    fn an_awkward_config_path_reads_like_the_config_itself_via_real_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::process::Command::new("ssh")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let write = |dir: &str, mode: u32| {
+            let dir = root.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let cfg = dir.join("ssh_config");
+            std::fs::write(
+                &cfg,
+                "Host dest-1\n    HostName 192.0.2.9\n    User alice\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(mode)).unwrap();
+            cfg
+        };
+        // A relative path names the file from our working directory.
+        let spaced = write("rel d", 0o644);
+        let cwd = std::env::current_dir().unwrap();
+        let relative: PathBuf = cwd
+            .components()
+            .skip(1)
+            .map(|_| Path::new(".."))
+            .collect::<PathBuf>()
+            .join(spaced.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        for cfg in [
+            spaced.clone(),
+            write("a[b] c", 0o644),
+            write("50%", 0o644),
+            write("grp w", 0o664),
+            relative,
+        ] {
+            let (ok, text) = ssh_g(&cfg);
+            assert!(ok, "{cfg:?}: {text}");
+            assert!(text.contains("\nhostname 192.0.2.9\n"), "{cfg:?}: {text}");
+            assert!(text.contains("\nuser alice\n"), "{cfg:?}: {text}");
+        }
+
+        let (ok, text) = ssh_g(&root.path().join("gone d/ssh_config"));
+        assert!(!ok, "{text}");
+        assert!(text.contains("Can't open user config file"), "{text}");
     }
 
     /// Asked of the real ssh: a destination two jumps deep behind a config
-    /// whose path has a space. Through the wrapper every jump helper reads
+    /// whose path has a space. Through the link every jump helper reads
     /// the config (and dials the hop it names: port 1 refuses); with the raw
     /// path the first helper cannot even open it.
     #[cfg(unix)]
@@ -170,18 +291,15 @@ mod tests {
         assert!(raw.contains("Can't open user config file"), "{raw}");
 
         let runtime = tempfile::tempdir().unwrap();
-        let wrapper = wrapper_in(&owned_dir(runtime.path()).unwrap(), &cfg).unwrap();
-        assert!(shell_safe(&wrapper) || !shell_safe(runtime.path()));
-        let wrapped = run(&wrapper);
-        assert!(
-            !wrapped.contains("Can't open user config file"),
-            "{wrapped}"
-        );
-        assert!(wrapped.contains("Connection refused"), "{wrapped}");
-        // Written once, reused after.
+        let link = link_in(&private_dir(runtime.path()).unwrap(), &cfg).unwrap();
+        assert!(shell_safe(&link) || !shell_safe(runtime.path()));
+        let linked = run(&link);
+        assert!(!linked.contains("Can't open user config file"), "{linked}");
+        assert!(linked.contains("Connection refused"), "{linked}");
+        // Made once, reused after.
         assert_eq!(
-            wrapper_in(&owned_dir(runtime.path()).unwrap(), &cfg).unwrap(),
-            wrapper
+            link_in(&private_dir(runtime.path()).unwrap(), &cfg).unwrap(),
+            link
         );
     }
 }
