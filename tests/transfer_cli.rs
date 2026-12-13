@@ -292,3 +292,48 @@ fn tunnel_transfer_accepts_canonical_unlabeled_tokens() {
         assert_eq!(tunnels[0].local_port, 9090);
     }
 }
+
+#[test]
+fn tunnel_transfer_by_id_leaves_tunnels_sharing_its_label() {
+    // Oracle: the source and destination tunnel rows after a move. A second
+    // `t1` must stay home when the first is addressed by its id.
+    let (_home, mut ctx, dest_db) = two_profile_ctx();
+    let first = ctx
+        .store
+        .list_tunnels()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.label.as_deref() == Some("t1"))
+        .unwrap();
+    let twin = ctx
+        .store
+        .create_tunnel(&sshub::store::NewTunnel {
+            host_id: None,
+            tunnel_type: sshub::store::TunnelType::Local,
+            local_port: 7070,
+            remote_host: "localhost".into(),
+            remote_port: 70,
+            label: Some("t1".into()),
+            auto_connect: false,
+        })
+        .unwrap();
+
+    let code = sshub::cli::tunnel::run(
+        &mut ctx,
+        &tunnel_args(&[
+            "transfer",
+            &format!("tunnel#{}", first.id),
+            "--to",
+            "dest",
+            "--move",
+            "--yes",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    let moved = dest_tunnels(&dest_db);
+    assert_eq!(moved.len(), 1, "only the addressed tunnel moves");
+    assert_eq!(moved[0].local_port, 8080);
+    let left = ctx.store.list_tunnels().unwrap();
+    assert!(left.iter().any(|t| t.id == twin), "its twin stays");
+}
