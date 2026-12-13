@@ -950,6 +950,9 @@ remotecommand tmux attach
     fn ssh_config_path_honors_env_override() {
         let path = fixture("tests/fixtures/ssh_config");
         std::env::set_var("SSH_LAUNCHER_SSH_CONFIG", &path);
-        assert_eq!(ssh_config_path().unwrap(), path);
+        let got = ssh_config_path().unwrap();
+        // Process-wide: left set, it redirects every later test's default config.
+        std::env::remove_var("SSH_LAUNCHER_SSH_CONFIG");
+        assert_eq!(got, path);
     }
 }

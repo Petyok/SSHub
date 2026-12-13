@@ -685,11 +685,25 @@ mod tests {
             "Host rc-host\n    HostName 192.0.2.11\n    RemoteCommand tmux attach\n",
         )
         .unwrap();
-        let app = test_app(vec![("rc-host", host("rc-host"))]);
+        // The profile's own config, so the argv names it with `-F` and no
+        // other config (an env override from another test) can stand in.
+        let mut app = test_app(vec![("rc-host", host("rc-host"))]);
+        app.profile = Some(crate::profile::ProfilePaths {
+            data_root: dir.path().to_path_buf(),
+            id: "test".into(),
+            name: "dev-lab".into(),
+            config_file: dir.path().join("config.toml"),
+            ssh_config: cfg.clone(),
+            root: dir.path().to_path_buf(),
+            compat: false,
+        });
         let argv = app.ssh_argv_for_key_push(&app.hosts[0], "true");
+        let cfg_arg = cfg.to_string_lossy();
+        assert!(
+            argv.windows(2).any(|w| w[0] == "-F" && w[1] == cfg_arg),
+            "{argv:?}"
+        );
         let out = Command::new("ssh")
-            .arg("-F")
-            .arg(&cfg)
             .arg("-G")
             .args(&argv[1..])
             .output()
