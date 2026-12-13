@@ -289,6 +289,18 @@ fn replace_binary(tag: &str) -> Result<String> {
     let dir = exe
         .parent()
         .context("the running binary has no directory")?;
+    let download = |file: &str| {
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--proto-redir", "=https", "--max-time", "300"])
+            .arg(format!(
+                "https://github.com/{REPO}/releases/download/{tag}/{file}"
+            ));
+        curl
+    };
+    // Fetched before the update directory exists, so the one download that
+    // does write there is all the sweep's ten minutes have to cover.
+    let sums = run(&mut download("SHA256SUMS"))
+        .with_context(|| format!("cannot fetch the checksums of {tag}"))?;
     sweep_stale_update_dirs(dir);
     // Next to the binary, so the final rename stays on one filesystem and the
     // swap is atomic. Removed on every return from here; a quit or a kill
@@ -300,16 +312,6 @@ fn replace_binary(tag: &str) -> Result<String> {
     std::fs::write(tmp.path().join(UPDATE_MARKER), "")
         .with_context(|| format!("cannot write to {}", dir.display()))?;
     let name = format!("sshub-{tag}-{target}.tar.gz");
-    let download = |file: &str| {
-        let mut curl = Command::new("curl");
-        curl.args(["-fsSL", "--proto-redir", "=https", "--max-time", "300"])
-            .arg(format!(
-                "https://github.com/{REPO}/releases/download/{tag}/{file}"
-            ));
-        curl
-    };
-    let sums = run(&mut download("SHA256SUMS"))
-        .with_context(|| format!("{tag} publishes no checksums to verify the download against"))?;
     let archive = tmp.path().join("sshub.tar.gz");
     run(download(&name).arg("-o").arg(&archive))?;
     // Before anything is unpacked or run: the version check below only asks
@@ -357,7 +359,13 @@ fn verify_digest(file: &std::path::Path, sums: &str, name: &str) -> Result<()> {
         Command::new("sha256sum")
     };
     let out = run(hasher.arg(file))?;
-    let actual = out.split_whitespace().next().unwrap_or_default();
+    // A path with a backslash or a line break makes both tools escape it and
+    // mark the line with a leading `\`.
+    let actual = out
+        .trim_start_matches('\\')
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
     if !actual.eq_ignore_ascii_case(listed) {
         bail!("the download of {name} does not match the release checksum");
     }
@@ -626,6 +634,14 @@ mod tests {
         assert!(verify_digest(&file, &wrong, name).is_err());
         assert!(verify_digest(&file, &format!("{hello}  {other}\n"), name).is_err());
         assert!(verify_digest(&file, "", name).is_err());
+
+        // An install dir with a backslash in its name: the tool escapes the
+        // path and prefixes its output line with `\`.
+        let odd = dir.path().join("bin\\dir");
+        std::fs::create_dir(&odd).unwrap();
+        let file = odd.join("sshub.tar.gz");
+        std::fs::write(&file, "hello").unwrap();
+        verify_digest(&file, &format!("{hello}  {name}\n"), name).unwrap();
     }
 
     #[test]
