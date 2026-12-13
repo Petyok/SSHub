@@ -107,7 +107,12 @@ pub fn build_tunnel_argv(
     // Same guard as the connect path: an address stored with a leading `-` would
     // reach ssh as an option, not a host. See `ssh::safe_ssh_target`.
     args.push(crate::ssh::safe_ssh_target(target));
-    Ok(crate::ssh::with_ssh_config(args, ssh_config))
+    crate::ssh::try_with_ssh_config(args, ssh_config).with_context(|| {
+        format!(
+            "ssh config {}: no private link to it could be made",
+            ssh_config.display()
+        )
+    })
 }
 
 /// Insert non-interactive ssh options after the `ssh` argv0. Background tunnels
@@ -850,6 +855,68 @@ mod tests {
         });
         assert!(!running, "the failed start left its ssh running");
         drop(server);
+    }
+
+    /// Without a usable runtime dir no link to an awkward config path can be
+    /// made, and ssh would fail on the stand-in path after a detached start
+    /// was already reported (its secret left staged). The start fails first.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_tunnel_whose_config_cannot_be_linked_stages_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced = tmp.path().join("t d");
+        fs::create_dir(&spaced).unwrap();
+        if !crate::ssh::test_in_child(
+            "tunnel::spawn::tests::a_detached_tunnel_whose_config_cannot_be_linked_stages_nothing",
+            &[
+                ("XDG_RUNTIME_DIR", None),
+                ("TMPDIR", Some(spaced.as_os_str())),
+            ],
+        ) {
+            let staged = fs::read_dir(&spaced)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("sshub-askpass"))
+                .count();
+            assert_eq!(staged, 0, "a secret was staged");
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "Host *\n    ProxyCommand false\n").unwrap();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let host = store
+            .create_host(&crate::store::NewHost::launcher("dest-1", "192.0.2.41"))
+            .unwrap();
+        let tunnel = Tunnel {
+            id: 7,
+            host_id: Some(host.id),
+            tunnel_type: TunnelType::Local,
+            local_port: TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let err = spawn_detached_tunnel(
+            &tunnel,
+            &host,
+            &ResolvedConnection::from_stored(&host),
+            Some(&PendingSecret::Password("pw".into())),
+            &[],
+            data.path(),
+            &cfg,
+        )
+        .expect_err("a start whose ssh cannot read its config");
+        assert!(format!("{err:#}").contains("ssh config"), "{err:#}");
+        let pid_dir = ensure_tunnel_pid_dir(data.path()).unwrap();
+        assert!(!tunnel_pid_path(&pid_dir, 7).exists());
     }
 
     #[test]

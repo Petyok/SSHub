@@ -145,9 +145,7 @@ pub fn build_ssh_alias_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec
 /// any other argv (mosh) is returned as is. A path the jump helper's shell
 /// would split goes in as a link to it (see [`super::config_wrapper`]).
 pub fn with_ssh_config(mut argv: Vec<String>, ssh_config: &std::path::Path) -> Vec<String> {
-    if argv.first().map(String::as_str) == Some("ssh")
-        && ssh_config != super::expand_tilde("~/.ssh/config")
-    {
+    if selects_config(&argv, ssh_config) {
         let path = super::config_wrapper::argv_config_path(ssh_config);
         argv.splice(
             1..1,
@@ -155,6 +153,28 @@ pub fn with_ssh_config(mut argv: Vec<String>, ssh_config: &std::path::Path) -> V
         );
     }
     argv
+}
+
+/// [`with_ssh_config`], but an error instead of an argv whose ssh fails when
+/// no link to the config can be made: for a detached ssh, whose failure
+/// nobody would see.
+pub fn try_with_ssh_config(
+    mut argv: Vec<String>,
+    ssh_config: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    if selects_config(&argv, ssh_config) {
+        let path = super::config_wrapper::linked_config_path(ssh_config)?;
+        argv.splice(
+            1..1,
+            ["-F".to_string(), path.to_string_lossy().into_owned()],
+        );
+    }
+    Ok(argv)
+}
+
+fn selects_config(argv: &[String], ssh_config: &std::path::Path) -> bool {
+    argv.first().map(String::as_str) == Some("ssh")
+        && ssh_config != super::expand_tilde("~/.ssh/config")
 }
 
 /// Make a connection target one ssh cannot read as an **option**.

@@ -20,13 +20,16 @@ use std::path::{Path, PathBuf};
 /// profile then fails saying so, instead of a jump helper's shell splitting
 /// (or running) the raw path.
 pub(crate) fn argv_config_path(ssh_config: &Path) -> Cow<'_, Path> {
+    linked_config_path(ssh_config).unwrap_or(Cow::Borrowed(Path::new(NO_LINK)))
+}
+
+/// [`argv_config_path`], or why no link could be made: for a caller that
+/// would never see ssh fail on the stand-in path.
+pub(crate) fn linked_config_path(ssh_config: &Path) -> std::io::Result<Cow<'_, Path>> {
     if shell_safe(ssh_config) {
-        return Cow::Borrowed(ssh_config);
+        return Ok(Cow::Borrowed(ssh_config));
     }
-    match link_to(ssh_config) {
-        Ok(link) => Cow::Owned(link),
-        Err(_) => Cow::Borrowed(Path::new(NO_LINK)),
-    }
+    link_to(ssh_config).map(Cow::Owned)
 }
 
 /// ssh reports `Can't open user config file <this>`.
