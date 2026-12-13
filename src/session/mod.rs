@@ -635,7 +635,15 @@ impl Session {
     /// the stored secret exactly once.
     pub fn drain(&mut self) {
         let mut events = std::mem::take(&mut self.pty_events);
-        while let Some(event) = self.runtime.try_recv() {
+        // The reader refills the queue as fast as this empties it, so "until
+        // empty" may never come for a chatty child: take a frame's worth and
+        // leave the rest for the next frame, keeping input and drawing live.
+        let mut budget = DRAIN_BUDGET_BYTES;
+        while budget > 0 {
+            let Some(event) = self.runtime.try_recv() else {
+                break;
+            };
+            budget = budget.saturating_sub(event.byte_len());
             events.push(event);
         }
         self.handle_pty_events(&mut events);
@@ -1475,6 +1483,10 @@ fn push_capped(buf: &mut String, bytes: &[u8]) {
 /// Cap on the retained ssh `-v` debug buffer (bytes). Old output past this is
 /// dropped from the front so a long session can't grow it without bound.
 const DEBUG_LOG_CAP: usize = 64 * 1024;
+
+/// Most PTY output one [`Session::drain`] takes in. At the idle 20 fps that is
+/// still 20 MiB/s of output; past it, the rest waits a frame.
+const DRAIN_BUDGET_BYTES: usize = 1024 * 1024;
 
 /// Token bucket over the bytes of terminal-query answers we write back into the
 /// PTY, as a burst allowance and a sustained refill rate. Real applications ask

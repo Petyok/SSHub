@@ -31,6 +31,12 @@ const READ_BUF: usize = 4096;
 /// deep, so a full queue always means the far end is gone.
 const WRITE_QUEUE_LEN: usize = 64;
 
+/// How many reads ([`READ_BUF`] each, ~1 MiB in all) wait for the frame loop
+/// before the reader threads block. A blocked reader stops draining the PTY, so
+/// a child printing faster than we parse is slowed down by the kernel instead
+/// of growing this queue without end.
+const EVENT_QUEUE_LEN: usize = 256;
+
 /// Env var carrying the stderr FIFO path into the `sh` wrapper.
 const STDERR_FIFO_ENV: &str = "SSHUB_STDERR_FIFO";
 /// Env var carrying the ssh log FIFO path (`ssh -E`) into the `sh` wrapper.
@@ -50,6 +56,16 @@ pub enum PtyEvent {
     SshLog(Vec<u8>),
     /// Child exited; carries a human-readable status string.
     Exited(String),
+}
+
+impl PtyEvent {
+    /// Payload size, for the frame loop's per-drain budget.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(b) | Self::Stderr(b) | Self::SshLog(b) => b.len(),
+            Self::Exited(_) => 0,
+        }
+    }
 }
 
 /// Named FIFOs used to siphon the child's stderr away from the PTY, plus (for
@@ -249,7 +265,7 @@ impl PtyRuntime {
             })
             .context("spawn pty writer thread")?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_LEN);
         let stderr_tx = tx.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_thread = Arc::clone(&closed);
@@ -388,7 +404,7 @@ impl PtyRuntime {
 /// handle or spawning fails (resource exhaustion) the stream is just lost.
 fn spawn_fifo_reader(
     fifo: &File,
-    tx: mpsc::Sender<PtyEvent>,
+    tx: SyncSender<PtyEvent>,
     stop: &Arc<AtomicBool>,
     wrap: fn(Vec<u8>) -> PtyEvent,
 ) -> Option<JoinHandle<()>> {
@@ -449,6 +465,9 @@ impl Drop for PtyRuntime {
         // that happen, waiting on it here would move the freeze we just fixed
         // into session teardown. The thread owns nothing but its own fd.
         self.write_tx = None;
+        // A reader blocked on a full queue only wakes when the receiver goes,
+        // so drop it before joining them.
+        self.rx = mpsc::sync_channel(0).1;
         self.stderr_stop.store(true, Ordering::Relaxed);
         for handle in self.fifo_readers.drain(..) {
             let _ = handle.join();
@@ -476,6 +495,37 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         drop(a);
         assert!(!dir.exists());
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    /// Closing a tab whose reader sits blocked on a full queue must not hang.
+    #[test]
+    fn dropping_does_not_hang_on_a_reader_blocked_on_a_full_queue() {
+        let argv = ["sh", "-c", "yes 0123456789abcdef"].map(String::from);
+        let rt = PtyRuntime::spawn(&argv, 24, 80, &[], false).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        drop(rt);
+    }
+
+    #[test]
+    fn output_nobody_drains_stays_bounded() {
+        let argv = ["sh", "-c", "yes 0123456789abcdef"].map(String::from);
+        let mut rt = PtyRuntime::spawn(&argv, 24, 80, &[], false).unwrap();
+        // Long enough for `yes` to outrun any queue many times over.
+        thread::sleep(Duration::from_millis(500));
+        // Stop the producer so counting does not race it. What is left after
+        // the queue is the read in the reader's hand, the kernel's PTY buffer
+        // and the final EOF: far less than another queue's worth.
+        rt.terminate_child();
+        let mut queued = 0;
+        while rt.try_recv().is_some() {
+            queued += 1;
+        }
+        assert!(queued < 2 * EVENT_QUEUE_LEN, "{queued} events queued");
     }
 }
 
