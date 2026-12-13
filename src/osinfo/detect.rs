@@ -64,7 +64,7 @@ impl ProbeRunner for SshProbeRunner {
 fn probe_command(
     argv: &[String],
     secret: Option<&PendingSecret>,
-) -> std::io::Result<Option<(Command, Option<AskpassSecret>)>> {
+) -> anyhow::Result<Option<(Command, Option<AskpassSecret>)>> {
     // mosh has no one-shot mode; a stored `remote_command` would run
     // instead of the probe.
     if argv.first().map(String::as_str) != Some("ssh") {
@@ -104,19 +104,9 @@ fn probe_command(
     cmd.args(&argv[1..]);
     cmd.args(["--", "cat /etc/os-release 2>/dev/null || uname -s"]);
 
-    // Stage the stored secret through SSH_ASKPASS, exactly like a live
-    // session does (see src/session/mod.rs). With BatchMode=no and no
-    // askpass, ssh would prompt on the TUI's terminal: a staging failure
-    // must stop the probe instead.
-    let askpass = match secret {
-        Some(secret) => {
-            let exe = crate::session::askpass::helper_exe()?;
-            let guard = AskpassSecret::new(secret)?;
-            cmd.envs(guard.env(&exe));
-            Some(guard)
-        }
-        None => None,
-    };
+    // With BatchMode=no and no askpass, ssh would prompt on the TUI's
+    // terminal: a staging failure stops the probe instead.
+    let askpass = crate::cli::exec::stage_askpass(&mut cmd, secret, &[])?;
     Ok(Some((cmd, askpass)))
 }
 
