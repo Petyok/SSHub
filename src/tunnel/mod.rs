@@ -21,6 +21,20 @@ pub use spawn::{
     write_tunnel_pid, TunnelRuntimeState,
 };
 
+/// The tunnel host `host_id` and its effective connection. A failed
+/// resolution is an error, never the stored row: that row may lack an
+/// inherited jump, and the tunnel would then go direct.
+pub fn resolve_tunnel_host(
+    store: &crate::store::LauncherStore,
+    host_id: i64,
+) -> Result<(ManagedHost, ResolvedConnection)> {
+    let host = store
+        .get_host(host_id)?
+        .ok_or_else(|| anyhow::anyhow!("No host associated with tunnel"))?;
+    let resolved = store.resolve_connection(&host)?;
+    Ok((host, resolved))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconnectEvent {
     Attempt {
@@ -423,7 +437,7 @@ impl TunnelManager {
         &mut self,
         tunnels: &[Tunnel],
         cfg: &TunnelReconnectConfig,
-        resolve_host: impl Fn(i64) -> Option<(ManagedHost, ResolvedConnection)>,
+        resolve_host: impl Fn(i64) -> Result<(ManagedHost, ResolvedConnection)>,
         resolve_secret: impl Fn(
             &ManagedHost,
             &ResolvedConnection,
@@ -468,21 +482,20 @@ impl TunnelManager {
                 events.push(ReconnectEvent::Attempt { tunnel_id, attempt });
             }
 
-            let hosted = tunnel.host_id.and_then(&resolve_host);
-            let (secret, hops) = hosted
-                .as_ref()
-                .map(|(host, resolved)| resolve_secret(host, resolved))
-                .unwrap_or_default();
-            let Some((host, resolved)) = hosted.as_ref() else {
-                events.extend(self.record_tunnel_failure(
-                    tunnel_id,
-                    "No host associated with tunnel",
-                    cfg,
-                    Duration::ZERO,
-                ));
-                continue;
+            let hosted = match tunnel.host_id {
+                Some(id) => resolve_host(id),
+                None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
-            match self.start(tunnel, host, resolved, secret.as_ref(), &hops) {
+            let (host, resolved) = match hosted {
+                Ok(hosted) => hosted,
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    events.extend(self.record_tunnel_failure(tunnel_id, &err, cfg, Duration::ZERO));
+                    continue;
+                }
+            };
+            let (secret, hops) = resolve_secret(&host, &resolved);
+            match self.start(tunnel, &host, &resolved, secret.as_ref(), &hops) {
                 Ok(()) => {}
                 Err(e) => {
                     let err = format!("{e:#}");

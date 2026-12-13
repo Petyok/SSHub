@@ -141,8 +141,11 @@ fn resolve_secret_lookup(
 }
 
 /// Same as [`resolve_pending_secret`] but for a [`ManagedHost`] row (tunnels).
+/// `effective_identity` is the resolved (group-inherited) identity, the one
+/// whose key the tunnel's argv carries.
 pub fn resolve_pending_secret_for_managed(
     managed: &crate::store::ManagedHost,
+    effective_identity: Option<&crate::store::Identity>,
     password_store: &dyn crate::credentials::PasswordStore,
 ) -> (Option<crate::session::PendingSecret>, String) {
     if let Some(spec) = managed.secret_lookup.as_deref() {
@@ -176,7 +179,7 @@ pub fn resolve_pending_secret_for_managed(
         Ok(None) | Err(_) => {}
     }
 
-    if let Some(identity) = managed.identity.as_ref() {
+    if let Some(identity) = effective_identity.or(managed.identity.as_ref()) {
         let key = crate::credentials::identity_key(identity.id);
         let has_key = identity.private_key.is_some();
         match password_store.get(&key) {
@@ -1078,7 +1081,13 @@ impl HopSpec {
         use crate::session::PendingSecret;
         match class {
             PromptClass::Password => {
-                match resolve_pending_secret_for_managed(&self.managed, passwords).0 {
+                match resolve_pending_secret_for_managed(
+                    &self.managed,
+                    self.identity.as_ref(),
+                    passwords,
+                )
+                .0
+                {
                     Some(PendingSecret::Password(pw)) => Some(PendingSecret::Password(pw)),
                     _ => None,
                 }

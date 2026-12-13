@@ -35,7 +35,7 @@ impl TunnelRuntimeState {
 /// `resolved` is the effective connection for `host` (host-explicit → group
 /// chain → global, via `LauncherStore::resolve_connection`): tunnels honour
 /// the same group defaults as every connect path. Callers that cannot resolve
-/// fall back to `ResolvedConnection::from_stored`.
+/// refuse the tunnel.
 pub fn build_tunnel_argv(
     tunnel: &Tunnel,
     host: &ManagedHost,
@@ -667,8 +667,8 @@ mod tests {
     }
     #[test]
     fn a_tunnel_through_an_invalid_stored_jump_is_refused_not_run_direct() {
-        // `from_stored` is what callers fall back to when resolving fails; it
-        // drops the bad jump from the argv, so the tunnel itself must refuse.
+        // `from_stored` drops the bad jump from the argv, so the tunnel
+        // itself must refuse.
         let store = crate::store::LauncherStore::open_in_memory().unwrap();
         let mut nh = crate::store::NewHost::launcher("web", "10.0.0.1");
         nh.proxy_jump = Some("bastion,-oProxyCommand=id".into());

@@ -318,6 +318,47 @@ pub(crate) fn fallback_paths_refuse_a_host_with_an_invalid_jump_instead_of_going
 }
 
 #[test]
+pub(crate) fn a_tunnel_whose_inherited_route_is_refused_does_not_start_direct() {
+    // The group's default jump names the host itself: the resolver refuses
+    // the route. The stored row has no jump of its own, so falling back to it
+    // would run the tunnel straight to the host.
+    let mut app = crate::app::tests::test_app(vec![]);
+    let group = app
+        .store()
+        .create_group(&crate::store::NewHostGroup {
+            name: "team-prod".into(),
+            default_proxy_jump: Some("dest-1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let host = app
+        .store()
+        .create_host(&NewHost::launcher("dest-1", "192.0.2.31"))
+        .unwrap();
+    app.store().add_host_to_group(host.id, group.id).unwrap();
+    let tunnel_id = app
+        .store()
+        .create_tunnel(&crate::store::NewTunnel {
+            host_id: Some(host.id),
+            tunnel_type: crate::store::TunnelType::Local,
+            local_port: 18081,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+        })
+        .unwrap();
+    app.reload_hosts().unwrap();
+    app.reload_tunnels().unwrap();
+
+    app.toggle_tunnel_by_id(tunnel_id).unwrap();
+    let notice = app.tunnel_notice.clone().unwrap_or_default();
+    assert!(notice.contains("jumps through itself"), "{notice}");
+    assert!(!app.tunnel_manager.is_running(tunnel_id));
+    assert!(!app.tunnel_manager.has_child(tunnel_id));
+}
+
+#[test]
 pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets() {
     use crate::credentials::PasswordStore;
     use crate::session::auth_prompt::PromptClass;

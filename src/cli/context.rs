@@ -129,8 +129,9 @@ impl CliContext {
     pub fn resolve_tunnel_secret(
         &self,
         host: &ManagedHost,
+        resolved: &crate::store::ResolvedConnection,
     ) -> (Option<crate::session::PendingSecret>, String) {
-        resolve_pending_secret_for_managed(host, self.password_store())
+        resolve_pending_secret_for_managed(host, resolved.identity.as_ref(), self.password_store())
     }
 }
 

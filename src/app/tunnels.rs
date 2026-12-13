@@ -210,28 +210,8 @@ impl App {
             );
         } else {
             self.tunnel_manager.resume_auto_reconnect(tunnel.id);
-            let (secret, _) = host
-                .as_ref()
-                .map(|h| resolve_pending_secret_for_managed(h, self.password_store.as_ref()))
-                .unwrap_or((None, String::new()));
-            // Effective connection (host-explicit → group chain → global), the
-            // same resolution every connect path uses; a failure falls back to
-            // the stored row rather than refusing the tunnel.
             let start_result = match host.as_ref() {
-                Some(h) => {
-                    let resolved = self
-                        .store
-                        .resolve_connection(h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(h));
-                    let hops = hop_secrets(
-                        &self.store,
-                        &self.hosts,
-                        self.password_store.as_ref(),
-                        resolved.proxy_jump.as_deref(),
-                    );
-                    self.tunnel_manager
-                        .start(&tunnel, h, &resolved, secret.as_ref(), &hops)
-                }
+                Some(h) => self.start_tunnel_for(&tunnel, h),
                 None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
             match start_result {
@@ -688,6 +668,31 @@ impl App {
         Ok(())
     }
 
+    /// Start `tunnel` over `host`'s effective connection (host-explicit →
+    /// group chain → global), the same resolution every connect path uses. A
+    /// resolution failure refuses the tunnel: the stored row alone may lack
+    /// an inherited jump, and the tunnel would then go direct.
+    fn start_tunnel_for(
+        &mut self,
+        tunnel: &crate::store::Tunnel,
+        host: &ManagedHost,
+    ) -> Result<()> {
+        let resolved = self.store.resolve_connection(host)?;
+        let (secret, _) = resolve_pending_secret_for_managed(
+            host,
+            resolved.identity.as_ref(),
+            self.password_store.as_ref(),
+        );
+        let hops = hop_secrets(
+            &self.store,
+            &self.hosts,
+            self.password_store.as_ref(),
+            resolved.proxy_jump.as_deref(),
+        );
+        self.tunnel_manager
+            .start(tunnel, host, &resolved, secret.as_ref(), &hops)
+    }
+
     pub(crate) fn bootstrap_auto_connect_tunnels(&mut self) -> Result<()> {
         self.reload_tunnels()?;
         let tunnels: Vec<_> = self
@@ -709,25 +714,8 @@ impl App {
             let host_name = host.as_ref().map(|h| h.name.as_str()).unwrap_or("unknown");
             let label = tunnel.label.as_deref().unwrap_or("");
             self.tunnel_manager.resume_auto_reconnect(tunnel.id);
-            let (secret, _) = host
-                .as_ref()
-                .map(|h| resolve_pending_secret_for_managed(h, self.password_store.as_ref()))
-                .unwrap_or((None, String::new()));
             let start_result = match host.as_ref() {
-                Some(h) => {
-                    let resolved = self
-                        .store
-                        .resolve_connection(h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(h));
-                    let hops = hop_secrets(
-                        &self.store,
-                        &self.hosts,
-                        self.password_store.as_ref(),
-                        resolved.proxy_jump.as_deref(),
-                    );
-                    self.tunnel_manager
-                        .start(&tunnel, h, &resolved, secret.as_ref(), &hops)
-                }
+                Some(h) => self.start_tunnel_for(&tunnel, h),
                 None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
             match start_result {
@@ -781,17 +769,15 @@ impl App {
         let events = self.tunnel_manager.tick_reconnect(
             &self.tunnels,
             &self.config.tunnel_reconnect,
-            |host_id| {
-                store.get_host(host_id).ok().flatten().map(|h| {
-                    let resolved = store
-                        .resolve_connection(&h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(&h));
-                    (h, resolved)
-                })
-            },
+            |host_id| crate::tunnel::resolve_tunnel_host(&store, host_id),
             |host, resolved| {
                 (
-                    resolve_pending_secret_for_managed(host, self.password_store.as_ref()).0,
+                    resolve_pending_secret_for_managed(
+                        host,
+                        resolved.identity.as_ref(),
+                        self.password_store.as_ref(),
+                    )
+                    .0,
                     hop_secrets(
                         &store,
                         &self.hosts,
