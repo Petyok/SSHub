@@ -536,7 +536,7 @@ mod tests {
     fn detached_tunnel_keeps_its_staged_secret_until_stopped() {
         // #144: `tunnel start` returned, dropped the staged askpass file, and
         // the detached ssh found nothing when it asked for the password. The
-        // ssh here dials a closed port, so it never asks.
+        // ssh here stops at its ProxyCommand, so it never asks.
         use crate::store::{LauncherStore, NewHost};
         if Command::new("ssh").arg("-V").output().is_err() {
             crate::test_support::tool_missing("ssh");
@@ -566,6 +566,9 @@ mod tests {
             updated_at: 0,
         };
         let data = tempfile::tempdir().unwrap();
+        // Not the user's ssh config, which could send it anywhere.
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "Host *\n    ProxyCommand false\n").unwrap();
         let secret = PendingSecret::Password("s3cr3t".into());
         spawn_detached_tunnel(
             &tunnel,
@@ -574,7 +577,7 @@ mod tests {
             Some(&secret),
             &[],
             data.path(),
-            &default_ssh_config(),
+            &cfg,
         )
         .unwrap();
 
@@ -832,6 +835,10 @@ mod tests {
             updated_at: 0,
         };
         let data = tempfile::tempdir().unwrap();
+        // Not the user's ssh config, which could send it elsewhere: ssh dials
+        // the server above itself.
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "").unwrap();
         let pid_dir = ensure_tunnel_pid_dir(data.path()).unwrap();
         // The staged-secret record cannot be written: the start fails after
         // ssh was spawned.
@@ -844,7 +851,7 @@ mod tests {
             Some(&secret),
             &[],
             data.path(),
-            &default_ssh_config(),
+            &cfg,
         );
         assert!(result.is_err());
 

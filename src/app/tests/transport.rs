@@ -6,6 +6,26 @@ fn default_ssh_config() -> std::path::PathBuf {
     crate::ssh::expand_tilde("~/.ssh/config")
 }
 
+/// Points `app` and its tunnels at a config whose every ssh stops at
+/// `ProxyCommand false`: a session or tunnel a test starts reaches no network
+/// and never reads the user's own ssh config.
+fn offline_ssh_config(app: &mut App) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("ssh_config");
+    std::fs::write(&cfg, "Host *\n    ProxyCommand false\n").unwrap();
+    app.profile = Some(crate::profile::ProfilePaths {
+        data_root: dir.path().to_path_buf(),
+        id: "test".into(),
+        name: "dev-lab".into(),
+        config_file: dir.path().join("config.toml"),
+        ssh_config: cfg.clone(),
+        root: dir.path().to_path_buf(),
+        compat: false,
+    });
+    app.tunnel_manager.set_ssh_config(cfg);
+    dir
+}
+
 #[test]
 pub(crate) fn session_argv_uses_mosh_when_transport_set() {
     let store = test_store();
@@ -125,6 +145,7 @@ pub(crate) fn a_jump_hop_name_resolves_in_the_profiles_ssh_config() {
 pub(crate) fn os_detection_waits_for_the_session_to_authenticate() {
     use std::time::{Duration, Instant};
     let mut app = crate::app::tests::test_app(vec![]);
+    let _cfg = offline_ssh_config(&mut app);
     let (tx, rx) = std::sync::mpsc::channel();
     app.os_detect_tx = Some(tx);
     // Nothing listens on port 1: this session never authenticates.
@@ -199,6 +220,7 @@ pub(crate) fn os_detection_waits_for_the_session_to_authenticate() {
 #[test]
 pub(crate) fn a_queued_os_probe_follows_the_newest_session_of_its_host() {
     let mut app = crate::app::tests::test_app(vec![]);
+    let _cfg = offline_ssh_config(&mut app);
     let (tx, _rx) = std::sync::mpsc::channel();
     app.os_detect_tx = Some(tx);
     // Nothing listens on port 1: neither session authenticates here, and the
@@ -554,6 +576,7 @@ pub(crate) fn a_tunnel_whose_inherited_route_is_refused_does_not_start_direct() 
 pub(crate) fn a_tunnel_edited_or_deleted_elsewhere_does_not_keep_its_old_child() {
     // Nothing listens on port 1: the child only has to exist until checked.
     let mut app = crate::app::tests::test_app(vec![]);
+    let _cfg = offline_ssh_config(&mut app);
     let mut nh = NewHost::launcher("dest-1", "127.0.0.1");
     nh.port = Some(1);
     let host = app.store().create_host(&nh).unwrap();
@@ -828,6 +851,7 @@ pub(crate) fn a_group_inherited_identity_is_where_a_remembered_passphrase_goes()
 fn inherited_identity_passphrase_target(key: Option<&str>) -> (bool, bool) {
     // Nothing listens on port 1: the session only has to exist.
     let mut app = crate::app::tests::test_app(vec![]);
+    let _cfg = offline_ssh_config(&mut app);
     let identity = app
         .store()
         .create_identity(&crate::store::NewIdentity {
@@ -866,6 +890,7 @@ pub(crate) fn connecting_through_a_chain_arms_the_session_with_each_hops_own_cre
     // Nothing listens on port 1: the session only has to exist and carry its
     // hops. ssh is killed when the app drops.
     let mut app = crate::app::tests::test_app(vec![]);
+    let _cfg = offline_ssh_config(&mut app);
     let mut hosts = Vec::new();
     for (name, jump) in [
         ("hop-1", None),
