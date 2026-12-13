@@ -505,9 +505,10 @@ impl SftpTransport for Ssh2Transport {
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
         let sftp = self.sftp_ref()?;
-        // No flags → the server refuses to clobber an existing target, so a
-        // rename onto an existing name surfaces an error instead of destroying it.
-        sftp.rename(from, to, None)
+        // Empty flags → the server refuses to clobber an existing target, so a
+        // rename onto an existing name surfaces an error instead of destroying
+        // it. `None` would be libssh2's default, which includes OVERWRITE.
+        sftp.rename(from, to, Some(ssh2::RenameFlags::empty()))
             .with_context(|| format!("failed to rename {} to {}", from.display(), to.display()))
     }
 
