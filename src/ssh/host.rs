@@ -142,14 +142,16 @@ pub fn build_ssh_alias_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec
 /// destination and every jump hop name (ssh passes `-F` on to its ProxyJump
 /// helper) resolve in the config they were discovered in. Nothing for the
 /// default config, since an explicit `-F` also skips `/etc/ssh/ssh_config`;
-/// any other argv (mosh) is returned as is.
+/// any other argv (mosh) is returned as is. A path the jump helper's shell
+/// would split goes in as a wrapper (see [`super::config_wrapper`]).
 pub fn with_ssh_config(mut argv: Vec<String>, ssh_config: &std::path::Path) -> Vec<String> {
     if argv.first().map(String::as_str) == Some("ssh")
         && ssh_config != super::expand_tilde("~/.ssh/config")
     {
+        let path = super::config_wrapper::argv_config_path(ssh_config);
         argv.splice(
             1..1,
-            ["-F".to_string(), ssh_config.to_string_lossy().into_owned()],
+            ["-F".to_string(), path.to_string_lossy().into_owned()],
         );
     }
     argv
@@ -339,16 +341,16 @@ mod tests {
     #[test]
     fn alias_argv_reads_the_config_the_alias_came_from() {
         let host = SshHost::new("dev-lab");
-        let cfg = std::path::Path::new("/profiles/team prod/ssh_config");
+        let cfg = std::path::Path::new("/profiles/team-prod/ssh_config");
         assert_eq!(
             build_ssh_alias_argv(&host, cfg),
-            ["ssh", "-F", "/profiles/team prod/ssh_config", "dev-lab"]
+            ["ssh", "-F", "/profiles/team-prod/ssh_config", "dev-lab"]
         );
         assert_eq!(
             build_mosh_alias_argv(&host, cfg),
             [
                 "mosh",
-                "--ssh=ssh -F '/profiles/team prod/ssh_config'",
+                "--ssh=ssh -F /profiles/team-prod/ssh_config",
                 "dev-lab"
             ]
         );

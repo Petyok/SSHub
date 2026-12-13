@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod cert;
+mod config_wrapper;
 mod export;
 mod host;
 mod import;
