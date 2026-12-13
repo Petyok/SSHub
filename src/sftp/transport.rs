@@ -29,19 +29,21 @@ pub trait SftpTransport {
     fn list_dir(&mut self, path: &Path) -> Result<Vec<FileEntry>>;
 
     /// Download `remote` to `local`, reporting `(transferred, total)` as it goes.
+    /// `progress` returning false aborts the transfer (an error, `local` untouched).
     fn download(
         &mut self,
         remote: &Path,
         local: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()>;
 
     /// Upload `local` to `remote`, reporting `(transferred, total)` as it goes.
+    /// `progress` returning false aborts the transfer (an error, `remote` untouched).
     fn upload(
         &mut self,
         local: &Path,
         remote: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()>;
 
     /// Remove a remote path. A file is unlinked; a directory is removed
@@ -74,6 +76,11 @@ pub fn needs_proxy_jump(host: &SshHost) -> bool {
 
 /// Chunk size for streaming transfers (also the progress throttle granularity).
 const CHUNK: usize = 64 * 1024;
+
+/// Limit for any single blocking libssh2 call (handshake, auth, one read or
+/// write). A stalled server then fails the call instead of holding the worker,
+/// and the transfer it was serving, forever.
+const IO_TIMEOUT_MS: u32 = 30_000;
 
 /// libssh2-backed transport over `ssh2::Session` / `ssh2::Sftp`.
 pub struct Ssh2Transport {
@@ -301,6 +308,7 @@ impl SftpTransport for Ssh2Transport {
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
             .with_context(|| format!("could not connect to {host}:{port}"))?;
         let mut session = Session::new().context("failed to create SSH session")?;
+        session.set_timeout(IO_TIMEOUT_MS);
         if let Some(prefs) = Self::known_hostkey_prefs(&host, port) {
             // libssh2 reports Mismatch when the negotiated key type differs
             // from the stored one; ask the server for the type we already trust.
@@ -362,7 +370,7 @@ impl SftpTransport for Ssh2Transport {
         &mut self,
         remote: &Path,
         local: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()> {
         let sftp = self.sftp_ref()?;
         let mut remote_file = sftp
@@ -384,7 +392,9 @@ impl SftpTransport for Ssh2Transport {
                 .with_context(|| format!("failed to create local {}", tmp.display()))?;
             let mut buf = vec![0u8; CHUNK];
             let mut transferred: u64 = 0;
-            progress(0, total);
+            if !progress(0, total) {
+                anyhow::bail!("transfer cancelled");
+            }
             loop {
                 let n = remote_file
                     .read(&mut buf)
@@ -395,7 +405,9 @@ impl SftpTransport for Ssh2Transport {
                 out.write_all(&buf[..n])
                     .with_context(|| format!("write error on {}", local.display()))?;
                 transferred += n as u64;
-                progress(transferred, total.max(transferred));
+                if !progress(transferred, total.max(transferred)) {
+                    anyhow::bail!("transfer cancelled");
+                }
             }
             out.flush().ok();
             Ok(())
@@ -417,7 +429,7 @@ impl SftpTransport for Ssh2Transport {
         &mut self,
         local: &Path,
         remote: &Path,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()> {
         let mut in_file = std::fs::File::open(local)
             .with_context(|| format!("failed to open local {}", local.display()))?;
@@ -437,7 +449,9 @@ impl SftpTransport for Ssh2Transport {
                 .with_context(|| format!("failed to create remote {}", tmp.display()))?;
             let mut buf = vec![0u8; CHUNK];
             let mut transferred: u64 = 0;
-            progress(0, total);
+            if !progress(0, total) {
+                anyhow::bail!("transfer cancelled");
+            }
             loop {
                 let n = in_file
                     .read(&mut buf)
@@ -449,7 +463,9 @@ impl SftpTransport for Ssh2Transport {
                     .write_all(&buf[..n])
                     .with_context(|| format!("write error on {}", remote.display()))?;
                 transferred += n as u64;
-                progress(transferred, total.max(transferred));
+                if !progress(transferred, total.max(transferred)) {
+                    anyhow::bail!("transfer cancelled");
+                }
             }
             Ok(())
         })();
