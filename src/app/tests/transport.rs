@@ -105,6 +105,17 @@ pub(crate) fn a_jump_hop_name_resolves_in_the_profiles_ssh_config() {
             "{argv:?}"
         );
     }
+    // mosh's inner ssh reads it too.
+    let mosh = crate::store::ResolvedConnection {
+        transport: SessionTransport::Mosh,
+        ..resolved.clone()
+    };
+    let argv = resolved_session_argv(&host, &mosh, &cfg);
+    let inner = argv.iter().find_map(|a| a.strip_prefix("--ssh="));
+    assert!(
+        inner.is_some_and(|s| s.contains(&format!("-F {cfg_arg}")) && s.contains("-J hop-1")),
+        "{argv:?}"
+    );
     // The default config adds nothing: ssh reads it (and the system one) anyway.
     let plain = resolved_session_argv(&host, &resolved, &default_ssh_config());
     assert!(!plain.iter().any(|a| a == "-F"), "{plain:?}");

@@ -1336,3 +1336,93 @@ fn host_add_and_edit_refuse_an_invalid_proxy_jump_and_show_keeps_the_stored_one(
         .assert()
         .failure();
 }
+
+/// Both CLI tunnel starts, detached and `--foreground`, run their ssh against
+/// the profile's ssh config (here at a path with a space). Its ProxyCommand
+/// only leaves a mark named after the port and connects nowhere, so each
+/// ssh fails right after reading the config.
+#[test]
+fn cli_tunnel_starts_read_the_profiles_ssh_config() {
+    use std::time::{Duration, Instant};
+    if std::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        assert!(std::env::var_os("CI").is_none(), "ssh is missing on CI");
+        return;
+    }
+    let d = dir();
+    let cfg_dir = d.path().join("ssh conf");
+    std::fs::create_dir(&cfg_dir).unwrap();
+    let cfg = cfg_dir.join("config");
+    std::fs::write(
+        &cfg,
+        format!(
+            "Host 127.0.0.1\n    ProxyCommand touch {}/mark-%p\n",
+            d.path().display()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = sshub(d.path());
+        cmd.env("SSHUB_SSH_CONFIG", &cfg)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .timeout(Duration::from_secs(60))
+            .args(args);
+        cmd
+    };
+    for (name, port, local) in [("dest-1", "2201", "18091"), ("dest-2", "2202", "18092")] {
+        run(&[
+            "host",
+            "add",
+            "--name",
+            name,
+            "--address",
+            "127.0.0.1",
+            "--port",
+            port,
+        ])
+        .assert()
+        .success();
+        run(&[
+            "tunnel",
+            "create",
+            "--host",
+            name,
+            "--type",
+            "local",
+            "--local-port",
+            local,
+            "--remote-host",
+            "localhost",
+            "--remote-port",
+            "80",
+        ])
+        .assert()
+        .success();
+    }
+    let marked = |port: &str| {
+        let mark = d.path().join(format!("mark-{port}"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !mark.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        mark.exists()
+    };
+
+    run(&["tunnel", "start", "1"]).assert().success();
+    assert!(
+        marked("2201"),
+        "the detached tunnel's ssh did not read the config"
+    );
+
+    run(&["tunnel", "start", "2", "--foreground"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("tunnel exited"));
+    assert!(
+        marked("2202"),
+        "the foreground tunnel's ssh did not read the config"
+    );
+}
