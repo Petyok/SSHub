@@ -57,10 +57,7 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
             let secs: u64 = raw
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid --timeout '{raw}' (whole seconds)"))?;
-            if secs == 0 {
-                parse::usage("--timeout must be at least 1 second");
-            }
-            Some(Duration::from_secs(secs))
+            Some(timeout_limit(secs).unwrap_or_else(|msg| parse::usage(msg)))
         }
         None => None,
     };
@@ -267,6 +264,20 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     Ok(exit_code)
 }
 
+/// `--timeout` seconds as a limit `wait_or_kill` can turn into a deadline. A
+/// value past what `Instant` holds would panic there, after ssh is already
+/// running, so it is refused here as a usage error instead.
+fn timeout_limit(secs: u64) -> Result<Duration, &'static str> {
+    if secs == 0 {
+        return Err("--timeout must be at least 1 second");
+    }
+    let limit = Duration::from_secs(secs);
+    match Instant::now().checked_add(limit) {
+        Some(_) => Ok(limit),
+        None => Err("--timeout is too large"),
+    }
+}
+
 /// Split argv at the first `--`: everything before it is ours, everything after
 /// is the remote command, joined with spaces exactly the way ssh joins its own
 /// trailing arguments. `None` when there is no `--` at all.
@@ -353,7 +364,10 @@ fn wait_or_kill(child: &mut Child, timeout: Option<Duration>) -> Result<(ExitSta
     let Some(limit) = timeout else {
         return Ok((child.wait().context("wait exec child")?, false));
     };
-    let deadline = Instant::now() + limit;
+    // `timeout_limit` checked this fits; time has only moved on a little since.
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .context("--timeout is too large")?;
     loop {
         if let Some(status) = child.try_wait().context("poll exec child")? {
             return Ok((status, false));
@@ -626,6 +640,13 @@ mod tests {
             "unexpected refusal: {}",
             String::from_utf8_lossy(&refused.stderr)
         );
+    }
+
+    #[test]
+    fn timeout_limit_refuses_a_deadline_instant_cannot_hold() {
+        assert_eq!(timeout_limit(0), Err("--timeout must be at least 1 second"));
+        assert_eq!(timeout_limit(30), Ok(Duration::from_secs(30)));
+        assert_eq!(timeout_limit(u64::MAX), Err("--timeout is too large"));
     }
 
     #[test]
