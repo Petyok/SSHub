@@ -81,14 +81,19 @@ pub fn open_profile_store(paths: &crate::profile::ProfilePaths) -> OpenedStore {
         }
     } else {
         OpenedStore {
-            store: Box::new(NamespacedPasswordStore::new(
-                Box::new(FilePasswordStore::new(paths.credentials_file())),
-                prefix,
-            )),
+            store: Box::new(fallback_store(paths)),
             keyring: false,
             migration_error: None,
         }
     }
+}
+
+/// The profile's `credentials.json`, under the profile's key prefix.
+pub fn fallback_store(paths: &crate::profile::ProfilePaths) -> NamespacedPasswordStore {
+    NamespacedPasswordStore::new(
+        Box::new(FilePasswordStore::new(paths.credentials_file())),
+        paths.credential_prefix(),
+    )
 }
 
 /// [`open_profile_store`] for command-line callers: a failed migration is

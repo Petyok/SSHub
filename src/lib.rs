@@ -125,6 +125,17 @@ pub fn purge_profile_database_with(
                     .delete(key)
                     .with_context(|| format!("remove stored secret {key}"))?;
             }
+            // What the migration could not move is still in credentials.json,
+            // where the next start would move it onto a reused id.
+            if opened.migration_error.is_some() {
+                use credentials::PasswordStore;
+                let fallback = credentials::fallback_store(profile);
+                for key in &keys {
+                    fallback
+                        .delete(key)
+                        .with_context(|| format!("remove stored secret {key} from the fallback"))?;
+                }
+            }
             if opened.keyring {
                 report.secrets_deleted = keys.len();
             }
@@ -887,6 +898,30 @@ mod tests {
         assert_eq!(report.secrets_deleted, 0);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(report.warnings[0].contains("keyring"));
+    }
+
+    /// A failed migration leaves secrets in `credentials.json` behind the
+    /// keyring: the purge clears them there too before claiming deletion.
+    #[test]
+    fn purge_after_a_failed_migration_clears_the_fallback_too() {
+        use crate::credentials::{host_key, FilePasswordStore, PasswordStore};
+        use crate::store::{LauncherStore, NewHost};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = compat_profile(&dir);
+        let id = LauncherStore::open(paths.launcher_db())
+            .unwrap()
+            .create_host(&NewHost::launcher("dev-lab", "192.0.2.10"))
+            .unwrap()
+            .id;
+        let fallback = FilePasswordStore::new(paths.credentials_file());
+        fallback.set(&host_key(id), "old-secret").unwrap();
+        let report = purge_profile_database_with(&paths, || credentials::OpenedStore {
+            migration_error: Some(anyhow::anyhow!("1 of 1 stored secrets could not move")),
+            ..file_store(&dir)
+        })
+        .unwrap();
+        assert_eq!(fallback.get(&host_key(id)).unwrap(), None);
+        assert!(report.secrets_deleted > 0);
     }
 
     #[test]
