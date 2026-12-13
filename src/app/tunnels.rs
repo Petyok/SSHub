@@ -608,27 +608,40 @@ impl App {
             host_id: form.host_id,
             tunnel_type: form.tunnel_type,
             local_port,
-            remote_host: form.remote_host,
+            remote_host: form.remote_host.clone(),
             remote_port,
-            label: if form.label.is_empty() {
-                None
-            } else {
-                Some(form.label)
-            },
+            label: (!form.label.is_empty()).then(|| form.label.clone()),
             // Preserved below when editing an existing tunnel.
             auto_connect: form.auto_connect,
         };
 
+        // A failed write (the picked host deleted meanwhile, a locked
+        // database) keeps the form open with the reason; it must not unwind
+        // the event loop, which would take every session and tunnel down.
+        let written = match form.editing_id {
+            None => self.store.create_tunnel(&new).map(|_| true),
+            // In place: a failed write leaves the old definition, and the
+            // running child (if any) untouched.
+            Some(id) => self.store.update_tunnel(id, &new),
+        };
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => {
+                self.tunnel_notice = Some(format!("Not saved: {e:#}"));
+                self.tunnel_form = Some(form);
+                return Ok(());
+            }
+        };
         let mut restart = None;
         match form.editing_id {
             None => {
-                self.store.create_tunnel(&new)?;
                 self.tunnel_notice = Some(format!("Created tunnel :{local_port}"));
             }
             Some(id) => {
-                // In place: a failed write leaves the old definition, and the
-                // running child (if any) untouched.
-                if !self.store.update_tunnel(id, &new)? {
+                if !written {
+                    // Deleted elsewhere: its child must not keep the port
+                    // after the row is gone from this window's list.
+                    self.tunnel_manager.stop_user(id)?;
                     self.tunnel_notice =
                         Some(format!("Tunnel :{local_port} was deleted elsewhere"));
                     self.reload_tunnels()?;
@@ -813,14 +826,40 @@ impl App {
     /// to slide it onto a different tunnel — with the reload now running on a
     /// timer, the next `d` would have hit whatever moved under the cursor.
     ///
-    /// Our own children are left alone. An edit elsewhere is a delete plus an
-    /// insert (there is no `UPDATE` for tunnels), so "this id is gone" does not
-    /// mean "this tunnel is gone", and killing the child on that signal would
-    /// take down a tunnel someone merely relabelled in another window.
+    /// An edit elsewhere updates the row in place under the same id. A live
+    /// child of ours still forwards the old definition, so a tunnel whose
+    /// forward changed is restarted on the new one (a label or keep-alive
+    /// change needs no restart). A child whose row is gone is left alone: an
+    /// older SSHub edits by delete plus insert, so "this id is gone" does not
+    /// mean "this tunnel is gone".
     pub(crate) fn sync_tunnels_from_store(&mut self) -> Result<()> {
         self.tunnels_synced = std::time::Instant::now();
         let selected_id = self.tunnels.get(self.tunnel_selected).map(|t| t.id);
+        let forward = |t: &crate::store::Tunnel| {
+            (
+                t.host_id,
+                t.tunnel_type,
+                t.local_port,
+                t.remote_host.clone(),
+                t.remote_port,
+            )
+        };
+        let before: std::collections::HashMap<i64, _> =
+            self.tunnels.iter().map(|t| (t.id, forward(t))).collect();
         self.reload_tunnels()?;
+        let changed: Vec<i64> = self
+            .tunnels
+            .iter()
+            .filter(|t| before.get(&t.id).is_some_and(|f| *f != forward(t)))
+            .map(|t| t.id)
+            .filter(|&id| {
+                self.tunnel_manager.has_child(id) || self.tunnel_manager.is_reconnecting(id)
+            })
+            .collect();
+        for id in changed {
+            self.tunnel_manager.stop_user(id)?;
+            self.toggle_tunnel_by_id(id)?;
+        }
         self.tunnel_selected = selected_id
             .and_then(|id| self.tunnels.iter().position(|t| t.id == id))
             .unwrap_or(self.tunnel_selected)

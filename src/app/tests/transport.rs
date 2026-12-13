@@ -518,6 +518,56 @@ pub(crate) fn a_tunnel_whose_inherited_route_is_refused_does_not_start_direct() 
 }
 
 #[test]
+pub(crate) fn a_tunnel_edited_or_deleted_elsewhere_does_not_keep_its_old_child() {
+    // Nothing listens on port 1: the child only has to exist until checked.
+    let mut app = crate::app::tests::test_app(vec![]);
+    let mut nh = NewHost::launcher("dest-1", "127.0.0.1");
+    nh.port = Some(1);
+    let host = app.store().create_host(&nh).unwrap();
+    let new = |local_port: u16| crate::store::NewTunnel {
+        host_id: Some(host.id),
+        tunnel_type: crate::store::TunnelType::Local,
+        local_port,
+        remote_host: "localhost".into(),
+        remote_port: 80,
+        label: None,
+        auto_connect: false,
+    };
+    let id = app.store().create_tunnel(&new(18086)).unwrap();
+    app.reload_hosts().unwrap();
+    app.reload_tunnels().unwrap();
+    app.toggle_tunnel_by_id(id).unwrap();
+    assert!(app.tunnel_manager.has_child(id));
+
+    // Another window moves the forward: ours restarts on the new definition.
+    assert!(app.store().update_tunnel(id, &new(18087)).unwrap());
+    app.tunnel_notice = None;
+    app.sync_tunnels_from_store().unwrap();
+    assert!(app.tunnel_manager.has_child(id));
+    assert_eq!(app.tunnel_notice.as_deref(), Some("Started tunnel :18087"));
+
+    // Deleted elsewhere while our edit form is open: saving stops the child.
+    app.tunnel_form = Some(crate::app::TunnelFormEdit {
+        editing_id: Some(id),
+        tunnel_type: crate::store::TunnelType::Local,
+        local_port: "18088".into(),
+        remote_host: "localhost".into(),
+        remote_port: "80".into(),
+        host_id: Some(host.id),
+        label: String::new(),
+        auto_connect: false,
+        active_field: crate::app::TunnelFormField::Host,
+        editing: false,
+        edit_snapshot: String::new(),
+        dirty: true,
+        cursor: 0,
+    });
+    assert!(app.store().delete_tunnel(id).unwrap());
+    app.save_tunnel_form().unwrap();
+    assert!(!app.tunnel_manager.has_child(id));
+}
+
+#[test]
 pub(crate) fn a_failed_tunnel_edit_keeps_the_old_definition() {
     let mut app = crate::app::tests::test_app(vec![]);
     let host = app
@@ -553,8 +603,12 @@ pub(crate) fn a_failed_tunnel_edit_keeps_the_old_definition() {
     };
 
     // The picked host no longer exists: the write fails on its foreign key.
+    // The form stays open with the reason; the event loop is not unwound.
     app.tunnel_form = Some(edit(host.id + 1000, "18083"));
-    assert!(app.save_tunnel_form().is_err());
+    app.save_tunnel_form().unwrap();
+    let notice = app.tunnel_notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("Not saved:"), "{notice}");
+    assert_eq!(app.tunnel_form.as_ref().unwrap().local_port, "18083");
     let kept = app
         .store()
         .get_tunnel(id)
