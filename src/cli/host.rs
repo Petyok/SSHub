@@ -380,12 +380,23 @@ fn cmd_add(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
 
     ctx.store.set_host_groups(created.id, &group_ids)?;
 
+    let mut code = 0;
     if let Some(pw) = spec.password {
         if let Err(e) = ctx
             .password_store()
             .set(&crate::credentials::host_key(created.id), &pw)
         {
-            eprintln!("sshub: warning: storing password failed: {e:#}");
+            // The host exists, its password does not: say so in the flag and
+            // the exit code, not only in a warning a script never reads.
+            ctx.store.update_host(
+                created.id,
+                &HostUpdate {
+                    has_password: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            eprintln!("sshub: host created, but storing its password failed: {e:#}");
+            code = 1;
         }
     }
 
@@ -396,7 +407,7 @@ fn cmd_add(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
 
     ctx.reload_hosts()?;
     println!("{}", created.name);
-    Ok(0)
+    Ok(code)
 }
 
 fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
@@ -521,8 +532,13 @@ fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
     if patch.clear_identity {
         update.identity_id = Some(None);
     }
-    if let Some(v) = patch.set_has_password {
-        update.has_password = Some(v);
+    // `Some(None)` removes the stored password; a new one wins over a clear.
+    let secret: Option<Option<String>> = match patch.password {
+        Some(pw) => Some((!pw.is_empty()).then_some(pw)),
+        None => patch.clear_password.then_some(None),
+    };
+    if let Some(secret) = &secret {
+        update.has_password = Some(secret.is_some());
     }
     if let Some(v) = patch.set_secret_lookup {
         update.secret_lookup = Some(Some(v));
@@ -546,24 +562,20 @@ fn cmd_edit(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         }
     }
 
-    ctx.store.update_host(managed.id, &update)?;
+    let commit = || ctx.store.update_host(managed.id, &update);
+    match &secret {
+        Some(secret) => crate::credentials::change_secret_then(
+            ctx.password_store(),
+            &crate::credentials::host_key(managed.id),
+            secret.as_deref(),
+            commit,
+        )?,
+        None => commit()?,
+    };
 
     if let Some(groups) = patch.set_groups {
         let group_ids = resolve_group_ids(ctx, &groups)?;
         ctx.store.set_host_groups(managed.id, &group_ids)?;
-    }
-
-    if let Some(pw) = patch.password {
-        if let Err(e) = ctx
-            .password_store()
-            .set(&crate::credentials::host_key(managed.id), &pw)
-        {
-            eprintln!("sshub: warning: storing password failed: {e:#}");
-        }
-    } else if patch.clear_password {
-        let _ = ctx
-            .password_store()
-            .delete(&crate::credentials::host_key(managed.id));
     }
 
     ctx.reload_hosts()?;
@@ -930,7 +942,6 @@ struct HostEditPatch {
     set_identity: Option<String>,
     clear_identity: bool,
     set_groups: Option<Vec<String>>,
-    set_has_password: Option<bool>,
     password: Option<String>,
     clear_password: bool,
     set_secret_lookup: Option<String>,
@@ -973,7 +984,6 @@ impl HostEditPatch {
             set_identity: None,
             clear_identity: false,
             set_groups: None,
-            set_has_password: None,
             password: None,
             clear_password: false,
             set_secret_lookup: None,
@@ -1060,7 +1070,6 @@ impl HostEditPatch {
         }
         if parse::take_flag(&mut args, "--set-password-stdin") {
             patch.password = Some(read_password_stdin()?);
-            patch.set_has_password = Some(true);
         }
         patch.clear_password = parse::take_flag(&mut args, "--clear-password");
         patch.set_secret_lookup = parse::take_opt(&mut args, "--set-secret-lookup")
@@ -1214,5 +1223,89 @@ mod tests {
     fn tags_only_edit_stays_metadata_only() {
         let p = patch(&["--name", "h", "--set-tags", "a,b"]);
         assert!(p.metadata_only());
+    }
+
+    /// Credential store for the edit tests; `fail` refuses every change.
+    #[derive(Default)]
+    struct Secrets {
+        map: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        fail: bool,
+    }
+
+    impl crate::credentials::PasswordStore for Secrets {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+        fn set(&self, key: &str, password: &str) -> Result<()> {
+            anyhow::ensure!(!self.fail, "keyring locked");
+            self.map.lock().unwrap().insert(key.into(), password.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            anyhow::ensure!(!self.fail, "keyring locked");
+            self.map.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    /// A context over a throwaway profile holding one host `web` whose row
+    /// and store both carry a password.
+    fn ctx_with_password(dir: &std::path::Path, fail: bool) -> (CliContext, i64) {
+        let root = dir.join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::profile::ProfilePaths {
+            data_root: dir.to_path_buf(),
+            id: "test".into(),
+            name: "test".into(),
+            config_file: root.join("config.toml"),
+            ssh_config: dir.join("ssh_config"),
+            root,
+            compat: false,
+        };
+        let store = crate::store::LauncherStore::open(paths.launcher_db()).unwrap();
+        let id = store
+            .create_host(&NewHost {
+                has_password: true,
+                ..NewHost::launcher("web", "192.0.2.10")
+            })
+            .unwrap()
+            .id;
+        drop(store);
+        let ctx = CliContext::bootstrap_with(paths).unwrap();
+        let secrets = Secrets::default();
+        secrets
+            .map
+            .lock()
+            .unwrap()
+            .insert(crate::credentials::host_key(id), "pw".into());
+        let secrets = Secrets { fail, ..secrets };
+        assert!(ctx.password_store.set(Box::new(secrets)).is_ok());
+        (ctx, id)
+    }
+
+    fn edit(ctx: &mut CliContext, args: &[&str]) -> Result<i32> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        cmd_edit(ctx, &args)
+    }
+
+    #[test]
+    fn clear_password_clears_the_row_flag_with_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, id) = ctx_with_password(dir.path(), false);
+        assert_eq!(
+            edit(&mut ctx, &["--name", "web", "--clear-password"]).unwrap(),
+            0
+        );
+        assert!(!ctx.store.get_host(id).unwrap().unwrap().has_password);
+        let key = crate::credentials::host_key(id);
+        assert_eq!(ctx.password_store().get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn a_password_change_the_store_refuses_fails_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, id) = ctx_with_password(dir.path(), true);
+        assert!(edit(&mut ctx, &["--name", "web", "--clear-password"]).is_err());
+        assert!(ctx.store.get_host(id).unwrap().unwrap().has_password);
     }
 }

@@ -239,6 +239,7 @@ pub fn import_csv_export(
             kf.base.clone()
         };
 
+        let mut created_now = false;
         let identity_id = if let Some(existing) = store.get_identity_by_name(&name)? {
             // Re-import: make sure the identity points at the key material
             // from THIS export (the key may have been rotated since).
@@ -265,6 +266,7 @@ pub fn import_csv_export(
                 has_password: kf.passphrase.is_some(),
             })?;
             report.identities_created += 1;
+            created_now = true;
             identity.id
         };
         // Always refresh the stored passphrase, even on an existing identity
@@ -276,7 +278,20 @@ pub fn import_csv_export(
                 passphrase,
             ) {
                 Ok(()) => report.passphrases_stored += 1,
-                Err(_) => report.keyring_failures += 1,
+                Err(_) => {
+                    report.keyring_failures += 1;
+                    // A row this import created must not claim a secret it
+                    // does not have.
+                    if created_now {
+                        store.update_identity(
+                            identity_id,
+                            &crate::store::IdentityUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
             }
         }
 
@@ -305,6 +320,7 @@ pub fn import_csv_export(
         let has_password = !row.password.is_empty();
 
         // Either create the row or look up the existing one.
+        let mut created_now = false;
         let host_id = match store.get_host_by_name(&name)? {
             Some(existing) => {
                 report.skipped += 1;
@@ -338,6 +354,7 @@ pub fn import_csv_export(
                     }
                 };
                 report.hosts_imported += 1;
+                created_now = true;
                 host.id
             }
         };
@@ -349,7 +366,18 @@ pub fn import_csv_export(
                 &row.password,
             ) {
                 Ok(()) => report.passwords_stored += 1,
-                Err(_) => report.keyring_failures += 1,
+                Err(_) => {
+                    report.keyring_failures += 1;
+                    if created_now {
+                        store.update_host(
+                            host_id,
+                            &crate::store::HostUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -582,7 +610,7 @@ mod tests {
         assert_eq!(web.address, "10.0.0.1");
         assert_eq!(web.port, Some(22));
         assert_eq!(web.username.as_deref(), Some("admin"));
-        assert!(web.has_password);
+        assert!(!web.has_password, "the no-op store kept no password");
         assert_eq!(web.os_icon.as_deref(), Some("ubuntu"));
         assert_eq!(web.source, HostSource::Launcher);
 

@@ -100,6 +100,9 @@ pub fn run_import(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
                 )?;
                 print_csv_import_report(&report);
                 ctx.reload_hosts()?;
+                if report.keyring_failures > 0 {
+                    return Ok(1);
+                }
             }
         }
         "putty" => {
@@ -239,6 +242,12 @@ fn print_csv_import_report(r: &crate::import::termius_csv::CsvImportReport) {
         println!(
             "           {} skipped (refused: a field ssh would read as an option)",
             r.skipped_invalid
+        );
+    }
+    if r.keyring_failures > 0 {
+        eprintln!(
+            "sshub: {} password(s)/passphrase(s) could not be stored",
+            r.keyring_failures
         );
     }
 }
