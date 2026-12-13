@@ -174,7 +174,39 @@ pub fn try_with_ssh_config(
 
 fn selects_config(argv: &[String], ssh_config: &std::path::Path) -> bool {
     argv.first().map(String::as_str) == Some("ssh")
-        && ssh_config != super::expand_tilde("~/.ssh/config")
+        && Some(ssh_config) != OPENSSH_USER_CONFIG.as_deref()
+}
+
+/// The config ssh reads without `-F`: `.ssh/config` in the home directory of
+/// the passwd entry, which ssh uses instead of `$HOME`.
+static OPENSSH_USER_CONFIG: std::sync::LazyLock<Option<std::path::PathBuf>> =
+    std::sync::LazyLock::new(openssh_user_config);
+
+#[cfg(unix)]
+fn openssh_user_config() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    Some(std::path::Path::new(std::ffi::OsStr::from_bytes(home.to_bytes())).join(".ssh/config"))
+}
+
+#[cfg(not(unix))]
+fn openssh_user_config() -> Option<std::path::PathBuf> {
+    Some(super::expand_tilde("~/.ssh/config"))
 }
 
 /// Make a connection target one ssh cannot read as an **option**.
@@ -355,6 +387,27 @@ mod tests {
         assert_eq!(
             build_ssh_alias_argv(&host, &default_config()),
             vec!["ssh".to_string(), "staging".to_string()]
+        );
+    }
+
+    /// ssh finds its default config through the passwd entry, not `$HOME`: a
+    /// config selected under another `$HOME` (an isolated one, or
+    /// `SSHUB_SSH_CONFIG=.ssh/config` run from it) must still be passed.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_under_another_home_is_passed_to_ssh() {
+        let home = tempfile::tempdir().unwrap();
+        if !crate::ssh::test_in_child(
+            "ssh::host::tests::a_config_under_another_home_is_passed_to_ssh",
+            &[("HOME", Some(home.path().as_os_str()))],
+        ) {
+            return;
+        }
+        let cfg = crate::ssh::expand_tilde("~/.ssh/config");
+        assert!(cfg.starts_with(std::env::var_os("HOME").unwrap()));
+        assert_eq!(
+            build_ssh_alias_argv(&SshHost::new("dev-lab"), &cfg),
+            ["ssh", "-F", cfg.to_str().unwrap(), "dev-lab"]
         );
     }
 
