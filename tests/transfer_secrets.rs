@@ -765,6 +765,7 @@ fn move_with_concurrent_edit(
 ) -> (
     sshub::store::TransferResult,
     LauncherStore,
+    LauncherStore,
     tempfile::TempDir,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -800,13 +801,12 @@ fn move_with_concurrent_edit(
         }),
     )
     .unwrap();
-    drop(dest);
-    (result, src, dir)
+    (result, src, dest, dir)
 }
 
 #[test]
 fn a_host_edited_during_a_move_stays_in_the_source() {
-    let (result, src, _dir) = move_with_concurrent_edit(
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
         TransferSelection {
             host_names: vec!["web".into()],
             ..Default::default()
@@ -827,11 +827,33 @@ fn a_host_edited_during_a_move_stays_in_the_source() {
     assert!(result.deleted_host_ids.is_empty());
     let kept = src.get_host_by_name("web").unwrap().expect("edited host");
     assert_eq!(kept.notes.as_deref(), Some("edited meanwhile"));
+    assert!(
+        dest.get_host_by_name("web").unwrap().is_none(),
+        "the earlier copy is removed, so the move can be repeated"
+    );
+}
+
+#[test]
+fn a_connect_during_a_move_does_not_keep_the_host() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web| other.set_host_last_connected(web, 42).unwrap(),
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_none());
 }
 
 #[test]
 fn a_move_deletes_only_the_audit_events_it_copied() {
-    let (result, src, _dir) = move_with_concurrent_edit(
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
         TransferSelection {
             host_names: vec!["web".into()],
             audit_hosts: vec!["web".into()],

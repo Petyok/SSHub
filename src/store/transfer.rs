@@ -393,7 +393,7 @@ pub fn secret_carry_warning(failures: &[String], kept: &[String]) -> String {
         format!("{} problem(s) finishing the move:", failures.len())
     } else {
         format!(
-            "{} problem(s) carrying secrets; these stay in the source profile: {names}",
+            "{} problem(s) finishing the move; these stay in the source profile: {names}",
             failures.len()
         )
     };
@@ -430,9 +430,8 @@ pub fn unique_dest_name(base: &str, existing: &[String]) -> String {
         n += 1;
     }
 }
-/// Canonical tunnel token grammar, shared by the engine, the TUI scope picker
-/// (which yields `:<port>` for unlabeled tunnels), and the CLI (which passes
-/// the resolved tunnel's label or `tunnel#<id>`).
+/// Canonical tunnel token grammar, shared by the engine, the guided migration,
+/// the TUI scope picker and the CLI (the last three pass `tunnel#<id>`).
 ///
 /// A token selects a tunnel when it equals the label, the bare id (`42`), the
 /// stored fallback name (`tunnel#42`), or the port token (`:8080`). A bare
@@ -1248,9 +1247,34 @@ pub fn apply_transfer_plan_with_secrets(
             Ok((hosts, identities, changed)) => {
                 result.deleted_host_ids = hosts;
                 result.deleted_identity_ids = identities;
-                for name in changed {
+                if !changed.is_empty() {
+                    // Like a failed carry: the source keeps the edited host, so
+                    // its destination copy goes and the move can be repeated.
+                    let noop = crate::credentials::NoopPasswordStore;
+                    let stores = secrets.as_ref().map_or(
+                        SecretStores {
+                            src: &noop,
+                            dest: &noop,
+                        },
+                        |s| SecretStores {
+                            src: s.src,
+                            dest: s.dest,
+                        },
+                    );
+                    let ids: HashSet<i64> = changed.iter().map(|(id, _)| *id).collect();
+                    remove_kept_from_destination(
+                        &mut result,
+                        plan,
+                        &stores,
+                        dest_store,
+                        &ids,
+                        &HashSet::new(),
+                        audit_floor,
+                    );
+                }
+                for (_, name) in changed {
                     result.carry_failures.push(format!(
-                        "host '{name}' changed in the source during the move: kept there, and the destination holds the earlier copy"
+                        "host '{name}' changed in the source during the move: kept there"
                     ));
                     result.kept_in_source.push(name);
                 }
@@ -1395,6 +1419,10 @@ struct Keep<'a> {
 /// Runs inside a single source transaction and only ever runs after a clean
 /// destination build, so a move either fully lands or leaves the source
 /// untouched. Deletion errors roll back and propagate as `Err`.
+/// Deleted host ids, deleted identity ids, and the hosts kept because they
+/// changed during the move (source id, name).
+type SourceDeletion = (Vec<i64>, Vec<i64>, Vec<(i64, String)>);
+
 fn delete_source_originals(
     src_store: &mut LauncherStore,
     plan: &TransferPlan,
@@ -1403,17 +1431,23 @@ fn delete_source_originals(
     src_identities: &HashMap<String, Identity>,
     audit_ids: &HashMap<String, Vec<i64>>,
     keep: &Keep<'_>,
-) -> anyhow::Result<(Vec<i64>, Vec<i64>, Vec<String>)> {
+) -> anyhow::Result<SourceDeletion> {
     let runnable: Vec<&PlannedItem> = plan.runnable();
     src_store
         .with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // IMMEDIATE: the revalidation reads come first, and a deferred read
+            // lock cannot be upgraded while another writer waits (SQLITE_BUSY
+            // with no busy wait). Taking the write lock up front waits instead.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let mut deleted_hosts: Vec<i64> = Vec::new();
             let mut deleted_identities: Vec<i64> = Vec::new();
             // Another instance may have edited a host since the snapshot the
             // destination copy was made from: that host stays, or the edit
             // would be deleted unseen. Connecting only stamps last_connected.
-            let mut changed: Vec<String> = Vec::new();
+            let mut changed: Vec<(i64, String)> = Vec::new();
             let mut kept_hosts: HashSet<i64> = keep.hosts.clone();
             for item in runnable.iter().filter(|i| i.kind == "host") {
                 let Some(host) = src_hosts.get(item.src_name.as_str()) else {
@@ -1422,13 +1456,15 @@ fn delete_source_originals(
                 if host.source != HostSource::Launcher || keep.hosts.contains(&host.id) {
                     continue;
                 }
+                // Connecting stamps last_connected and updated_at only.
                 let unchanged = super::hosts::get_host_on(conn, host.id)?.is_none_or(|mut now| {
                     now.last_connected = host.last_connected;
+                    now.updated_at = host.updated_at;
                     now == *host
                 });
                 if !unchanged {
                     kept_hosts.insert(host.id);
-                    changed.push(host.name.clone());
+                    changed.push((host.id, host.name.clone()));
                 }
             }
             let keep = &Keep {
