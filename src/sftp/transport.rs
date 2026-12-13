@@ -809,22 +809,34 @@ fn remove_dir_recursive(sftp: &ssh2::Sftp, dir: &Path) -> Result<()> {
 /// A hidden sibling temp path next to `path`, for atomic write-then-rename.
 /// Unique per call, so concurrent transfers to one destination never share a
 /// temp; callers still create it exclusively, so a clash fails instead of
-/// clobbering a file that happens to have the name.
+/// clobbering a file that happens to have the name. The name part is cut short
+/// when needed so the temp fits the usual 255-byte limit wherever the
+/// destination name does.
 fn temp_sibling(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let name = path
+    const NAME_MAX: usize = 255;
+    let mut name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp_name = format!(
-        ".{name}.{}-{}-{nanos}.sshub-part",
+    let suffix = format!(
+        ".{:x}-{:x}-{nanos:x}.sshub-part",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     );
+    let room = NAME_MAX - 1 - suffix.len();
+    if name.len() > room {
+        let mut cut = room;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name.truncate(cut);
+    }
+    let tmp_name = format!(".{name}{suffix}");
     match path.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -1060,6 +1072,16 @@ mod tests {
     /// so two at once wrote into, and truncated, each other's temp file.
     #[test]
     fn temp_siblings_are_unique_hidden_siblings() {
+        // Regression: the suffix pushed names close to the limit past 255
+        // bytes, so files that transferred before failed to.
+        for long in ["x".repeat(255), "ж".repeat(127)] {
+            let t = temp_sibling(&Path::new("/srv").join(&long));
+            let name = t.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            let head: String = long.chars().take(60).collect();
+            assert!(name.starts_with(&format!(".{head}")));
+        }
+
         let dst = Path::new("/srv/a.txt");
         let (a, b) = (temp_sibling(dst), temp_sibling(dst));
         assert_ne!(a, b);
