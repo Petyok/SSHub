@@ -49,7 +49,7 @@ fn cmd_list(ctx: &CliContext, args: &[String]) -> Result<()> {
                 .and_then(|hid| ctx.store.get_host(hid).ok().flatten())
                 .map(|h| h.name)
                 .unwrap_or_else(|| "?".into());
-            let state = tunnel_runtime_state(t.id, t.local_port, &pid_dir);
+            let state = tunnel_runtime_state(t, &pid_dir);
             TunnelListRow {
                 id: t.id,
                 label: t.label.clone(),
@@ -86,7 +86,7 @@ fn cmd_show(ctx: &CliContext, args: &[String]) -> Result<()> {
     let token = positional_one(args, "show")?;
     let tunnel = ctx.resolve_tunnel(token)?;
     let pid_dir = ensure_tunnel_pid_dir(ctx.profile.tunnel_base())?;
-    let state = tunnel_runtime_state(tunnel.id, tunnel.local_port, &pid_dir);
+    let state = tunnel_runtime_state(&tunnel, &pid_dir);
     let host_name = tunnel
         .host_id
         .and_then(|hid| ctx.store.get_host(hid).ok().flatten())

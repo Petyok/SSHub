@@ -356,8 +356,14 @@ pub fn is_local_port_bound(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_err()
 }
 
-pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> TunnelRuntimeState {
-    let pid_path = tunnel_pid_path(pid_dir, tunnel_id);
+/// The port `tunnel` listens on here: `-L` and `-D` bind locally; a `-R`
+/// listens on the remote side, so nothing local can be probed for it.
+fn local_listen_port(tunnel: &Tunnel) -> Option<u16> {
+    (tunnel.tunnel_type != TunnelType::Remote).then_some(tunnel.local_port)
+}
+
+pub fn tunnel_runtime_state(tunnel: &Tunnel, pid_dir: &Path) -> TunnelRuntimeState {
+    let pid_path = tunnel_pid_path(pid_dir, tunnel.id);
     match read_tunnel_pid(&pid_path) {
         Ok(Some(pid)) if tunnel_pid_alive(&pid_path, pid) => return TunnelRuntimeState::Running,
         Ok(Some(_)) => {
@@ -366,9 +372,9 @@ pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> 
         Ok(None) => {}
         Err(_) => return TunnelRuntimeState::Unknown,
     }
-    match TcpListener::bind(("127.0.0.1", local_port)) {
-        Err(_) => TunnelRuntimeState::External,
-        Ok(_) => TunnelRuntimeState::Stopped,
+    match local_listen_port(tunnel) {
+        Some(port) if is_local_port_bound(port) => TunnelRuntimeState::External,
+        _ => TunnelRuntimeState::Stopped,
     }
 }
 
@@ -398,8 +404,8 @@ pub fn spawn_detached_tunnel(
         remove_tunnel_pid(&pid_path)?;
     }
 
-    if is_local_port_bound(tunnel.local_port) {
-        anyhow::bail!("local port {} already in use", tunnel.local_port);
+    if let Some(port) = local_listen_port(tunnel).filter(|p| is_local_port_bound(*p)) {
+        anyhow::bail!("local port {port} already in use");
     }
 
     let mut args = build_tunnel_argv(tunnel, host, resolved, secret.is_some() || !hops.is_empty())?;
@@ -659,7 +665,7 @@ mod tests {
             .port();
         assert!(
             matches!(
-                tunnel_runtime_state(9, free, &dir),
+                tunnel_runtime_state(&test_tunnel(9, TunnelType::Local, free), &dir),
                 TunnelRuntimeState::Stopped
             ),
             "a recycled pid must not read as a running tunnel"
@@ -676,6 +682,74 @@ mod tests {
         assert!(!tunnel_pid_alive(&path, pid));
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    fn test_tunnel(id: i64, tunnel_type: TunnelType, local_port: u16) -> Tunnel {
+        Tunnel {
+            id,
+            host_id: None,
+            tunnel_type,
+            local_port,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_local_listener_on_the_port_marks_only_local_forwards_external() {
+        // Something else listens on the port here; a -R tunnel's port is on
+        // the remote side, so this listener says nothing about it.
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ensure_tunnel_pid_dir(tmp.path()).unwrap();
+        for (ty, want) in [
+            (TunnelType::Local, TunnelRuntimeState::External),
+            (TunnelType::Dynamic, TunnelRuntimeState::External),
+            (TunnelType::Remote, TunnelRuntimeState::Stopped),
+        ] {
+            assert_eq!(
+                tunnel_runtime_state(&test_tunnel(1, ty, port), &dir),
+                want,
+                "{ty:?}"
+            );
+        }
+        drop(busy);
+    }
+
+    #[test]
+    fn a_busy_local_port_refuses_local_forwards_only() {
+        // The host's invalid jump stops every start before ssh is spawned;
+        // which error comes first says whether the port check refused it.
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let mut nh = crate::store::NewHost::launcher("dest-1", "192.0.2.51");
+        nh.proxy_jump = Some("-oProxyCommand=id".into());
+        let host = store.create_host(&nh).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for (ty, want) in [
+            (TunnelType::Local, "already in use"),
+            (TunnelType::Remote, "not a valid"),
+        ] {
+            let mut tunnel = test_tunnel(2, ty, port);
+            tunnel.host_id = Some(host.id);
+            let err = spawn_detached_tunnel(
+                &tunnel,
+                &host,
+                &ResolvedConnection::from_stored(&host),
+                None,
+                &[],
+                tmp.path(),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{ty:?}: {err:#}");
+        }
+        drop(busy);
     }
 
     #[cfg(target_os = "linux")]

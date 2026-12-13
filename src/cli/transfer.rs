@@ -360,9 +360,7 @@ fn running_tunnel_hosts(ctx: &CliContext, src: &LauncherStore) -> HashSet<String
     };
     let running: HashSet<i64> = tunnels
         .iter()
-        .filter(|t| {
-            tunnel_runtime_state(t.id, t.local_port, &pid_dir) == TunnelRuntimeState::Running
-        })
+        .filter(|t| tunnel_runtime_state(t, &pid_dir) == TunnelRuntimeState::Running)
         .filter_map(|t| t.host_id)
         .collect();
     hosts
