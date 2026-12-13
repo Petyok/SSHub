@@ -129,9 +129,23 @@ impl App {
                                 Some(format!("Generated key and identity '{}'", identity_name))
                         }
                         Err(e) => {
-                            self.identity_notice = Some(format!(
-                                "Key generated, but storing the passphrase failed: {e}"
-                            ))
+                            // The row must not claim a passphrase the store
+                            // does not hold.
+                            let unflag = self.store.update_identity(
+                                created.id,
+                                &crate::store::IdentityUpdate {
+                                    has_password: Some(false),
+                                    ..Default::default()
+                                },
+                            );
+                            self.identity_notice = Some(match unflag {
+                                Ok(_) => {
+                                    format!("Key generated, but storing the passphrase failed: {e}")
+                                }
+                                Err(u) => format!(
+                                    "Key generated, but storing the passphrase failed: {e}; the identity still claims one: {u:#}"
+                                ),
+                            })
                         }
                     }
                 } else {

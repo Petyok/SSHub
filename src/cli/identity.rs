@@ -136,7 +136,18 @@ fn cmd_add(ctx: &CliContext, args: &[String]) -> Result<i32> {
     })?;
 
     if let Some(pw) = password {
-        ctx.password_store().set(&identity_key(created.id), &pw)?;
+        if let Err(e) = ctx.password_store().set(&identity_key(created.id), &pw) {
+            // The row must not claim a passphrase the store does not hold.
+            ctx.store.update_identity(
+                created.id,
+                &IdentityUpdate {
+                    has_password: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            eprintln!("sshub: identity created, but storing its passphrase failed: {e:#}");
+            return Ok(1);
+        }
     }
 
     println!("created identity '{}'", created.name);

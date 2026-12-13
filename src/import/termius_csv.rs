@@ -285,9 +285,11 @@ pub fn import_csv_export(
                 Ok(()) => report.passphrases_stored += 1,
                 Err(_) => {
                     report.keyring_failures += 1;
-                    // A row this import created must not claim a secret it
-                    // does not have.
-                    if created_now {
+                    // A row must not claim a secret it does not have: one this
+                    // import created has none; an existing one keeps its flag
+                    // only while the store still holds a passphrase.
+                    let key = crate::credentials::identity_key(identity_id);
+                    if created_now || !matches!(password_store.get(&key), Ok(Some(_))) {
                         store.update_identity(
                             identity_id,
                             &crate::store::IdentityUpdate {
