@@ -135,7 +135,12 @@ pub fn parse_loot_csv(content: &str) -> Vec<CsvHostRow> {
         if label.is_empty() && host.is_empty() {
             return None;
         }
-        let port = col(2).trim().parse::<u16>().unwrap_or(22);
+        let port = col(2)
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .unwrap_or(22);
 
         Some(CsvHostRow {
             label,
@@ -566,6 +571,12 @@ mod tests {
         let content = "Label,Host,Port,Username,Password,SSH_Key,OS\nh,1.2.3.4,notaport,u,,,\n";
         let rows = parse_loot_csv(content);
         assert_eq!(rows[0].port, 22);
+    }
+
+    #[test]
+    fn parse_loot_csv_defaults_port_zero_to_22() {
+        let content = "Label,Host,Port,Username,Password,SSH_Key,OS\ndev-lab,192.0.2.9,0,u,,,\n";
+        assert_eq!(parse_loot_csv(content)[0].port, 22);
     }
 
     #[test]

@@ -121,11 +121,17 @@ impl RegValue {
     }
 
     /// Coerce to a port. `dword` values are taken directly; string values are
-    /// parsed as decimal (Unix format), defaulting to 22 on garbage.
+    /// parsed as decimal (Unix format), defaulting to 22 on garbage or 0, the
+    /// same `1..=65535` range the `dword` parser enforces.
     fn into_port(self) -> u16 {
         match self {
             RegValue::Dword(n) => n,
-            RegValue::Str(s) => s.trim().parse::<u16>().unwrap_or(22),
+            RegValue::Str(s) => s
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n != 0)
+                .unwrap_or(22),
         }
     }
 }
@@ -533,6 +539,17 @@ mod tests {
         assert_eq!(h.hostname, "10.0.0.5");
         assert_eq!(h.port, 2200); // decimal in the Unix format
         assert_eq!(h.username, "deploy");
+    }
+
+    #[test]
+    fn decimal_port_zero_falls_back_to_22() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dev-lab"),
+            "HostName=192.0.2.7\nPortNumber=0\nProtocol=ssh\n",
+        )
+        .unwrap();
+        assert_eq!(parse_sessions_dir(dir.path()).hosts[0].port, 22);
     }
 
     #[test]

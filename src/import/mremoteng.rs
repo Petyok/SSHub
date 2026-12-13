@@ -180,6 +180,7 @@ pub fn parse_conf_cons(xml: &str) -> MremoteParse {
                 if !name.is_empty() && !hostname.is_empty() {
                     let port = attr(&attrs, "Port")
                         .and_then(|p| p.trim().parse::<u16>().ok())
+                        .filter(|&p| p != 0)
                         .unwrap_or(22);
                     hosts.push(MremoteHost {
                         name,
@@ -609,6 +610,12 @@ mod tests {
         assert_eq!(again.imported, 0);
         assert_eq!(again.skipped_existing, 2);
         assert_eq!(again.skipped_non_ssh, 1);
+    }
+
+    #[test]
+    fn port_zero_falls_back_to_22() {
+        let xml = r#"<mrng:Connections><Node Name="dev-lab" Type="Connection" Hostname="192.0.2.8" Protocol="SSH2" Port="0" /></mrng:Connections>"#;
+        assert_eq!(parse_conf_cons(xml).hosts[0].port, 22);
     }
 
     #[test]
