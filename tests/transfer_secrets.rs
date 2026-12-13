@@ -863,6 +863,31 @@ fn a_connect_during_a_move_does_not_keep_the_host() {
     assert!(src.get_host_by_name("web").unwrap().is_none());
 }
 
+/// Saving a new password rewrites the row with the same `has_password`, so
+/// only `updated_at` moves (a second later here, the stamp has 1 s steps).
+#[test]
+fn a_password_changed_during_a_move_keeps_the_host() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |_, web, path| {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute(
+                    "UPDATE hosts SET updated_at = updated_at + 1 WHERE id = ?1",
+                    [web],
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
 fn db_forward(remote_port: u16) -> sshub::store::NewTunnel {
     sshub::store::NewTunnel {
         host_id: None,

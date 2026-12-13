@@ -1466,10 +1466,13 @@ fn delete_source_originals(
                 if host.source != HostSource::Launcher || keep.hosts.contains(&host.id) {
                     continue;
                 }
-                // Connecting stamps last_connected and updated_at only.
+                // Connecting stamps last_connected and updated_at only. A
+                // password change stamps updated_at alone, so it still counts.
                 let unchanged = super::hosts::get_host_on(conn, host.id)?.is_none_or(|mut now| {
-                    now.last_connected = host.last_connected;
-                    now.updated_at = host.updated_at;
+                    if now.last_connected != host.last_connected {
+                        now.last_connected = host.last_connected;
+                        now.updated_at = host.updated_at;
+                    }
                     now == *host
                 });
                 if !unchanged {
