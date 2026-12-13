@@ -360,6 +360,35 @@ fn failed_run_does_not_dispatch_another_pass() {
     );
 }
 
+/// Regression: a finished run used to clear every dispatched item, so the one
+/// that failed vanished with the rest instead of staying for a retry.
+#[test]
+fn failed_transfer_stays_queued_after_the_run() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let item = |name: &str| QueuedTransfer {
+        direction: Direction::Download,
+        src: format!("/srv/{name}").into(),
+        dst: format!("/data/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let mut state = SftpState::new("/srv", "/data");
+    state.queue = vec![item("a.bin"), item("b.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+
+    app.apply_sftp_event(SftpEvent::Error("permission denied".into()));
+    app.apply_sftp_event(SftpEvent::TransferDone(1));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+
+    assert_eq!(app.sftp.as_ref().unwrap().queue, vec![item("a.bin")]);
+}
+
 /// The dotfile setting survives a restart: it is written to `ui_state` on
 /// toggle and read back when the next session builds its browser.
 #[test]

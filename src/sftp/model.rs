@@ -624,11 +624,18 @@ impl SftpState {
         self.left_host.is_some()
     }
 
-    /// Take the transfers just finished out of the queue, leaving anything
-    /// staged while the run was in flight. Returns whether work is left.
+    /// The transfer at `index` of the running snapshot succeeded: take it off
+    /// the queue. Only successes leave, so a failed item stays for a retry.
+    pub fn transfer_done(&mut self, index: usize) {
+        if let Some(done) = self.running.get(index) {
+            self.queue.retain(|q| q != done);
+        }
+    }
+
+    /// End the run. What is left in the queue is anything that failed plus
+    /// anything staged while the run was in flight. Returns whether work is left.
     pub fn finish_run(&mut self) -> bool {
-        let done = std::mem::take(&mut self.running);
-        self.queue.retain(|q| !done.contains(q));
+        self.running.clear();
         !self.queue.is_empty()
     }
 
@@ -1054,6 +1061,7 @@ mod tests {
 
         // Completion clears only the snapshot that ran, and reports that there
         // is more to do.
+        s.transfer_done(0);
         assert!(s.finish_run(), "the mid-run entry is still pending");
         assert_eq!(s.queue.len(), 1);
         assert_eq!(s.queue[0].name, "docs");
@@ -1061,8 +1069,27 @@ mod tests {
 
         // A run with nothing staged behind it reports itself as the last one.
         s.running = s.queue.clone();
+        s.transfer_done(0);
         assert!(!s.finish_run());
         assert!(s.queue.is_empty());
+    }
+
+    /// Regression: a run used to drop every dispatched item on completion,
+    /// failed ones included, so a failed batch lost its retry list.
+    #[test]
+    fn finishing_a_run_keeps_the_items_that_failed() {
+        let mut s = state_with_entries();
+        s.remote.selected = row(&s.remote, "a.txt");
+        s.stage_download().unwrap();
+        s.remote.selected = row(&s.remote, "docs");
+        s.stage_download().unwrap();
+        s.running = s.queue.clone();
+
+        // Only the second item reports success; the first failed.
+        s.transfer_done(1);
+        assert!(s.finish_run(), "the failed item is still pending");
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].name, "a.txt");
     }
 
     #[test]

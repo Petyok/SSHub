@@ -1510,7 +1510,14 @@ impl App {
                     });
                 }
             }
-            SftpEvent::TransferDone(_) => {}
+            // A relay leg's index is into its own one-item run, not the queue;
+            // the relay takes items off the queue itself.
+            SftpEvent::TransferDone(_) if self.sftp_relay.is_some() => {}
+            SftpEvent::TransferDone(index) => {
+                if let Some(s) = self.sftp.as_mut() {
+                    s.transfer_done(index);
+                }
+            }
             SftpEvent::QueueDone if self.sftp_take_swallowed_done() => {}
             SftpEvent::QueueDone if self.sftp_relay.is_some() => {
                 self.sftp_relay_queue_done();
