@@ -14,7 +14,7 @@ use std::thread;
 use anyhow::{Context, Result};
 
 use super::model::{QueuedTransfer, Side};
-use super::transport::{SftpTransport, Ssh2Transport};
+use super::transport::{session_lost, SftpTransport, Ssh2Transport};
 use crate::session::PendingSecret;
 use crate::ssh::agent::AgentInfo;
 use crate::ssh::SshHost;
@@ -273,12 +273,18 @@ fn run_queue(
             break;
         }
 
+        // A lost session fails everything after it; the rest of the queue
+        // stays queued for after a reconnect.
+        let lost = result.as_ref().err().is_some_and(session_lost);
         let evt = match result {
             Ok(()) => SftpEvent::TransferDone(index),
             Err(e) => SftpEvent::Error(format!("{e:#}")),
         };
         if evt_tx.send(evt).is_err() {
             return Err(());
+        }
+        if lost {
+            break;
         }
     }
 
@@ -336,6 +342,9 @@ fn transfer_dir(
         // One unreadable file must not abort the rest of the tree — skip it,
         // keep going, and report a summary at the end.
         if let Err(e) = r {
+            if session_lost(&e) {
+                return Err(e);
+            }
             failed += 1;
             if first_err.is_none() {
                 first_err = Some(format!("{e:#}"));
@@ -482,7 +491,7 @@ mod tests {
 
     use super::*;
     use crate::sftp::model::{Direction, FileEntry};
-    use crate::sftp::transport::SftpTransport;
+    use crate::sftp::transport::{SessionLost, SftpTransport};
 
     /// A record of one download/upload the mock was asked to perform.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +530,8 @@ mod tests {
         /// Sent once the first transfer has moved its first chunk, to land a
         /// command in the middle of a file.
         mid_file: Option<(Sender<SftpCommand>, SftpCommand)>,
+        /// Transfer ordinal (0-based) whose session times out, if any.
+        lost_on: Option<usize>,
         /// Bytes moved when a transfer was aborted by its progress callback.
         aborted_at: Option<u64>,
     }
@@ -537,6 +548,7 @@ mod tests {
                 seen: 0,
                 connected: false,
                 mid_file: None,
+                lost_on: None,
                 aborted_at: None,
             }
         }
@@ -577,6 +589,9 @@ mod tests {
             });
             if self.fail_on == Some(ordinal) {
                 return Err(anyhow!("boom on transfer {ordinal}"));
+            }
+            if self.lost_on == Some(ordinal) {
+                return Err(anyhow!("stalled").context(SessionLost));
             }
             let total = self.transfer_size;
             let step = PROGRESS_STEP;
@@ -907,6 +922,60 @@ mod tests {
             .iter()
             .any(|e| matches!(e, SftpEvent::TransferDone(1))));
         assert!(matches!(events.last(), Some(SftpEvent::QueueDone)));
+    }
+
+    /// Regression: after a timeout the session's request state is stale, but
+    /// the queue went on to the next file over it (picking up the stalled
+    /// request's reply, or waiting out another timeout per file).
+    #[test]
+    fn a_lost_session_stops_the_queue() {
+        let mut t = MockTransport::new(PROGRESS_STEP);
+        t.lost_on = Some(0);
+        let calls = t.calls_handle();
+        let events = drive(
+            &mut t,
+            vec![SftpCommand::RunQueue(vec![
+                dl("/srv/a.txt", "/home/a.txt"),
+                dl("/srv/b.txt", "/home/b.txt"),
+            ])],
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "went on past a lost session"
+        );
+        assert!(events.iter().any(|e| matches!(e, SftpEvent::Error(_))));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::TransferDone(_))));
+        assert!(matches!(events.last(), Some(SftpEvent::QueueDone)));
+    }
+
+    #[test]
+    fn a_lost_session_stops_a_tree() {
+        let base = tempfile::tempdir().unwrap();
+        let mut t = MockTransport::new(PROGRESS_STEP).with_listing(
+            "/srv/proj",
+            vec![entry("a.txt", false), entry("b.txt", false)],
+        );
+        t.lost_on = Some(0);
+        let calls = t.calls_handle();
+        let item = QueuedTransfer {
+            direction: Direction::Download,
+            src: PathBuf::from("/srv/proj"),
+            dst: base.path().join("proj"),
+            name: "proj".into(),
+            is_dir: true,
+        };
+        let events = drive(&mut t, vec![SftpCommand::RunQueue(vec![item])]);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "went on past a lost session"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::Error(m) if m.contains("SFTP session was closed"))));
     }
 
     #[test]
