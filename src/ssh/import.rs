@@ -358,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn sync_keeps_an_inherited_transport_inherited() {
+        let store = LauncherStore::open_in_memory().unwrap();
+        let resolver = MapResolver {
+            hosts: HashMap::from([("web".into(), host("web", "192.0.2.10"))]),
+            order: vec!["web".into()],
+        };
+        import_ssh_config(&resolver, &store, &MetadataDb::default()).unwrap();
+        let id = store.get_host_by_name("web").unwrap().unwrap().id;
+        store
+            .update_host(
+                id,
+                &crate::store::HostUpdate {
+                    transport: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let moved = MapResolver {
+            hosts: HashMap::from([("web".into(), host("web", "192.0.2.20"))]),
+            order: vec!["web".into()],
+        };
+        assert_eq!(sync_ssh_config_hosts(&moved, &store).unwrap(), 1);
+        let host = store.get_host(id).unwrap().unwrap();
+        assert_eq!(host.address, "192.0.2.20");
+        assert_eq!(host.transport, None, "still inherits from its group");
+    }
+
+    #[test]
     fn sync_skips_when_hash_unchanged() {
         let store = LauncherStore::open_in_memory().unwrap();
         let resolver = MapResolver {

@@ -489,7 +489,10 @@ impl LauncherStore {
                         existing.last_connected,
                         now,
                         existing.id,
-                        import.transport.to_db(),
+                        // Like notes and favorite, the transport is SSHub's own
+                        // override; `None` (inherit from the group) must stay
+                        // `None`, not turn into an explicit ssh.
+                        existing.transport.map(|t| t.to_db()),
                     ],
                 )?;
                 sync_favorite_membership(conn, existing.id, existing.favorite)?;
