@@ -575,6 +575,9 @@ fn download_with(
         .ok()
         .and_then(|s| s.size)
         .unwrap_or(0);
+    if r.timed_out.get() {
+        anyhow::bail!("timed out reading the size of {}", remote.display());
+    }
 
     if let Some(parent) = local.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -584,7 +587,11 @@ fn download_with(
         r,
         file: &mut remote_file,
     };
-    save_via_temp(&mut src, total, remote, local, &tmp, progress)
+    let saved = save_via_temp(&mut src, total, remote, local, &tmp, progress);
+    // `Drop` would close it too but discard the result, so a close that timed
+    // out would go unrecorded. The download stands either way.
+    let _ = r.note(remote_file.close());
+    saved
 }
 
 /// Stream `src` (`total` bytes, read from `remote`) to `local` through `tmp`, then
@@ -688,7 +695,13 @@ fn upload_with(
         }
         Ok(())
     })();
-    // Close the handle (flushing the last writes) before the rename.
+    // Close the handle (flushing the last writes) before the rename. Not in
+    // `Drop`, which discards the result: a close that failed or timed out
+    // must not be finalized.
+    let stream = stream.and_then(|()| {
+        r.note(remote_file.close())
+            .with_context(|| format!("failed to close remote {}", tmp.display()))
+    });
     drop(remote_file);
     match stream {
         Ok(()) => finalize_upload(r, tmp, remote)
@@ -771,41 +784,52 @@ fn finalize_upload(fs: &dyn FinalizeFs, tmp: &Path, remote: &Path) -> Result<()>
     }
     if !replaceable {
         let _ = fs.unlink(tmp);
+        if fs.dead() {
+            return Err(err).with_context(upload_at);
+        }
         return Err(err);
     }
     let aside = temp_sibling(remote);
     if let Err(e) = fs.rename(remote, &aside, false) {
         // A failed reply does not prove the move did not happen.
+        let maybe_aside = || {
+            format!(
+                "the previous file may now be at {}, {}",
+                aside.display(),
+                upload_at()
+            )
+        };
         if fs.dead() {
-            return Err(e).with_context(|| {
-                format!(
-                    "the previous file may now be at {}, {}",
-                    aside.display(),
-                    upload_at()
-                )
-            });
+            return Err(e).with_context(maybe_aside);
         }
         let _ = fs.unlink(tmp);
+        if fs.dead() {
+            return Err(e).with_context(maybe_aside);
+        }
         if fs.kind(&aside).is_some() && fs.rename(&aside, remote, false).is_err() {
             return Err(e)
                 .with_context(|| format!("the previous file is kept as {}", aside.display()));
         }
         return Err(e);
     }
+    let kept_aside = || {
+        format!(
+            "the previous file is kept as {}, {}",
+            aside.display(),
+            upload_at()
+        )
+    };
     match fs.rename(tmp, remote, false) {
         Ok(()) => {
             let _ = fs.unlink(&aside);
             Ok(())
         }
-        Err(e) if fs.dead() => Err(e).with_context(|| {
-            format!(
-                "the previous file is kept as {}, {}",
-                aside.display(),
-                upload_at()
-            )
-        }),
+        Err(e) if fs.dead() => Err(e).with_context(kept_aside),
         Err(e) => {
             let _ = fs.unlink(tmp);
+            if fs.dead() {
+                return Err(e).with_context(kept_aside);
+            }
             if let Err(restore) = fs.rename(&aside, remote, false) {
                 return Err(e).with_context(|| {
                     format!(
@@ -967,6 +991,8 @@ mod tests {
         /// A rename *from* this path is carried out but reports failure (its
         /// reply was lost); `true` = the failure is a timeout.
         lost_reply: Option<(PathBuf, bool)>,
+        /// An unlink of this path times out.
+        unlink_dies: Option<PathBuf>,
         dead: Cell<bool>,
         /// Calls made after a timeout, which must never happen.
         calls_when_dead: Cell<usize>,
@@ -980,6 +1006,7 @@ mod tests {
                 ),
                 broken: broken.map(PathBuf::from),
                 lost_reply: None,
+                unlink_dies: None,
                 dead: Cell::new(false),
                 calls_when_dead: Cell::new(0),
             }
@@ -1023,6 +1050,10 @@ mod tests {
 
         fn unlink(&self, path: &Path) -> Result<()> {
             self.call();
+            if self.unlink_dies.as_deref() == Some(path) {
+                self.dead.set(true);
+                return Err(anyhow!("timed out"));
+            }
             self.files.borrow_mut().remove(path);
             Ok(())
         }
@@ -1068,6 +1099,33 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains(&aside.display().to_string()), "{msg}");
         assert!(msg.contains("/srv/.part"), "{msg}");
+    }
+
+    /// Regression: removing the upload temp after a failed rename could time
+    /// out, and finalizing went on calling the dead session (to look for or
+    /// move back the previous file) without saying where the upload was.
+    #[test]
+    fn a_timed_out_temp_cleanup_stops_and_names_the_upload() {
+        let part = Path::new("/srv/.part");
+        // No file to replace; the replacement rename fails; the move-aside
+        // fails (but happened).
+        let no_file = V3Fs::new(&[("/srv/.part", "new")], Some("/srv/.part"));
+        let rename_fails = V3Fs::new(
+            &[("/srv/.part", "new"), ("/srv/a.txt", "old")],
+            Some("/srv/.part"),
+        );
+        let mut aside_fails = V3Fs::new(&[("/srv/.part", "new"), ("/srv/a.txt", "old")], None);
+        aside_fails.lost_reply = Some((PathBuf::from("/srv/a.txt"), false));
+        for mut fs in [no_file, rename_fails, aside_fails] {
+            fs.unlink_dies = Some(part.to_path_buf());
+            let err = finalize_upload(&fs, part, Path::new("/srv/a.txt")).unwrap_err();
+            assert_eq!(fs.calls_when_dead.get(), 0, "called a dead session");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("/srv/.part"), "{msg}");
+            if let Some((aside, _)) = fs.snapshot().into_iter().find(|(_, c)| *c == "old") {
+                assert!(msg.contains(&aside.display().to_string()), "{msg}");
+            }
+        }
     }
 
     #[test]
