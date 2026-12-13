@@ -642,14 +642,7 @@ impl Session {
         // The reader refills the queue as fast as this empties it, so "until
         // empty" may never come for a chatty child: take a frame's worth and
         // leave the rest for the next frame, keeping input and drawing live.
-        let mut budget = DRAIN_BUDGET_BYTES;
-        while budget > 0 {
-            let Some(event) = self.runtime.try_recv() else {
-                break;
-            };
-            budget = budget.saturating_sub(event.byte_len());
-            events.push(event);
-        }
+        self.runtime.take_up_to(DRAIN_BUDGET_BYTES, &mut events);
         self.handle_pty_events(&mut events);
         self.pty_events = events;
     }
