@@ -12,6 +12,79 @@ All notable changes to SSHub are documented in this file.
   quote characters too and failed to find the command. It is now written as
   `RemoteCommand tmux attach`.
 
+- **Stored passwords stay with their own hosts** - `sshub db purge` now deletes
+  the stored passwords and passphrases of the purged hosts and identities, so a
+  host created afterwards can no longer pick up an old host's password. Moving
+  `credentials.json` into the OS keyring no longer loses a password saved at the
+  same moment, and a partial failure no longer writes old passwords over newer
+  ones on the next start. A failed identity or host edit puts the previous
+  secret back, `host edit --clear-password` clears the password flag, and
+  `host add`, `host edit` and the Termius import exit non-zero when a password
+  could not be stored.
+
+- **Profiles and profile moves keep your data** - deleting a profile from a
+  picker opened before another SSHub window renamed it no longer deletes the
+  wrong profile. A profile move keeps hosts whose inherited group identity
+  could not carry its passphrase, keeps hosts edited in another window during
+  the move, keeps audit events written meanwhile, and moves only the chosen
+  tunnel when several share a label.
+
+- **SFTP transfers** - an upload never deletes the existing remote file when
+  replacing it fails, and concurrent transfers to the same file no longer share
+  a temporary file. Queued transfers can no longer land on the wrong machine
+  after the left pane switches, failed transfers stay queued for a retry, a
+  directory that cannot be listed no longer loops, a stalled server times out
+  instead of hanging, and stopping a transfer takes effect mid-file. Renaming
+  no longer overwrites an existing file on servers that support overwriting
+  renames, and hosts with `ProxyJump none` open in SFTP.
+
+- **Host keys and OS detection** - OS auto-detection no longer saves a
+  server's host key before you accept it, works for hosts whose ssh config sets
+  `RemoteCommand`, and tries again after a failed attempt.
+
+- **Profile ssh config** - hosts from a profile's own ssh config
+  (`[ssh] config_path`) now connect, broadcast, push keys and run connection
+  tests against that config instead of `~/.ssh/config`.
+
+- **Tunnels** - a tunnel refuses to start or reconnect when its group route
+  cannot be resolved, instead of connecting without the jump host. Tunnels use
+  the saved passphrase of a key inherited from the group, a failed detached
+  start no longer leaves ssh running, `-R` tunnels are no longer blocked by a
+  busy local port with the same number, editing a tunnel no longer loses it
+  when saving fails, and `sshub tunnel <cmd> <port>` selects by local port as
+  documented.
+
+- **Jump hosts and passphrases** - a jump host saved in SSHub gets its stored
+  password when the jump list names it and ssh connects to its address, and a
+  passphrase for a key inherited from a group can now be remembered.
+
+- **ssh config `Include`** - relative paths resolve under `~/.ssh` like
+  OpenSSH, and `#` inside a quoted path no longer cuts it off.
+
+- **Sessions** - a very chatty session no longer grows memory without limit or
+  stops the interface responding, and a program that closes its terminal but
+  keeps running no longer freezes the interface. Command history no longer
+  keeps commands that pass a secret inside combined short options
+  (`curl -su user:pw`).
+
+- **`sshub exec`, broadcast and key push** - they stop with an error when a
+  stored password cannot be handed to ssh instead of running without it, and
+  work for hosts whose ssh config sets `RemoteCommand`. A `--timeout` too large
+  to represent is refused before ssh starts.
+
+- **Self-update** - the download is checked against the release's published
+  SHA-256 checksums before it is unpacked or run, and the cleanup no longer
+  deletes unrelated `.sshub-update-*` directories beside the binary.
+
+- **Files and imports** - exporting or writing the completion cache into an
+  existing directory no longer changes its permissions, imported Termius keys
+  are owner-only from the start and never written through a symlink, PuTTY and
+  mRemoteNG `--dry-run` show what the import would really add, imported port 0
+  becomes 22, refreshing from ssh_config keeps a transport inherited from the
+  group, migration backups keep the newest three after the schema version gains
+  a digit, and a failure while setting up the terminal no longer leaves the
+  shell in raw mode.
+
 ## [0.22.3] - 2026-11-18
 
 ### Fixed
