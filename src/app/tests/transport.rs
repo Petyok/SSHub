@@ -359,6 +359,59 @@ pub(crate) fn a_tunnel_whose_inherited_route_is_refused_does_not_start_direct() 
 }
 
 #[test]
+pub(crate) fn a_failed_tunnel_edit_keeps_the_old_definition() {
+    let mut app = crate::app::tests::test_app(vec![]);
+    let host = app
+        .store()
+        .create_host(&NewHost::launcher("dest-1", "192.0.2.61"))
+        .unwrap();
+    let id = app
+        .store()
+        .create_tunnel(&crate::store::NewTunnel {
+            host_id: Some(host.id),
+            tunnel_type: crate::store::TunnelType::Local,
+            local_port: 18082,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: Some("db".into()),
+            auto_connect: false,
+        })
+        .unwrap();
+    let edit = |host_id: i64, local_port: &str| crate::app::TunnelFormEdit {
+        editing_id: Some(id),
+        tunnel_type: crate::store::TunnelType::Local,
+        local_port: local_port.into(),
+        remote_host: "localhost".into(),
+        remote_port: "80".into(),
+        host_id: Some(host_id),
+        label: "db".into(),
+        auto_connect: false,
+        active_field: crate::app::TunnelFormField::Host,
+        editing: false,
+        edit_snapshot: String::new(),
+        dirty: true,
+        cursor: 0,
+    };
+
+    // The picked host no longer exists: the write fails on its foreign key.
+    app.tunnel_form = Some(edit(host.id + 1000, "18083"));
+    assert!(app.save_tunnel_form().is_err());
+    let kept = app
+        .store()
+        .get_tunnel(id)
+        .unwrap()
+        .expect("old tunnel kept");
+    assert_eq!(kept.local_port, 18082);
+
+    // A good edit changes the same row.
+    app.tunnel_form = Some(edit(host.id, "18084"));
+    app.save_tunnel_form().unwrap();
+    let tunnels = app.store().list_tunnels().unwrap();
+    assert_eq!(tunnels.len(), 1);
+    assert_eq!((tunnels[0].id, tunnels[0].local_port), (id, 18084));
+}
+
+#[test]
 pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets() {
     use crate::credentials::PasswordStore;
     use crate::session::auth_prompt::PromptClass;

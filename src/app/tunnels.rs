@@ -626,20 +626,25 @@ impl App {
                 self.tunnel_notice = Some(format!("Created tunnel :{local_port}"));
             }
             Some(id) => {
-                // Editing recreates the row under a fresh id, so a still-running
-                // child would be orphaned (holding its local port, invisible to
-                // the UI). Stop it first, mirroring the delete path, and bring
-                // the new row back up below if it was live.
+                // In place: a failed write leaves the old definition, and the
+                // running child (if any) untouched.
+                if !self.store.update_tunnel(id, &new)? {
+                    self.tunnel_notice =
+                        Some(format!("Tunnel :{local_port} was deleted elsewhere"));
+                    self.reload_tunnels()?;
+                    self.mode = AppMode::Normal;
+                    return Ok(());
+                }
+                // A running child still forwards the old definition: stop it
+                // and bring the tunnel back up below if it was live.
                 let live = self.tunnel_manager.is_running(id)
                     || self.tunnel_manager.has_child(id)
                     || self.tunnel_manager.is_reconnecting(id);
                 if live || self.tunnel_manager.is_gave_up(id) {
                     self.tunnel_manager.stop_user(id)?;
                 }
-                self.store.delete_tunnel(id)?;
-                let new_id = self.store.create_tunnel(&new)?;
                 self.tunnel_notice = Some(format!("Updated tunnel :{local_port}"));
-                restart = live.then_some(new_id);
+                restart = live.then_some(id);
             }
         }
 

@@ -17,6 +17,32 @@ impl LauncherStore {
         self.with_conn(|conn| delete_tunnel_on(conn, id))
     }
 
+    /// Replace tunnel `id`'s definition in place, keeping its id and
+    /// `created_at`. One statement: a failure leaves the old definition.
+    /// `false` when no such tunnel exists.
+    pub fn update_tunnel(&self, id: i64, t: &NewTunnel) -> Result<bool> {
+        self.with_conn(|conn| {
+            let affected = conn.execute(
+                "UPDATE tunnels SET host_id = ?1, tunnel_type = ?2, local_port = ?3,
+                     remote_host = ?4, remote_port = ?5, label = ?6, auto_connect = ?7,
+                     updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    t.host_id,
+                    t.tunnel_type.as_str(),
+                    t.local_port as i64,
+                    t.remote_host,
+                    t.remote_port as i64,
+                    t.label,
+                    t.auto_connect as i64,
+                    now_ts(),
+                    id,
+                ],
+            )?;
+            Ok(affected > 0)
+        })
+    }
+
     pub fn get_tunnel(&self, id: i64) -> Result<Option<Tunnel>> {
         self.with_conn(|conn| {
             conn.prepare(
