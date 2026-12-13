@@ -191,9 +191,10 @@ pub struct TransferResult {
     /// Names of the rows a move left in the SOURCE: hosts and identities whose
     /// secret did not carry (still there, still holding their password), and
     /// hosts, identities, groups and tunnels another instance changed during
-    /// the move. A host's destination copy is removed again, so repeating the
-    /// move does not duplicate it; an identity's goes when no moved host uses
-    /// it; a group's or tunnel's copy stays.
+    /// the move (a host whose tunnel changed stays with it). A host's
+    /// destination copy is removed again, so repeating the move does not
+    /// duplicate it; an identity's goes when no moved host uses it; a group's
+    /// or tunnel's copy stays.
     pub kept_in_source: Vec<String>,
 }
 
@@ -1492,7 +1493,8 @@ fn delete_source_originals(
                     changed.push(("host", host.id, host.name.clone()));
                 }
             }
-            // Compared before deleting hosts detaches their tunnels.
+            // Compared before deleting hosts detaches their tunnels. A changed
+            // tunnel keeps the host it is on, or it would stay detached.
             let changed_tunnels: HashSet<i64> = super::tunnels::list_tunnels_on(conn)?
                 .into_iter()
                 .filter(|now| {
@@ -1504,7 +1506,19 @@ fn delete_source_originals(
                             } != *t
                     })
                 })
-                .map(|t| t.id)
+                .map(|t| {
+                    let moving = runnable
+                        .iter()
+                        .filter(|i| i.kind == "host")
+                        .filter_map(|i| src_hosts.get(i.src_name.as_str()))
+                        .find(|h| Some(h.id) == t.host_id && h.source == HostSource::Launcher);
+                    if let Some(host) = moving {
+                        if kept_hosts.insert(host.id) {
+                            changed.push(("host", host.id, host.name.clone()));
+                        }
+                    }
+                    t.id
+                })
                 .collect();
             let keep = &Keep {
                 hosts: &kept_hosts,

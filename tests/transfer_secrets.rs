@@ -1051,6 +1051,36 @@ fn a_tunnel_edited_during_a_move_stays_in_the_source() {
     assert_eq!(kept[0].remote_port, 6543);
 }
 
+/// Deleting the host would detach the edited tunnel: the host stays with it.
+#[test]
+fn a_tunnel_edited_onto_a_moving_host_keeps_the_host() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            tunnel_names: vec!["db-forward".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            let id = other.find_tunnels_by_label("db-forward").unwrap()[0].id;
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(web),
+                auto_connect: true,
+                ..db_forward(6543)
+            };
+            assert!(other.update_tunnel(id, &edited).unwrap());
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    let web = src.get_host_by_name("web").unwrap().expect("kept host");
+    let kept = src.find_tunnels_by_label("db-forward").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].host_id, Some(web.id));
+    assert!(kept[0].auto_connect);
+    assert_eq!(kept[0].remote_port, 6543);
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
 #[test]
 fn a_move_waits_for_another_writer_instead_of_failing() {
     // Another instance holds the write lock when the source deletion starts:
