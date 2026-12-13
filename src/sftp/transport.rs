@@ -1418,7 +1418,10 @@ pub(crate) mod tests {
         crate::config::with_test_home(home.path(), || {
             let mut t = sshd_transport(&sshd);
             t.connect().unwrap();
-            t.session.as_ref().unwrap().set_timeout(2_000);
+            // Close times out at 4 s, the server answers at 6 s, before a
+            // cleanup call on the stalled session would time out (8 s): 2 s of
+            // margin each way under load.
+            t.session.as_ref().unwrap().set_timeout(4_000);
             // Cancel the upload with the server stalled, so the close of the
             // temp times out; it answers again before a cleanup call would.
             let mut stalled = None;
@@ -1428,7 +1431,7 @@ pub(crate) mod tests {
                     assert!(!pids.is_empty(), "no sshd session process found");
                     signal(&pids, libc::SIGSTOP);
                     stalled = Some(std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(3_000));
+                        std::thread::sleep(std::time::Duration::from_millis(6_000));
                         signal(&pids, libc::SIGCONT);
                     }));
                     false
