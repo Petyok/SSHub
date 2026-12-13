@@ -757,6 +757,11 @@ impl Session {
     /// reason; it is killed with the tab.
     fn settle_exit(&mut self) {
         let Some((reason, closed_at)) = &self.stream_closed else {
+            // A child that outlived the grace still has to be reaped when it
+            // does exit, or it stays a zombie for as long as the tab is open.
+            if self.phase.is_terminal() {
+                let _ = self.runtime.try_reap();
+            }
             return;
         };
         let status = match self.runtime.try_reap() {
@@ -1959,6 +1964,37 @@ mod prompt_tests {
             s.drain();
             let took = started.elapsed();
             assert!(took < Duration::from_secs(1), "drain blocked for {took:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One that keeps running past the grace is reaped once it does exit.
+    #[test]
+    fn a_child_that_outlives_the_grace_is_reaped_when_it_exits() {
+        let config = SessionConfig {
+            hops: Vec::new(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec </dev/null >/dev/null 2>/dev/null; sleep 3".into(),
+            ],
+            display_name: "t".into(),
+            meta: SessionMeta::default(),
+            pending_secret: None,
+            key_push_identity: None,
+            host_name: "t".into(),
+        };
+        let mut s = Session::spawn(config, (24, 80), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s.phase.is_terminal() {
+            assert!(Instant::now() < deadline, "the session never exited");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(s.runtime.child_pid().is_some(), "exited inside the grace");
+        while s.runtime.child_pid().is_some() {
+            assert!(Instant::now() < deadline, "the child was never reaped");
+            s.drain();
             std::thread::sleep(Duration::from_millis(20));
         }
     }
