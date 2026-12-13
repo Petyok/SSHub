@@ -1340,9 +1340,14 @@ fn host_add_and_edit_refuse_an_invalid_proxy_jump_and_show_keeps_the_stored_one(
 /// Both CLI tunnel starts, detached and `--foreground`, run their ssh against
 /// the profile's ssh config (here at a path with a space). Its ProxyCommand
 /// only leaves a mark named after the port and connects nowhere, so each
-/// ssh fails right after reading the config.
+/// ssh fails right after reading the config. The `ssh` on PATH refuses to
+/// run the real one with any other config, so a start that drops it fails
+/// without connecting anywhere. Linux only: a dead session bus is what keeps
+/// the OS keyring out of the tunnels' secret lookup.
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_tunnel_starts_read_the_profiles_ssh_config() {
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
     if std::process::Command::new("ssh")
         .arg("-V")
@@ -1352,27 +1357,66 @@ fn cli_tunnel_starts_read_the_profiles_ssh_config() {
         assert!(std::env::var_os("CI").is_none(), "ssh is missing on CI");
         return;
     }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real_ssh = std::env::split_paths(&path)
+        .map(|dir| dir.join("ssh"))
+        .find(|ssh| ssh.is_file())
+        .expect("ssh on PATH");
     let d = dir();
     let cfg_dir = d.path().join("ssh conf");
     std::fs::create_dir(&cfg_dir).unwrap();
     let cfg = cfg_dir.join("config");
+    // Relative to the working directory, which is the fixture's.
+    std::fs::write(&cfg, "Host 127.0.0.1\n    ProxyCommand touch mark-%p\n").unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
     std::fs::write(
-        &cfg,
-        format!(
-            "Host 127.0.0.1\n    ProxyCommand touch {}/mark-%p\n",
-            d.path().display()
-        ),
+        bin.join("ssh"),
+        r#"#!/bin/sh
+cfg= prev=
+for a do
+    [ "$prev" = -F ] && cfg=$a
+    prev=$a
+done
+if [ -n "$cfg" ] && [ "$(readlink -f -- "$cfg")" = "$SSHUB_TEST_FIXTURE" ]; then
+    exec "$SSHUB_TEST_REAL_SSH" "$@"
+fi
+echo "not the fixture ssh config: $*" >&2
+exit 255
+"#,
     )
     .unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The config link goes to the runtime dir: the fixture's own.
+    let runtime = d.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     let run = |args: &[&str]| {
         let mut cmd = sshub(d.path());
-        cmd.env("SSHUB_SSH_CONFIG", &cfg)
+        cmd.current_dir(d.path())
+            .env("SSHUB_SSH_CONFIG", &cfg)
+            .env("SSHUB_TEST_FIXTURE", std::fs::canonicalize(&cfg).unwrap())
+            .env("SSHUB_TEST_REAL_SSH", &real_ssh)
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(bin.clone()).chain(std::env::split_paths(&path)),
+                )
+                .unwrap(),
+            )
+            .env("XDG_RUNTIME_DIR", &runtime)
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .timeout(Duration::from_secs(60))
             .args(args);
         cmd
     };
-    for (name, port, local) in [("dest-1", "2201", "18091"), ("dest-2", "2202", "18092")] {
+    // Free local ports: both bound at once, so they differ.
+    let listeners = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [local_1, local_2] = listeners
+        .each_ref()
+        .map(|l| l.local_addr().unwrap().port().to_string());
+    drop(listeners);
+    for (name, port, local) in [("dest-1", "2201", &local_1), ("dest-2", "2202", &local_2)] {
         run(&[
             "host",
             "add",
