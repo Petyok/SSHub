@@ -263,13 +263,15 @@ struct TerminalSession {
 
 fn setup_terminal() -> Result<TerminalSession> {
     enable_raw_mode()?;
+    // Armed before anything else can fail: an early `?` below must still
+    // leave the shell's terminal usable.
+    let guard = TerminalGuard::new();
     stdout().execute(EnterAlternateScreen)?;
     stdout().execute(EnableMouseCapture)?;
     // Deliver pastes as a single Event::Paste blob instead of per-key events,
     // so multi-line content doesn't fire Enter mid-field.
     stdout().execute(EnableBracketedPaste)?;
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let guard = TerminalGuard::new();
     install_panic_hook();
     Ok(TerminalSession {
         terminal,
