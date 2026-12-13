@@ -277,18 +277,8 @@ impl CommandRunner for SshCommandRunner {
         // Stage the stored secret through SSH_ASKPASS. The guard owns an
         // owner-only temp file removed on drop, so keep it alive until the child
         // has exited (i.e. for the whole poll loop below).
-        let mut _askpass = None;
-        if askpass {
-            if let Ok(exe) = crate::session::askpass::helper_exe() {
-                let staged = crate::session::askpass::AskpassSecret::staged(secret, hops);
-                if let Ok(guard) = staged {
-                    for (k, v) in guard.env(&exe) {
-                        cmd.env(k, v);
-                    }
-                    _askpass = Some(guard);
-                }
-            }
-        }
+        let _askpass = crate::cli::exec::stage_askpass(&mut cmd, secret, hops)
+            .map_err(|e| format!("{e:#}"))?;
 
         let mut child = cmd.spawn().map_err(|e| format!("spawn ssh: {e}"))?;
 
@@ -1040,6 +1030,24 @@ mod tests {
         ];
         let res = runner.run(&argv, "true", None, &cancel);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn real_runner_refuses_to_run_when_the_secret_cannot_be_staged() {
+        // BatchMode=no is already on the command line for a host with a stored
+        // secret; running ssh without the secret staged would leave it waiting
+        // on a prompt instead of failing.
+        let runner = SshCommandRunner::new();
+        let cancel = AtomicBool::new(false);
+        let broken = crate::session::PendingSecret::Password("a\nb".into());
+        let res = runner.run(
+            &["ssh".to_string(), "dest-1".to_string()],
+            "true",
+            Some(&broken),
+            &cancel,
+        );
+        let err = res.unwrap_err();
+        assert!(err.contains("line break"), "{err}");
     }
 
     #[test]
