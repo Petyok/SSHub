@@ -148,6 +148,9 @@ pub struct Ssh2Transport {
     sftp: Option<ssh2::Sftp>,
     /// Set once a call timed out; every later call fails with [`SessionLost`].
     lost: bool,
+    /// The call limit in force as each connect phase started.
+    #[cfg(test)]
+    phase_timeouts: Vec<(&'static str, u32)>,
 }
 
 impl Ssh2Transport {
@@ -162,6 +165,8 @@ impl Ssh2Transport {
             session: None,
             sftp: None,
             lost: false,
+            #[cfg(test)]
+            phase_timeouts: Vec::new(),
         }
     }
 
@@ -400,11 +405,16 @@ impl SftpTransport for Ssh2Transport {
             let _ = session.method_pref(ssh2::MethodType::HostKey, &prefs);
         }
         session.set_tcp_stream(tcp);
+        #[cfg(test)]
+        self.phase_timeouts.push(("handshake", session.timeout()));
         session.handshake().context("SSH handshake failed")?;
 
         Self::verify_host_key(&session, &host, port)?;
 
         self.session = Some(session);
+        #[cfg(test)]
+        self.phase_timeouts
+            .push(("auth", self.session.as_ref().unwrap().timeout()));
         self.authenticate()?;
 
         let sftp = self
@@ -467,7 +477,7 @@ impl SftpTransport for Ssh2Transport {
         remote: &Path,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<()> {
-        self.with_sftp(|r| upload_with(r, local, remote, progress))
+        self.with_sftp(|r| upload_with(r, local, remote, &temp_sibling(remote), progress))
     }
 
     fn stat(&mut self, path: &Path) -> Result<(bool, u64)> {
@@ -607,11 +617,13 @@ fn save_via_temp(
     }
 }
 
-/// Upload `local` to `remote` through a sibling temp (see `SftpTransport::upload`).
+/// Upload `local` to `remote` through the sibling temp `tmp`, then rename it
+/// over the destination (see `SftpTransport::upload`).
 fn upload_with(
     r: &Remote,
     local: &Path,
     remote: &Path,
+    tmp: &Path,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<()> {
     let mut in_file = std::fs::File::open(local)
@@ -619,13 +631,11 @@ fn upload_with(
     let total = in_file.metadata().map(|m| m.len()).unwrap_or(0);
 
     let sftp = r.sftp;
-    // Upload to a remote sibling temp, then rename over the destination.
-    let tmp = temp_sibling(remote);
     // Created outside the cleanup scope below: if the name is somehow taken,
     // that file is not ours to remove.
     let mut remote_file = sftp
         .open_mode(
-            &tmp,
+            tmp,
             ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
             0o644,
             ssh2::OpenType::File,
@@ -657,7 +667,7 @@ fn upload_with(
     // Close the handle (flushing the last writes) before the rename.
     drop(remote_file);
     match stream {
-        Ok(()) => finalize_upload(r, &tmp, remote)
+        Ok(()) => finalize_upload(r, tmp, remote)
             .with_context(|| format!("failed to finalize remote {}", remote.display())),
         // After a timeout the session takes no more calls; say where the
         // partial upload is instead.
@@ -665,7 +675,7 @@ fn upload_with(
             Err(e).with_context(|| format!("the partial upload may remain at {}", tmp.display()))
         }
         Err(e) => {
-            if r.note(sftp.unlink(&tmp)).is_err() {
+            if r.note(sftp.unlink(tmp)).is_err() {
                 return Err(e).with_context(|| {
                     format!("the partial upload may remain at {}", tmp.display())
                 });
@@ -1115,6 +1125,78 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "payload");
         assert!(!tmp.exists());
+    }
+
+    /// A transport for `sshd`, keyed with its user key (no agent, no secret).
+    fn sshd_transport(sshd: &crate::test_support::TempdirSshd) -> Ssh2Transport {
+        let mut host = SshHost::new("dest-1");
+        host.hostname = Some("127.0.0.1".into());
+        host.port = Some(sshd.port);
+        host.user = Some(crate::test_support::current_user());
+        host.identity_file = Some(sshd.user_key.display().to_string());
+        Ssh2Transport::new(host, None, AgentInfo::default())
+    }
+
+    /// Connecting and signing in run under the long limit (agent sign-in waits
+    /// on the agent inside one call); transfers get the short one once SFTP is
+    /// open.
+    #[test]
+    fn connect_runs_under_the_long_limit_and_transfers_under_the_short() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap_or_else(|e| {
+                panic!(
+                    "{e:#}\n{}",
+                    std::fs::read_to_string(&sshd.log).unwrap_or_default()
+                )
+            });
+            assert_eq!(
+                t.phase_timeouts,
+                vec![
+                    ("handshake", CONNECT_TIMEOUT_MS),
+                    ("auth", CONNECT_TIMEOUT_MS)
+                ]
+            );
+            assert_eq!(t.session.as_ref().unwrap().timeout(), IO_TIMEOUT_MS);
+        });
+    }
+
+    /// Regression: the exclusive create of the remote temp sat inside the scope
+    /// that unlinks the temp on failure, so a clash deleted the file that
+    /// already had the name.
+    #[test]
+    fn an_upload_temp_clash_leaves_the_existing_remote_file() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let (local, remote, tmp) = (
+            files.path().join("src.txt"),
+            files.path().join("a.txt"),
+            files.path().join(".a.txt.part"),
+        );
+        std::fs::write(&local, "payload").unwrap();
+        std::fs::write(&tmp, "someone else's").unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            let clash = t.with_sftp(|r| upload_with(r, &local, &remote, &tmp, &mut |_, _| true));
+            assert!(clash.is_err());
+            assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "someone else's");
+            assert!(!remote.exists());
+
+            // Without a clash the same path lands the content and leaves no temp.
+            std::fs::remove_file(&tmp).unwrap();
+            t.with_sftp(|r| upload_with(r, &local, &remote, &tmp, &mut |_, _| true))
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&remote).unwrap(), "payload");
+            assert!(!tmp.exists());
+        });
     }
 
     /// Regression: every transfer to one destination used the same temp name,
