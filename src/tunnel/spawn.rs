@@ -215,6 +215,21 @@ pub fn read_tunnel_pid(path: &Path) -> Result<Option<u32>> {
 
 pub fn write_tunnel_pid(path: &Path, pid: u32) -> Result<()> {
     use std::io::Write;
+    // The start time rides on the second line so a recycled pid can be told
+    // from the process that was started (`tunnel_pid_alive`).
+    create_pid_file(path, |f| match process_start(pid) {
+        Some(start) => write!(f, "{pid}\n{start}"),
+        None => write!(f, "{pid}"),
+    })
+}
+
+/// Create `path` exclusively and fill it with `write`. A failed write removes
+/// the file again: it is ours (created just now), and a truncated one would
+/// make every later start, stop and delete fail on an unreadable pid.
+fn create_pid_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         secure_fs::restrict_dir(parent);
@@ -228,15 +243,7 @@ pub fn write_tunnel_pid(path: &Path, pid: u32) -> Result<()> {
     let mut f = options
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
-    // The start time rides on the second line so a recycled pid can be told
-    // from the process that was started (`tunnel_pid_alive`).
-    let written = match process_start(pid) {
-        Some(start) => write!(f, "{pid}\n{start}"),
-        None => write!(f, "{pid}"),
-    };
-    if let Err(e) = written {
-        // The file is ours (created just now): a truncated one would make
-        // every later start, stop and delete fail on an unreadable pid.
+    if let Err(e) = write(&mut f) {
         drop(f);
         let _ = fs::remove_file(path);
         return Err(e).with_context(|| format!("write {}", path.display()));
@@ -679,14 +686,11 @@ mod tests {
         fs::write(&path, format!("{pid}\nnot-the-start-time")).unwrap();
         assert_eq!(read_tunnel_pid(&path).unwrap(), Some(pid));
         assert!(!tunnel_pid_alive(&path, pid));
-        let free = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A remote forward has no local listener to probe: only the pid file
+        // decides. A "free" local port could be taken by a parallel test.
         assert!(
             matches!(
-                tunnel_runtime_state(&test_tunnel(9, TunnelType::Local, free), &dir),
+                tunnel_runtime_state(&test_tunnel(9, TunnelType::Remote, 18089), &dir),
                 TunnelRuntimeState::Stopped
             ),
             "a recycled pid must not read as a running tunnel"
@@ -772,6 +776,24 @@ mod tests {
             assert!(format!("{err:#}").contains(want), "{ty:?}: {err:#}");
         }
         drop(busy);
+    }
+
+    #[test]
+    fn a_pid_file_whose_write_fails_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tunnel_pid_path(&ensure_tunnel_pid_dir(tmp.path()).unwrap(), 3);
+        // A partial write, then the failure a full disk gives.
+        let err = create_pid_file(&path, |f| {
+            use std::io::Write;
+            f.write_all(b"12")?;
+            Err(std::io::Error::other("No space left on device"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("No space left"), "{err:#}");
+        assert!(!path.exists(), "the truncated pid file was left behind");
+        // So the next start can write it.
+        write_tunnel_pid(&path, std::process::id()).unwrap();
+        assert_eq!(read_tunnel_pid(&path).unwrap(), Some(std::process::id()));
     }
 
     #[cfg(target_os = "linux")]
