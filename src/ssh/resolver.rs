@@ -101,13 +101,23 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 /// Resolve SSH config path from `SSHUB_SSH_CONFIG` (or `SSH_LAUNCHER_SSH_CONFIG`) or `~/.ssh/config`.
 pub fn ssh_config_path() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SSHUB_SSH_CONFIG") {
-        return Ok(PathBuf::from(path));
-    }
-    if let Ok(path) = std::env::var("SSH_LAUNCHER_SSH_CONFIG") {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(expand_tilde("~/.ssh/config"))
+    Ok(ssh_config_env_override().unwrap_or_else(|| expand_tilde("~/.ssh/config")))
+}
+
+/// The config `SSHUB_SSH_CONFIG` (or `SSH_LAUNCHER_SSH_CONFIG`) names, if
+/// set and not blank.
+pub fn ssh_config_env_override() -> Option<PathBuf> {
+    config_override(|key| std::env::var_os(key))
+}
+
+/// Made absolute: the path is handed to processes that outlive this one or
+/// read it from elsewhere (a link to it, a detached tunnel).
+fn config_override(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["SSHUB_SSH_CONFIG", "SSH_LAUNCHER_SSH_CONFIG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|path| !path.to_string_lossy().trim().is_empty())
+        .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()))
 }
 
 /// Split a config line into its keyword and arguments the way OpenSSH does:
@@ -947,12 +957,23 @@ remotecommand tmux attach
     }
 
     #[test]
-    fn ssh_config_path_honors_env_override() {
+    fn ssh_config_override_is_taken_from_the_env_and_made_absolute() {
         let path = fixture("tests/fixtures/ssh_config");
-        std::env::set_var("SSH_LAUNCHER_SSH_CONFIG", &path);
-        let got = ssh_config_path().unwrap();
-        // Process-wide: left set, it redirects every later test's default config.
-        std::env::remove_var("SSH_LAUNCHER_SSH_CONFIG");
-        assert_eq!(got, path);
+        // A fake environment: the real one is shared by every test thread.
+        let env = |vars: Vec<(&'static str, std::ffi::OsString)>| {
+            move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            config_override(env(vec![
+                ("SSHUB_SSH_CONFIG", " ".into()),
+                ("SSH_LAUNCHER_SSH_CONFIG", path.clone().into()),
+            ])),
+            Some(path)
+        );
+        assert_eq!(
+            config_override(env(vec![("SSHUB_SSH_CONFIG", "rel d/ssh_config".into())])),
+            Some(std::env::current_dir().unwrap().join("rel d/ssh_config"))
+        );
+        assert_eq!(config_override(env(Vec::new())), None);
     }
 }

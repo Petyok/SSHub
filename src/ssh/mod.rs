@@ -27,6 +27,6 @@ pub use keyfile::{
     read_public_key, write_key_material,
 };
 pub use resolver::{
-    expand_tilde, parse_host_aliases, parse_ssh_g_output, ssh_config_path, HostResolver,
-    SshConfigResolver,
+    expand_tilde, parse_host_aliases, parse_ssh_g_output, ssh_config_env_override, ssh_config_path,
+    HostResolver, SshConfigResolver,
 };

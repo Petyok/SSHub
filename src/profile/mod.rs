@@ -555,15 +555,8 @@ fn resolve_startup_at(
 /// Resolve the SSH config source for a profile: env override, then the
 /// profile's own `config.toml` (`[ssh] config_path`), then `~/.ssh/config`.
 pub fn ssh_config_path_for_profile(roots: &RootDirs, record: &ProfileRecord) -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SSHUB_SSH_CONFIG") {
-        if !path.trim().is_empty() {
-            return Ok(PathBuf::from(path));
-        }
-    }
-    if let Ok(path) = std::env::var("SSH_LAUNCHER_SSH_CONFIG") {
-        if !path.trim().is_empty() {
-            return Ok(PathBuf::from(path));
-        }
+    if let Some(path) = crate::ssh::ssh_config_env_override() {
+        return Ok(path);
     }
     let config_file = ProfilePaths::profile_dir(&roots.data_root, &record.name).join("config.toml");
     if let Ok(content) = std::fs::read_to_string(&config_file) {
