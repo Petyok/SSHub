@@ -6,7 +6,8 @@
 //! when an event `send` fails or the command channel closes). All I/O lives
 //! here so the synchronous UI event loop never blocks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -114,7 +115,16 @@ fn worker_loop(
     cmd_rx: &Receiver<SftpCommand>,
     evt_tx: &Sender<SftpEvent>,
 ) {
-    while let Ok(cmd) = cmd_rx.recv() {
+    // Commands that arrived during a run, served after it in arrival order.
+    let mut deferred: VecDeque<SftpCommand> = VecDeque::new();
+    loop {
+        let cmd = match deferred.pop_front() {
+            Some(cmd) => cmd,
+            None => match cmd_rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => return,
+            },
+        };
         match cmd {
             SftpCommand::ListDir(side, path) => {
                 if side != Side::Remote {
@@ -135,7 +145,7 @@ fn worker_loop(
                 }
             }
             SftpCommand::RunQueue(queue) => {
-                if run_queue(transport, cmd_rx, evt_tx, queue).is_err() {
+                if run_queue(transport, cmd_rx, evt_tx, queue, &mut deferred).is_err() {
                     return;
                 }
             }
@@ -191,11 +201,13 @@ fn worker_loop(
 struct Stop<'a> {
     rx: &'a Receiver<SftpCommand>,
     seen: Cell<bool>,
+    /// Where the other commands drained on the way go, to be served later.
+    deferred: RefCell<&'a mut VecDeque<SftpCommand>>,
 }
 
 impl Stop<'_> {
     fn check(&self) -> bool {
-        if !self.seen.get() && drain_cancel(self.rx) {
+        if !self.seen.get() && drain_cancel(self.rx, &mut self.deferred.borrow_mut()) {
             self.seen.set(true);
         }
         self.seen.get()
@@ -211,12 +223,14 @@ fn run_queue(
     cmd_rx: &Receiver<SftpCommand>,
     evt_tx: &Sender<SftpEvent>,
     queue: Vec<QueuedTransfer>,
+    deferred: &mut VecDeque<SftpCommand>,
 ) -> Result<(), ()> {
     use super::model::Direction;
 
     let stop = Stop {
         rx: cmd_rx,
         seen: Cell::new(false),
+        deferred: RefCell::new(deferred),
     };
     let total = queue.len();
     for (index, item) in queue.into_iter().enumerate() {
@@ -462,13 +476,14 @@ fn plan_upload(
 }
 
 /// Non-blocking check for a pending `Cancel` command. Returns true if one was
-/// seen. Non-cancel commands drained here are dropped (a run is in flight).
-fn drain_cancel(cmd_rx: &Receiver<SftpCommand>) -> bool {
+/// seen. Other commands drained here are kept in `deferred` for after the run:
+/// dropping them would lose a listing, a refresh or the next relay leg.
+fn drain_cancel(cmd_rx: &Receiver<SftpCommand>, deferred: &mut VecDeque<SftpCommand>) -> bool {
     let mut cancelled = false;
     loop {
         match cmd_rx.try_recv() {
             Ok(SftpCommand::Cancel) => cancelled = true,
-            Ok(_) => {} // ignore other commands mid-run
+            Ok(cmd) => deferred.push_back(cmd),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
     }
@@ -992,6 +1007,7 @@ mod tests {
             &cmd_rx,
             &evt_tx,
             vec![dl("/srv/a.txt", "/home/a.txt")],
+            &mut VecDeque::new(),
         );
         assert!(res.is_err());
         assert_eq!(t.aborted_at, Some(0), "the stream was not aborted");
@@ -1014,6 +1030,7 @@ mod tests {
                 dl("/srv/a.txt", "/home/a.txt"),
                 dl("/srv/b.txt", "/home/b.txt"),
             ],
+            &mut VecDeque::new(),
         );
         drop(evt_tx);
         assert!(res.is_ok());
@@ -1037,10 +1054,51 @@ mod tests {
             .send(SftpCommand::ListDir(Side::Remote, PathBuf::from("/x")))
             .unwrap();
         cmd_tx.send(SftpCommand::Cancel).unwrap();
-        // Both a stray command and a Cancel are drained; Cancel is detected.
-        assert!(drain_cancel(&cmd_rx));
+        // Both a stray command and a Cancel are drained; Cancel is detected and
+        // the other command is kept for later.
+        let mut deferred = VecDeque::new();
+        assert!(drain_cancel(&cmd_rx, &mut deferred));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(SftpCommand::ListDir(Side::Remote, p)) if p == Path::new("/x")
+        ));
         // Channel now empty → no cancel seen.
-        assert!(!drain_cancel(&cmd_rx));
+        assert!(!drain_cancel(&cmd_rx, &mut deferred));
+        assert!(deferred.is_empty());
+    }
+
+    /// Regression: commands that arrived while a file streamed were drained
+    /// with the Cancel check and thrown away, so a listing asked for during a
+    /// transfer (or the next relay leg after an abort) never happened.
+    #[test]
+    fn commands_sent_mid_transfer_run_after_it() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
+        let mut t =
+            MockTransport::new(4 * PROGRESS_STEP).with_listing("/srv", vec![entry("a.txt", false)]);
+        t.mid_file = Some((
+            cmd_tx.clone(),
+            SftpCommand::ListDir(Side::Remote, PathBuf::from("/srv")),
+        ));
+        cmd_tx
+            .send(SftpCommand::RunQueue(vec![dl("/srv/a.txt", "/home/a.txt")]))
+            .unwrap();
+        drop(cmd_tx);
+        worker_loop(&mut t, &cmd_rx, &evt_tx);
+        drop(evt_tx);
+        let events: Vec<_> = evt_rx.into_iter().collect();
+        let done = events
+            .iter()
+            .position(|e| matches!(e, SftpEvent::QueueDone))
+            .expect("run finished");
+        let listed = events
+            .iter()
+            .position(|e| matches!(e, SftpEvent::DirListing(..)))
+            .expect("the listing was dropped");
+        assert!(done < listed, "served after the run");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SftpEvent::TransferDone(0))));
     }
 
     #[test]
@@ -1057,6 +1115,7 @@ mod tests {
             &cmd_rx,
             &evt_tx,
             vec![dl("/srv/a.txt", "/home/a.txt")],
+            &mut VecDeque::new(),
         );
         drop(evt_tx);
         assert!(res.is_ok());
