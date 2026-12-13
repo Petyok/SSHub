@@ -126,8 +126,17 @@ impl ProfileState {
 /// whole) would delete or drop that instance's profiles. Held until the
 /// returned file is dropped.
 fn lock_and_reload_state(roots: &RootDirs, state: &mut ProfileState) -> Result<std::fs::File> {
-    std::fs::create_dir_all(&roots.data_root)?;
-    let lock_path = ProfileState::state_path(&roots.data_root).with_extension("toml.lock");
+    let file = open_state_lock(&roots.data_root)?;
+    file.lock().context("lock profile state")?;
+    if let Some(fresh) = ProfileState::load(&roots.data_root)? {
+        *state = fresh;
+    }
+    Ok(file)
+}
+
+fn open_state_lock(data_root: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_root)?;
+    let lock_path = ProfileState::state_path(data_root).with_extension("toml.lock");
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -135,15 +144,9 @@ fn lock_and_reload_state(roots: &RootDirs, state: &mut ProfileState) -> Result<s
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options
+    options
         .open(&lock_path)
-        .with_context(|| format!("open {}", lock_path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock {}", lock_path.display()))?;
-    if let Some(fresh) = ProfileState::load(&roots.data_root)? {
-        *state = fresh;
-    }
-    Ok(file)
+        .with_context(|| format!("open {}", lock_path.display()))
 }
 
 fn write_exclusive_private(path: &Path, content: &[u8]) -> Result<()> {
@@ -951,15 +954,20 @@ pub(crate) fn db_credential_keys(db_path: &Path) -> Result<Vec<String>> {
 }
 
 /// Record `id` as the last-used profile, under the state lock so a profile
-/// change another instance just saved is not overwritten.
+/// change another instance just saved is not overwritten. Skipped while
+/// another instance holds the lock.
 pub fn set_last_used(data_root: &Path, id: &str) -> Result<()> {
-    let roots = RootDirs {
-        data_root: data_root.to_path_buf(),
-        config_root: data_root.to_path_buf(),
-        compat: false,
+    let lock = open_state_lock(data_root)?;
+    // Best-effort, on the UI thread: another instance deleting a profile holds
+    // the lock across keyring calls that can block, so skip rather than wait.
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).context("lock profile state"),
+    }
+    let Some(mut state) = ProfileState::load(data_root)? else {
+        return Ok(());
     };
-    let mut state = ProfileState::default();
-    let _lock = lock_and_reload_state(&roots, &mut state)?;
     if state.by_id(id).is_none() {
         return Ok(());
     }
@@ -1007,24 +1015,16 @@ mod tests {
         assert_eq!(ProfileState::load(dir.path()).unwrap(), Some(state));
     }
 
-    /// Recording the last-used profile waits for another instance's profile
-    /// change and applies to what it saved, instead of saving an older state
-    /// over it.
+    /// Recording the last-used profile is skipped while another instance holds
+    /// the state lock (a profile delete can hold it for long), and otherwise
+    /// applies to what that instance saved instead of saving an older state.
     #[test]
-    fn last_used_waits_for_a_profile_change_in_progress() {
+    fn last_used_neither_waits_for_nor_overwrites_a_profile_change() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = ProfileState::default();
         let work = create_profile(&roots(dir.path()), &mut state, "work").unwrap();
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(ProfileState::state_path(dir.path()).with_extension("toml.lock"))
-            .unwrap();
+        let lock = open_state_lock(dir.path()).unwrap();
         lock.lock().unwrap();
-        let (data_root, id) = (dir.path().to_path_buf(), work.id.clone());
-        let setter = std::thread::spawn(move || set_last_used(&data_root, &id));
-        std::thread::sleep(std::time::Duration::from_millis(200));
         // The other instance adds a profile and saves under the lock.
         state.profiles.push(ProfileRecord {
             id: "other-id".into(),
@@ -1032,9 +1032,18 @@ mod tests {
         });
         state.last_used = None;
         state.save(dir.path()).unwrap();
+        let (data_root, id) = (dir.path().to_path_buf(), work.id.clone());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(set_last_used(&data_root, &id)));
+        let skipped = finished.recv_timeout(std::time::Duration::from_secs(5));
         drop(lock);
-        setter.join().unwrap().unwrap();
+        skipped.expect("set_last_used waited for the lock").unwrap();
+        assert_eq!(
+            ProfileState::load(dir.path()).unwrap().unwrap().last_used,
+            None
+        );
 
+        set_last_used(dir.path(), &work.id).unwrap();
         let saved = ProfileState::load(dir.path()).unwrap().unwrap();
         assert!(saved.by_name("personal").is_some());
         assert_eq!(saved.last_used.as_deref(), Some(work.id.as_str()));
