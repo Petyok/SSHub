@@ -297,6 +297,8 @@ fn replace_binary(tag: &str) -> Result<String> {
         .prefix(UPDATE_DIR_PREFIX)
         .tempdir_in(dir)
         .with_context(|| format!("cannot write to {}", dir.display()))?;
+    std::fs::write(tmp.path().join(UPDATE_MARKER), "")
+        .with_context(|| format!("cannot write to {}", dir.display()))?;
     let archive = tmp.path().join("sshub.tar.gz");
     run(Command::new("curl")
         .args([
@@ -335,10 +337,17 @@ fn replace_binary(tag: &str) -> Result<String> {
 }
 
 const UPDATE_DIR_PREFIX: &str = ".sshub-update-";
+/// Written into every update directory as it is made: the sweep's proof that a
+/// directory with the prefix is ours, not the user's `.sshub-update-backup`.
+const UPDATE_MARKER: &str = ".sshub-updater";
+/// Everything an update directory ever holds.
+const UPDATE_FILES: [&str; 3] = [UPDATE_MARKER, "sshub.tar.gz", "sshub"];
 
 /// Remove update directories an earlier run left in `dir`. A live one is never
 /// older than the 300 s download limit (its mtime moves when the first byte of
 /// the archive arrives and again when it is unpacked), so ten minutes means dead.
+/// Only a directory holding the marker and nothing but [`UPDATE_FILES`] is
+/// removed, file by file, never recursively.
 fn sweep_stale_update_dirs(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -354,8 +363,25 @@ fn sweep_stale_update_dirs(dir: &std::path::Path) {
                     && m.modified()
                         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 600))
             });
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(names) = std::fs::read_dir(&path).and_then(|d| {
+            d.map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        }) else {
+            continue;
+        };
+        let ours = names.iter().any(|n| n == UPDATE_MARKER)
+            && names.iter().all(|n| UPDATE_FILES.iter().any(|f| n == *f));
+        if ours {
+            // A directory named like one of these files makes `remove_dir`
+            // fail below, which leaves the rest alone.
+            for name in &names {
+                let _ = std::fs::remove_file(path.join(name));
+            }
+            let _ = std::fs::remove_dir(&path);
         }
     }
 }
@@ -567,8 +593,19 @@ mod tests {
         };
         let dead = bin.path().join(".sshub-update-dead");
         std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join(UPDATE_MARKER), "").unwrap();
         std::fs::write(dead.join("sshub.tar.gz"), "x").unwrap();
         age(&dead);
+        // The user's own, named like ours: no marker, or more than we write.
+        let backup = bin.path().join(".sshub-update-backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("sshub"), "x").unwrap();
+        age(&backup);
+        let crowded = bin.path().join(".sshub-update-crowded");
+        std::fs::create_dir(&crowded).unwrap();
+        std::fs::write(crowded.join(UPDATE_MARKER), "").unwrap();
+        std::fs::write(crowded.join("notes.txt"), "x").unwrap();
+        age(&crowded);
         let live = bin.path().join(".sshub-update-live");
         std::fs::create_dir(&live).unwrap();
         let other = bin.path().join("tools");
@@ -585,6 +622,14 @@ mod tests {
         assert!(!dead.exists(), "an hour-old update dir is dead");
         assert!(live.exists(), "a fresh one may be another sshub's download");
         assert!(other.exists() && file.exists());
+        assert!(
+            backup.join("sshub").exists(),
+            "no marker: not ours to delete"
+        );
+        assert!(
+            crowded.join("notes.txt").exists(),
+            "a file we never write: not ours to delete"
+        );
         assert!(link.symlink_metadata().is_ok(), "a symlink is not followed");
     }
 
