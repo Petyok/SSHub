@@ -78,9 +78,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      # The in-app updater (src/update.rs) refuses a tarball whose digest is
+      # not listed here, before unpacking or running it.
+      - name: Checksums
+        run: sha256sum sshub-*.tar.gz > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          files: sshub-*.tar.gz
+          files: |
+            sshub-*.tar.gz
+            SHA256SUMS
           body_path: CHANGELOG.md
           generate_release_notes: false
 

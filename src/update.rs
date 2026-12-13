@@ -299,20 +299,22 @@ fn replace_binary(tag: &str) -> Result<String> {
         .with_context(|| format!("cannot write to {}", dir.display()))?;
     std::fs::write(tmp.path().join(UPDATE_MARKER), "")
         .with_context(|| format!("cannot write to {}", dir.display()))?;
+    let name = format!("sshub-{tag}-{target}.tar.gz");
+    let download = |file: &str| {
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--proto-redir", "=https", "--max-time", "300"])
+            .arg(format!(
+                "https://github.com/{REPO}/releases/download/{tag}/{file}"
+            ));
+        curl
+    };
+    let sums = run(&mut download("SHA256SUMS"))
+        .with_context(|| format!("{tag} publishes no checksums to verify the download against"))?;
     let archive = tmp.path().join("sshub.tar.gz");
-    run(Command::new("curl")
-        .args([
-            "-fsSL",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            "300",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg(format!(
-            "https://github.com/{REPO}/releases/download/{tag}/sshub-{tag}-{target}.tar.gz"
-        )))?;
+    run(download(&name).arg("-o").arg(&archive))?;
+    // Before anything is unpacked or run: the version check below only asks
+    // the downloaded binary itself.
+    verify_digest(&archive, &sums, &name)?;
     // Run as root, tar would otherwise give the file the release runner's uid.
     run(Command::new("tar")
         .args(["--no-same-owner", "-xzf"])
@@ -334,6 +336,32 @@ fn replace_binary(tag: &str) -> Result<String> {
     std::fs::set_permissions(&new, std::fs::metadata(&exe)?.permissions())?;
     std::fs::rename(&new, &exe).with_context(|| format!("cannot replace {}", exe.display()))?;
     Ok(reported)
+}
+
+/// Check `file` against the line for `name` in a `sha256sum`-format listing
+/// (the release's `SHA256SUMS`).
+fn verify_digest(file: &std::path::Path, sums: &str, name: &str) -> Result<()> {
+    let listed = sums
+        .lines()
+        .find_map(|line| {
+            let (digest, listed_name) = line.trim().split_once(char::is_whitespace)?;
+            // `*name` is sha256sum's binary-mode spelling of the same file.
+            (listed_name.trim_start().trim_start_matches('*') == name).then_some(digest)
+        })
+        .ok_or_else(|| anyhow!("the release checksums do not list {name}"))?;
+    let mut hasher = if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("shasum");
+        cmd.args(["-a", "256"]);
+        cmd
+    } else {
+        Command::new("sha256sum")
+    };
+    let out = run(hasher.arg(file))?;
+    let actual = out.split_whitespace().next().unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(listed) {
+        bail!("the download of {name} does not match the release checksum");
+    }
+    Ok(())
 }
 
 const UPDATE_DIR_PREFIX: &str = ".sshub-update-";
@@ -577,6 +605,27 @@ mod tests {
             "TypeError [ERR_INVALID_ARG_TYPE]: The \"path\" argument must be of type string"
         );
         assert_eq!(failure_line(""), "no output");
+    }
+
+    #[test]
+    fn a_download_must_match_its_listed_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sshub.tar.gz");
+        std::fs::write(&file, "hello").unwrap();
+        // `printf hello | sha256sum`
+        let hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let name = "sshub-v1.2.3-x86_64-unknown-linux-gnu.tar.gz";
+        let other = "sshub-v1.2.3-aarch64-apple-darwin.tar.gz";
+
+        let sums = format!("{}  {other}\n{hello}  {name}\n", "0".repeat(64));
+        verify_digest(&file, &sums, name).unwrap();
+        verify_digest(&file, &format!("{hello} *{name}\n"), name).unwrap();
+
+        // Another file's digest, a wrong one, or none at all: refused.
+        let wrong = format!("{hello}  {other}\n{}  {name}\n", "0".repeat(64));
+        assert!(verify_digest(&file, &wrong, name).is_err());
+        assert!(verify_digest(&file, &format!("{hello}  {other}\n"), name).is_err());
+        assert!(verify_digest(&file, "", name).is_err());
     }
 
     #[test]
