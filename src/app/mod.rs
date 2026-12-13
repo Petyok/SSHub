@@ -956,8 +956,10 @@ impl App {
         ));
         let keyring_available = crate::credentials::check_keyring_available();
         let prefix = paths.credential_prefix();
+        let mut migration_error = None;
         let password_store: Box<dyn crate::credentials::PasswordStore> = if keyring_available {
-            let _ = crate::credentials::migrate_fallback_to_keyring(&paths.credentials_file());
+            migration_error =
+                crate::credentials::migrate_fallback_to_keyring(&paths.credentials_file()).err();
             Box::new(crate::credentials::NamespacedPasswordStore::new(
                 Box::new(crate::credentials::OsKeyring),
                 prefix,
@@ -985,6 +987,9 @@ impl App {
         if !keyring_available {
             app.host_notice =
                 Some("OS keyring unavailable. Using credentials.json fallback.".into());
+        }
+        if let Some(e) = migration_error {
+            app.host_notice = Some(format!("{e:#}"));
         }
 
         // Themes load before the hosts so a start-up theme hint is already in

@@ -202,26 +202,35 @@ fn store_available(store: &dyn PasswordStore) -> bool {
 }
 
 pub fn migrate_fallback_to_keyring(path: &std::path::Path) -> Result<()> {
+    migrate_fallback_into(path, &OsKeyring)
+}
+
+/// Move every entry of the fallback file at `path` into `target`. Runs under
+/// the file's writer lock, so a concurrent fallback write is neither lost to
+/// the final removal nor raced. Entries that failed stay in the file alone:
+/// keeping the migrated ones would replay their old values over later
+/// changes on the next start.
+fn migrate_fallback_into(path: &std::path::Path, target: &dyn PasswordStore) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-
-    let content = fs::read_to_string(path)?;
-    let map: HashMap<String, String> = serde_json::from_str(&content)?;
-
-    let keyring_store = OsKeyring;
-    let mut failed = false;
-    for (key, password) in &map {
-        if let Err(e) = keyring_store.set(key, password) {
-            eprintln!("Failed to migrate key {key} to keyring: {e}");
-            failed = true;
-        }
+    let file = FilePasswordStore::new(path.to_path_buf());
+    let _lock = file.lock()?;
+    let mut map = file.read_map()?;
+    let total = map.len();
+    map.retain(|key, password| target.set(key, password).is_err());
+    if map.is_empty() {
+        fs::remove_file(path)?;
+        return Ok(());
     }
-
-    if !failed {
-        let _ = fs::remove_file(path);
+    if map.len() < total {
+        file.write_map(&map)?;
     }
-    Ok(())
+    anyhow::bail!(
+        "{} of {total} stored secrets could not move to the OS keyring; they stay in {}",
+        map.len(),
+        path.display()
+    )
 }
 
 pub struct OsKeyring;
@@ -463,6 +472,71 @@ mod tests {
             self.map.lock().unwrap().remove(key);
             Ok(())
         }
+    }
+
+    /// Refuses one key, like a keyring that rejects a single write.
+    #[derive(Default)]
+    struct RejectingStore {
+        inner: WorkingStore,
+        reject: &'static str,
+    }
+
+    impl PasswordStore for RejectingStore {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, password: &str) -> Result<()> {
+            anyhow::ensure!(key != self.reject, "rejected");
+            self.inner.set(key, password)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn partial_migration_keeps_only_the_failed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let fallback = FilePasswordStore::new(path.clone());
+        fallback.set("host:1", "old").unwrap();
+        fallback.set("host:2", "stuck").unwrap();
+        let keyring = RejectingStore {
+            reject: "host:2",
+            ..Default::default()
+        };
+
+        assert!(migrate_fallback_into(&path, &keyring).is_err());
+        keyring.set("host:1", "changed").unwrap();
+        assert!(migrate_fallback_into(&path, &keyring).is_err());
+
+        assert_eq!(keyring.get("host:1").unwrap().as_deref(), Some("changed"));
+        assert_eq!(fallback.get("host:1").unwrap(), None);
+        assert_eq!(fallback.get("host:2").unwrap().as_deref(), Some("stuck"));
+    }
+
+    #[test]
+    fn migration_waits_for_a_fallback_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let writer = FilePasswordStore::new(path.clone());
+        writer.set("host:1", "early").unwrap();
+        let keyring = std::sync::Arc::new(WorkingStore::default());
+
+        let lock = writer.lock().unwrap();
+        let migration = {
+            let (path, keyring) = (path.clone(), keyring.clone());
+            std::thread::spawn(move || migrate_fallback_into(&path, keyring.as_ref()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut map = writer.read_map().unwrap();
+        map.insert("host:2".into(), "late".into());
+        writer.write_map(&map).unwrap();
+        drop(lock);
+        migration.join().unwrap().unwrap();
+
+        assert_eq!(keyring.get("host:2").unwrap().as_deref(), Some("late"));
+        assert!(!path.exists());
     }
 
     #[test]
