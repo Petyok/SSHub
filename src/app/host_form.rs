@@ -221,27 +221,24 @@ impl App {
                 return Ok(());
             };
             let saved_name = form.name.clone();
-            if host_pw_changed {
-                if let Err(e) = self.put_secret(&crate::credentials::host_key(id), &form.password) {
-                    self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
-                }
+            let update = HostUpdate {
+                label: Some(label),
+                group_id: Some(group_id),
+                identity_id: Some(identity_id),
+                tags: Some(tags),
+                has_password: Some(new_has_password),
+                secret_lookup: Some(secret_lookup),
+                username: Some(username.clone()),
+                session_logging: Some(form.session_logging),
+                ping: Some(form.ping),
+                transport: Some(form.transport),
+                ..Default::default()
+            };
+            if let Err(e) = self.update_host_with_secret(id, &update, host_pw_changed, &form) {
+                self.host_notice = Some(format!("Not saved: {e:#}"));
+                self.host_form = Some(form);
+                return Ok(());
             }
-            self.store.update_host(
-                id,
-                &HostUpdate {
-                    label: Some(label),
-                    group_id: Some(group_id),
-                    identity_id: Some(identity_id),
-                    tags: Some(tags),
-                    has_password: Some(new_has_password),
-                    secret_lookup: Some(secret_lookup),
-                    username: Some(username.clone()),
-                    session_logging: Some(form.session_logging),
-                    ping: Some(form.ping),
-                    transport: Some(form.transport),
-                    ..Default::default()
-                },
-            )?;
             self.store.set_host_groups(id, &group_ids)?;
             self.mode = AppMode::Normal;
             self.reload_hosts()?;
@@ -323,34 +320,31 @@ impl App {
         let name = unique_name.as_str();
         let saved_name = name.to_string();
         if let Some(id) = form.id {
-            if host_pw_changed {
-                if let Err(e) = self.put_secret(&crate::credentials::host_key(id), &form.password) {
-                    self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
-                }
+            let update = HostUpdate {
+                name: Some(name.to_string()),
+                label: Some(label),
+                address: Some(address.to_string()),
+                port: Some(port),
+                group_id: Some(group_id),
+                identity_id: Some(identity_id),
+                os_icon: Some(os_icon),
+                tags: Some(tags),
+                proxy_jump: Some(proxy_jump),
+                forward_agent: Some(form.forward_agent),
+                remote_command: Some(remote_command),
+                has_password: Some(new_has_password),
+                secret_lookup: Some(secret_lookup),
+                username: Some(username),
+                session_logging: Some(form.session_logging),
+                ping: Some(form.ping),
+                transport: Some(form.transport),
+                ..Default::default()
+            };
+            if let Err(e) = self.update_host_with_secret(id, &update, host_pw_changed, &form) {
+                self.host_notice = Some(format!("Not saved: {e:#}"));
+                self.host_form = Some(form);
+                return Ok(());
             }
-            self.store.update_host(
-                id,
-                &HostUpdate {
-                    name: Some(name.to_string()),
-                    label: Some(label),
-                    address: Some(address.to_string()),
-                    port: Some(port),
-                    group_id: Some(group_id),
-                    identity_id: Some(identity_id),
-                    os_icon: Some(os_icon),
-                    tags: Some(tags),
-                    proxy_jump: Some(proxy_jump),
-                    forward_agent: Some(form.forward_agent),
-                    remote_command: Some(remote_command),
-                    has_password: Some(new_has_password),
-                    secret_lookup: Some(secret_lookup),
-                    username: Some(username),
-                    session_logging: Some(form.session_logging),
-                    ping: Some(form.ping),
-                    transport: Some(form.transport),
-                    ..Default::default()
-                },
-            )?;
             self.store.set_host_groups(id, &group_ids)?;
         } else {
             let created = self.store.create_host(&NewHost {
@@ -379,6 +373,16 @@ impl App {
                 if let Err(e) =
                     self.put_secret(&crate::credentials::host_key(created.id), &form.password)
                 {
+                    // The row must not claim a password the store does not hold.
+                    if new_has_password {
+                        self.store.update_host(
+                            created.id,
+                            &HostUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                     self.host_notice = Some(format!("Saved, but storing the password failed: {e}"));
                 }
             }
@@ -388,6 +392,28 @@ impl App {
         self.reload_hosts()?;
         self.restore_selection_by_name(&saved_name);
         Ok(())
+    }
+
+    /// Update host `id`; with `secret_changed`, store the form's password (empty
+    /// removes it) first and put the previous one back if the row update fails,
+    /// so a rejected save never leaves the host with another secret.
+    fn update_host_with_secret(
+        &self,
+        id: i64,
+        update: &HostUpdate,
+        secret_changed: bool,
+        form: &HostFormEdit,
+    ) -> Result<()> {
+        let commit = || self.store.update_host(id, update).map(|_| ());
+        if !secret_changed {
+            return commit();
+        }
+        crate::credentials::change_secret_then(
+            self.password_store.as_ref(),
+            &crate::credentials::host_key(id),
+            Some(form.password.as_str()).filter(|p| !p.is_empty()),
+            commit,
+        )
     }
 
     pub(crate) fn handle_key_host_form(&mut self, key: KeyEvent) -> Result<()> {

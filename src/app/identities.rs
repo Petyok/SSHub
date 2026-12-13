@@ -481,6 +481,16 @@ impl App {
                     &crate::credentials::identity_key(created.id),
                     &form.password,
                 ) {
+                    // The row must not claim a passphrase the store does not hold.
+                    if new_has_password {
+                        self.store.update_identity(
+                            created.id,
+                            &IdentityUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                     self.identity_notice =
                         Some(format!("Saved, but storing the passphrase failed: {e}"));
                 }
