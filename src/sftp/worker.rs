@@ -145,6 +145,19 @@ fn worker_loop(
                 }
             }
             SftpCommand::RunQueue(queue) => {
+                // A Cancel deferred behind this run (before the next one) was
+                // sent to stop it: it never starts.
+                let cancel = deferred
+                    .iter()
+                    .take_while(|c| !matches!(c, SftpCommand::RunQueue(_)))
+                    .position(|c| matches!(c, SftpCommand::Cancel));
+                if let Some(i) = cancel {
+                    deferred.remove(i);
+                    if evt_tx.send(SftpEvent::QueueDone).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 if run_queue(transport, cmd_rx, evt_tx, queue, &mut deferred).is_err() {
                     return;
                 }
@@ -478,11 +491,19 @@ fn plan_upload(
 /// Non-blocking check for a pending `Cancel` command. Returns true if one was
 /// seen. Other commands drained here are kept in `deferred` for after the run:
 /// dropping them would lose a listing, a refresh or the next relay leg.
+/// A Cancel that arrives after a deferred `RunQueue` is meant for that run,
+/// so it is deferred with it.
 fn drain_cancel(cmd_rx: &Receiver<SftpCommand>, deferred: &mut VecDeque<SftpCommand>) -> bool {
     let mut cancelled = false;
     loop {
         match cmd_rx.try_recv() {
-            Ok(SftpCommand::Cancel) => cancelled = true,
+            Ok(SftpCommand::Cancel)
+                if !deferred
+                    .iter()
+                    .any(|c| matches!(c, SftpCommand::RunQueue(_))) =>
+            {
+                cancelled = true
+            }
             Ok(cmd) => deferred.push_back(cmd),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
@@ -1099,6 +1120,37 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, SftpEvent::TransferDone(0))));
+    }
+
+    /// Regression: with `[Cancel, RunQueue(next), Cancel]` pending mid-run,
+    /// both Cancels were folded into the current run, so the next run went
+    /// ahead in full although the app had aborted it too.
+    #[test]
+    fn a_cancel_after_a_deferred_run_stops_that_run() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SftpCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<SftpEvent>();
+        let mut t = MockTransport::new(PROGRESS_STEP);
+        let calls = t.calls_handle();
+        for cmd in [
+            SftpCommand::RunQueue(vec![dl("/srv/a.txt", "/home/a.txt")]),
+            SftpCommand::Cancel,
+            SftpCommand::RunQueue(vec![dl("/srv/b.txt", "/home/b.txt")]),
+            SftpCommand::Cancel,
+        ] {
+            cmd_tx.send(cmd).unwrap();
+        }
+        drop(cmd_tx);
+        worker_loop(&mut t, &cmd_rx, &evt_tx);
+        drop(evt_tx);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a cancelled run transferred"
+        );
+        let done = evt_rx
+            .into_iter()
+            .filter(|e| matches!(e, SftpEvent::QueueDone))
+            .count();
+        assert_eq!(done, 2, "each run still answers with QueueDone");
     }
 
     #[test]
