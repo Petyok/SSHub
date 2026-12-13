@@ -415,13 +415,18 @@ impl PtyRuntime {
     /// Move queued events into `events` until about `budget` bytes have been
     /// taken (the last event may overshoot by one read) or the queue is empty.
     pub fn take_up_to(&self, mut budget: usize, events: &mut Vec<PtyEvent>) {
+        let mut taken = 0;
         while budget > 0 {
-            let Some(event) = self.try_recv() else {
+            let Ok(event) = self.rx.try_recv() else {
                 break;
             };
-            budget = budget.saturating_sub(event.queue_cost());
+            let cost = event.queue_cost();
+            taken += cost;
+            budget = budget.saturating_sub(cost);
             events.push(event);
         }
+        // One lock and one wake per frame, not per event.
+        self.backlog.taken(taken);
     }
 
     #[cfg(test)]
