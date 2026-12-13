@@ -267,6 +267,19 @@ mod tests {
             crate::test_support::tool_missing("ssh");
             return;
         }
+        // The links go to the process-wide runtime dir: the child gets one of
+        // its own, which no other test can move and which goes with the test.
+        let runtime = tempfile::tempdir().unwrap();
+        if !crate::ssh::test_in_child(
+            "ssh::config_wrapper::tests::an_awkward_config_path_reads_like_the_config_itself_via_real_ssh",
+            &[("XDG_RUNTIME_DIR", Some(runtime.path().as_os_str()))],
+        ) {
+            let ours = runtime
+                .path()
+                .join(format!("sshub-{}", unsafe { libc::getuid() }));
+            assert!(std::fs::read_dir(&ours).unwrap().count() > 0, "{ours:?}");
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let write = |dir: &str, mode: u32| {
             let dir = root.path().join(dir);
