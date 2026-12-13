@@ -194,7 +194,9 @@ fn identity_list_exits_zero() {
 }
 
 /// `identity add --password-stdin` whose passphrase the store refuses fails and
-/// leaves the new identity unflagged.
+/// leaves the new identity unflagged. Linux only: a dead session bus is what
+/// keeps the OS keyring out, elsewhere the binary would write to it.
+#[cfg(target_os = "linux")]
 #[test]
 fn identity_add_with_an_unstored_passphrase_is_not_flagged() {
     let d = dir();
