@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crate::osinfo::parse_os;
+use crate::session::askpass::AskpassSecret;
 use crate::session::PendingSecret;
 
 /// Request to probe one host for its operating system.
@@ -45,64 +46,75 @@ pub struct SshProbeRunner;
 
 impl ProbeRunner for SshProbeRunner {
     fn run(&self, argv: &[String], secret: Option<&PendingSecret>) -> Option<String> {
-        // mosh has no one-shot mode; a stored `remote_command` would run
-        // instead of the probe.
-        if argv.first().map(String::as_str) != Some("ssh") {
-            return None;
-        }
-        let argv = crate::ssh::without_remote_command(argv);
-
-        // Splice BatchMode-friendly options right after the program name and
-        // append the remote command as the final argument. With no stored
-        // secret there's no askpass to answer a prompt, so force BatchMode=yes:
-        // ssh must fail fast instead of blocking on a /dev/tty password prompt
-        // (which would write over the TUI and hang this single-threaded worker
-        // forever, since ConnectTimeout only bounds the TCP connect).
-        let batchmode = if secret.is_some() {
-            "BatchMode=no"
-        } else {
-            "BatchMode=yes"
-        };
-        let mut full: Vec<String> = Vec::with_capacity(argv.len() + 8);
-        full.push(argv[0].clone());
-        for opt in [
-            "-o",
-            batchmode,
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-        ] {
-            full.push(opt.to_string());
-        }
-        full.extend(argv[1..].iter().cloned());
-        full.push("--".to_string());
-        full.push("cat /etc/os-release 2>/dev/null || uname -s".to_string());
-
-        let mut cmd = Command::new(&full[0]);
-        cmd.args(&full[1..]);
-
-        // Stage the stored secret through SSH_ASKPASS, exactly like a live
-        // session does (see src/session/mod.rs). Kept alive until after the
-        // child exits so its owner-only temp file is removed on drop.
-        let mut _askpass = None;
-        if let Some(secret) = secret {
-            if let Ok(exe) = crate::session::askpass::helper_exe() {
-                if let Ok(guard) = crate::session::askpass::AskpassSecret::new(secret) {
-                    for (k, v) in guard.env(&exe) {
-                        cmd.env(k, v);
-                    }
-                    _askpass = Some(guard);
-                }
-            }
-        }
-
+        let (mut cmd, _askpass) = probe_command(argv, secret).ok()??;
         let output = cmd.output().ok()?;
         if !output.status.success() {
             return None;
         }
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// Build the probe `ssh` command for a session `argv`, with `secret` staged
+/// through `SSH_ASKPASS`. `Ok(None)` when `argv` is not ssh. The returned
+/// guard owns the staged secret file and must outlive the child.
+fn probe_command(
+    argv: &[String],
+    secret: Option<&PendingSecret>,
+) -> std::io::Result<Option<(Command, Option<AskpassSecret>)>> {
+    // mosh has no one-shot mode; a stored `remote_command` would run
+    // instead of the probe.
+    if argv.first().map(String::as_str) != Some("ssh") {
+        return Ok(None);
+    }
+    let argv = crate::ssh::without_remote_command(argv);
+
+    // Splice BatchMode-friendly options right after the program name and
+    // append the remote command as the final argument. With no stored
+    // secret there's no askpass to answer a prompt, so force BatchMode=yes:
+    // ssh must fail fast instead of blocking on a /dev/tty password prompt
+    // (which would write over the TUI and hang this single-threaded worker
+    // forever, since ConnectTimeout only bounds the TCP connect).
+    //
+    // The probe races the interactive session, which asks the user before
+    // trusting a new host key: `StrictHostKeyChecking=yes` keeps the probe
+    // from recording a key the user has not accepted (or will decline). An
+    // unknown host fails the probe and is retried on the next connect.
+    // `RemoteCommand=none` clears an alias's configured RemoteCommand, which
+    // would otherwise make ssh refuse the probe command outright.
+    let batchmode = if secret.is_some() {
+        "BatchMode=no"
+    } else {
+        "BatchMode=yes"
+    };
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args([
+        "-o",
+        batchmode,
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "RemoteCommand=none",
+    ]);
+    cmd.args(&argv[1..]);
+    cmd.args(["--", "cat /etc/os-release 2>/dev/null || uname -s"]);
+
+    // Stage the stored secret through SSH_ASKPASS, exactly like a live
+    // session does (see src/session/mod.rs). With BatchMode=no and no
+    // askpass, ssh would prompt on the TUI's terminal: a staging failure
+    // must stop the probe instead.
+    let askpass = match secret {
+        Some(secret) => {
+            let exe = crate::session::askpass::helper_exe()?;
+            let guard = AskpassSecret::new(secret)?;
+            cmd.envs(guard.env(&exe));
+            Some(guard)
+        }
+        None => None,
+    };
+    Ok(Some((cmd, askpass)))
 }
 
 /// Spawn the OS-detection worker using the real [`SshProbeRunner`].
@@ -184,6 +196,62 @@ mod tests {
             }
         }
         assert!(rx.recv().is_err(), "no further events after Sender drops");
+    }
+
+    /// Asked of the real ssh (`-G` resolves the argv, connects nowhere): the
+    /// probe must not trust a new host key on its own, and must not collide
+    /// with an alias's configured `RemoteCommand`.
+    #[test]
+    fn probe_argv_is_strict_and_clears_config_remote_command() {
+        use std::io::Write;
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        let mut f = std::fs::File::create(&cfg).unwrap();
+        writeln!(
+            f,
+            "Host dev-lab\n    HostName 192.0.2.8\n    RemoteCommand tmux attach\n    StrictHostKeyChecking accept-new"
+        )
+        .unwrap();
+        drop(f);
+
+        let argv = vec!["ssh".to_string(), "dev-lab".to_string()];
+        let (cmd, _) = probe_command(&argv, None).unwrap().unwrap();
+        let out = Command::new("ssh")
+            .arg("-F")
+            .arg(&cfg)
+            .arg("-G")
+            .args(cmd.get_args())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ssh refused the probe argv: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let resolved = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            resolved.lines().any(|l| l == "stricthostkeychecking true"),
+            "probe must check host keys strictly:\n{resolved}"
+        );
+    }
+
+    #[test]
+    fn probe_refuses_to_run_when_the_secret_cannot_be_staged() {
+        // A line break cannot be staged; the probe must not spawn ssh with
+        // BatchMode=no and nothing to answer the prompt.
+        let argv = vec!["ssh".to_string(), "dev-lab".to_string()];
+        let secret = PendingSecret::Password("a\nb".to_string());
+        assert!(probe_command(&argv, Some(&secret)).is_err());
+    }
+
+    #[test]
+    fn non_ssh_argv_is_not_probed() {
+        let argv = vec!["mosh".to_string(), "dev-lab".to_string()];
+        assert!(probe_command(&argv, None).unwrap().is_none());
     }
 
     #[test]
