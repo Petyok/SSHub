@@ -548,15 +548,27 @@ fn download_with(
     if let Some(parent) = local.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Stream to a sibling temp, then rename over the destination on success —
-    // an aborted/failed transfer never truncates an existing local file.
     let tmp = temp_sibling(local);
+    save_via_temp(&mut remote_file, total, remote, local, &tmp, progress)
+}
+
+/// Stream `src` (`total` bytes, read from `remote`) to `local` through `tmp`, then
+/// rename over the destination on success: an aborted or failed transfer never
+/// truncates an existing local file.
+fn save_via_temp(
+    src: &mut dyn Read,
+    total: u64,
+    remote: &Path,
+    local: &Path,
+    tmp: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<()> {
     // Created outside the cleanup scope below: if the name is somehow taken,
     // that file is not ours to remove.
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
+        .open(tmp)
         .with_context(|| format!("failed to create local {}", tmp.display()))?;
     let stream = (|| -> Result<()> {
         let mut buf = vec![0u8; CHUNK];
@@ -565,7 +577,7 @@ fn download_with(
             anyhow::bail!("transfer cancelled");
         }
         loop {
-            let n = remote_file
+            let n = src
                 .read(&mut buf)
                 .with_context(|| format!("read error on {}", remote.display()))?;
             if n == 0 {
@@ -583,13 +595,13 @@ fn download_with(
     })();
     drop(out);
     match stream {
-        Ok(()) => std::fs::rename(&tmp, local)
+        Ok(()) => std::fs::rename(tmp, local)
             .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(tmp);
             })
             .with_context(|| format!("failed to finalize {}", local.display())),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             Err(e)
         }
     }
@@ -1066,6 +1078,43 @@ mod tests {
         let fs = V3Fs::new(&[("/srv/.part", "new")], Some("/srv/.part"));
         assert!(finalize_upload(&fs, Path::new("/srv/.part"), Path::new("/srv/a.txt")).is_err());
         assert!(fs.snapshot().is_empty());
+    }
+
+    /// Regression: the exclusive create of the temp sat inside the scope that
+    /// removes the temp on failure, so a clash failed and then deleted the
+    /// file that already had the name.
+    #[test]
+    fn a_temp_name_clash_leaves_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, tmp) = (dir.path().join("a.txt"), dir.path().join(".a.txt.part"));
+        std::fs::write(&tmp, "someone else's").unwrap();
+        let mut src = std::io::Cursor::new(b"payload".to_vec());
+        let r = save_via_temp(
+            &mut src,
+            7,
+            Path::new("/srv/a.txt"),
+            &local,
+            &tmp,
+            &mut |_, _| true,
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "someone else's");
+        assert!(!local.exists());
+
+        // Without a clash the same path lands the content and leaves no temp.
+        std::fs::remove_file(&tmp).unwrap();
+        let mut src = std::io::Cursor::new(b"payload".to_vec());
+        save_via_temp(
+            &mut src,
+            7,
+            Path::new("/srv/a.txt"),
+            &local,
+            &tmp,
+            &mut |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "payload");
+        assert!(!tmp.exists());
     }
 
     /// Regression: every transfer to one destination used the same temp name,
