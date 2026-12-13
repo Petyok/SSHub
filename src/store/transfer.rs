@@ -1229,20 +1229,31 @@ pub fn apply_transfer_plan_with_secrets(
             .into_iter()
             .map(|i| (i.name.clone(), i))
             .collect();
+        let audit_ids: HashMap<String, Vec<i64>> = src_audit
+            .iter()
+            .map(|(name, events)| (name.clone(), events.iter().map(|e| e.id).collect()))
+            .collect();
         match delete_source_originals(
             src_store,
             plan,
             &owned_hosts,
             &owned_groups,
             &owned_identities,
+            &audit_ids,
             &Keep {
                 hosts: &keep_hosts,
                 identities: &keep_identities,
             },
         ) {
-            Ok((hosts, identities)) => {
+            Ok((hosts, identities, changed)) => {
                 result.deleted_host_ids = hosts;
                 result.deleted_identity_ids = identities;
+                for name in changed {
+                    result.carry_failures.push(format!(
+                        "host '{name}' changed in the source during the move: kept there, and the destination holds the earlier copy"
+                    ));
+                    result.kept_in_source.push(name);
+                }
             }
             // The destination is committed: an `Err` here would invite a retry
             // that duplicates every row. The source stays whole, so nothing is
@@ -1390,14 +1401,40 @@ fn delete_source_originals(
     src_hosts: &HashMap<String, ManagedHost>,
     src_groups: &HashMap<String, HostGroup>,
     src_identities: &HashMap<String, Identity>,
+    audit_ids: &HashMap<String, Vec<i64>>,
     keep: &Keep<'_>,
-) -> anyhow::Result<(Vec<i64>, Vec<i64>)> {
+) -> anyhow::Result<(Vec<i64>, Vec<i64>, Vec<String>)> {
     let runnable: Vec<&PlannedItem> = plan.runnable();
     src_store
         .with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let mut deleted_hosts: Vec<i64> = Vec::new();
             let mut deleted_identities: Vec<i64> = Vec::new();
+            // Another instance may have edited a host since the snapshot the
+            // destination copy was made from: that host stays, or the edit
+            // would be deleted unseen. Connecting only stamps last_connected.
+            let mut changed: Vec<String> = Vec::new();
+            let mut kept_hosts: HashSet<i64> = keep.hosts.clone();
+            for item in runnable.iter().filter(|i| i.kind == "host") {
+                let Some(host) = src_hosts.get(item.src_name.as_str()) else {
+                    continue;
+                };
+                if host.source != HostSource::Launcher || keep.hosts.contains(&host.id) {
+                    continue;
+                }
+                let unchanged = super::hosts::get_host_on(conn, host.id)?.is_none_or(|mut now| {
+                    now.last_connected = host.last_connected;
+                    now == *host
+                });
+                if !unchanged {
+                    kept_hosts.insert(host.id);
+                    changed.push(host.name.clone());
+                }
+            }
+            let keep = &Keep {
+                hosts: &kept_hosts,
+                identities: keep.identities,
+            };
             for item in runnable.iter().filter(|i| i.kind == "host") {
                 let Some(host) = src_hosts.get(item.src_name.as_str()) else {
                     continue;
@@ -1412,7 +1449,8 @@ fn delete_source_originals(
                     .iter()
                     .any(|i| i.kind == "audit" && i.src_name == item.src_name)
                 {
-                    super::hosts::delete_auth_events_for_host_on(conn, &host.name)?;
+                    let ids = audit_ids.get(&host.name).map_or(&[][..], Vec::as_slice);
+                    super::hosts::delete_auth_events_on(conn, ids)?;
                 }
             }
             // Host deletion cascaded companion tunnels; remove leftovers by
@@ -1495,7 +1533,7 @@ fn delete_source_originals(
                 }
             }
             tx.commit()?;
-            Ok((deleted_hosts, deleted_identities))
+            Ok((deleted_hosts, deleted_identities, changed))
         })
         .context("delete moved source originals")
 }

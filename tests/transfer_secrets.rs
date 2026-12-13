@@ -735,3 +735,121 @@ fn a_host_inheriting_an_uncarried_group_identity_stays() {
     assert!(src.get_host_by_name("web").unwrap().is_some());
     assert!(dest.get_host_by_name("web").unwrap().is_none());
 }
+
+/// A source store that lets "another instance" edit the source database the
+/// first time a secret is read: between the destination commit and the
+/// source deletion, where a concurrent edit can land.
+struct EditingSecrets {
+    inner: FakeSecrets,
+    edit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl PasswordStore for EditingSecrets {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        if let Some(edit) = self.edit.lock().unwrap().take() {
+            edit();
+        }
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, password: &str) -> Result<()> {
+        self.inner.set(key, password)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+fn move_with_concurrent_edit(
+    selection: TransferSelection,
+    edit: impl FnOnce(&LauncherStore, i64) + Send + 'static,
+) -> (
+    sshub::store::TransferResult,
+    LauncherStore,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launcher.db");
+    let mut src = LauncherStore::open(&path).unwrap();
+    let web = secret_host(&src, "web", None);
+    src.log_auth_event("web", None, "ssh", "ok", "before", None)
+        .unwrap();
+    let secrets = EditingSecrets {
+        inner: FakeSecrets::default(),
+        edit: Mutex::new(Some(Box::new(move || {
+            edit(&LauncherStore::open(&path).unwrap(), web)
+        }))),
+    };
+    secrets.inner.set(&host_key(web), "pw").unwrap();
+    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &selection,
+        TransferMode::Move,
+        GroupTransferMode::GroupOnly,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &secrets,
+            dest: &FakeSecrets::default(),
+        }),
+    )
+    .unwrap();
+    drop(dest);
+    (result, src, dir)
+}
+
+#[test]
+fn a_host_edited_during_a_move_stays_in_the_source() {
+    let (result, src, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    let kept = src.get_host_by_name("web").unwrap().expect("edited host");
+    assert_eq!(kept.notes.as_deref(), Some("edited meanwhile"));
+}
+
+#[test]
+fn a_move_deletes_only_the_audit_events_it_copied() {
+    let (result, src, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            audit_hosts: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, _| {
+            other
+                .log_auth_event("web", None, "ssh", "ok", "meanwhile", None)
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    let left = src.list_auth_events_for_host("web").unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].note.as_deref(), Some("meanwhile"));
+}

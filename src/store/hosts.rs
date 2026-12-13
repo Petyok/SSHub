@@ -914,17 +914,19 @@ pub(super) fn insert_auth_event_on(
     Ok(())
 }
 
-/// Connection-level delete of one host's audit events (caller holds the
-/// transaction). Used by the move phase of a profile transfer.
-pub(super) fn delete_auth_events_for_host_on(
-    conn: &rusqlite::Connection,
-    host_name: &str,
-) -> Result<()> {
-    conn.execute(
-        "DELETE FROM auth_events WHERE host_name = ?1",
-        params![host_name],
-    )?;
+/// Connection-level delete of audit events by id (caller holds the
+/// transaction). The move phase of a profile transfer passes the ids it
+/// copied, so events written meanwhile stay.
+pub(super) fn delete_auth_events_on(conn: &rusqlite::Connection, ids: &[i64]) -> Result<()> {
+    for id in ids {
+        conn.execute("DELETE FROM auth_events WHERE id = ?1", params![id])?;
+    }
     Ok(())
+}
+
+/// [`LauncherStore::get_host`] on a caller-held connection.
+pub(super) fn get_host_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<ManagedHost>> {
+    load_host_by_id(conn, id)
 }
 
 /// Delete one host's audit events with an id above `floor`, returning how many
