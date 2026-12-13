@@ -497,12 +497,23 @@ fn copy_key_into_ssh(src: &Path, name: &str) -> Result<PathBuf> {
             }
         }
 
-        std::fs::write(&dest, &content)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            // 0600 from the first byte, whatever the umask.
+            opts.mode(0o600);
         }
+        let mut file = match opts.open(&dest) {
+            Ok(f) => f,
+            // Lost a race for this name: take the next suffix.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("write key file {}", dest.display())),
+        };
+        use std::io::Write as _;
+        file.write_all(&content)
+            .with_context(|| format!("write key file {}", dest.display()))?;
         return Ok(dest);
     }
     anyhow::bail!("too many conflicting termius_{safe_name}* key files in ~/.ssh")
@@ -671,5 +682,35 @@ mod tests {
         let store = LauncherStore::open_in_memory().unwrap();
         let pw = crate::credentials::NoopPasswordStore;
         assert!(import_csv_export(dir.path(), &store, &pw).is_err());
+    }
+
+    /// A planted symlink at the key path must not redirect the key: the file is
+    /// created exclusively (never through a link) and owner-only from the start.
+    #[cfg(unix)]
+    #[test]
+    fn imported_key_never_follows_a_planted_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::test_env::lock_home();
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let elsewhere = home.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, ssh.join("termius_dev-lab")).unwrap();
+        let pem = home.path().join("key.pem");
+        std::fs::write(&pem, "KEY").unwrap();
+
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let dest = copy_key_into_ssh(&pem, "dev-lab");
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let dest = dest.unwrap();
+        assert!(!elsewhere.exists(), "the key followed the symlink");
+        assert_eq!(dest, ssh.join("termius_dev-lab-2"));
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
