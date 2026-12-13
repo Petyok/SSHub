@@ -4,6 +4,8 @@ All notable changes to SSHub are documented in this file.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-13
+
 ### Fixed
 
 - **Startup command in `exported.conf`** (PR #187 by @56steve) - the exported
