@@ -683,3 +683,55 @@ fn identity_move_whose_secret_is_missing_keeps_the_identity() {
         .iter()
         .all(|i| !i.name.starts_with("deploy")));
 }
+
+#[test]
+fn a_host_inheriting_an_uncarried_group_identity_stays() {
+    // The host names no identity itself; it authenticates with its group's
+    // default, whose passphrase is flagged but missing from the store. Moved,
+    // it would land on a destination identity without its passphrase.
+    use sshub::store::NewHostGroup;
+    let mut src = LauncherStore::open_in_memory().unwrap();
+    let ident = secret_identity(&src);
+    let group = src
+        .create_group(&NewHostGroup {
+            name: "team-prod".into(),
+            default_identity_id: Some(ident),
+            ..Default::default()
+        })
+        .unwrap();
+    src.create_host(&NewHost {
+        group_id: Some(group.id),
+        ..NewHost::launcher("web", "web.example.com")
+    })
+    .unwrap();
+    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &TransferSelection {
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        TransferMode::Move,
+        GroupTransferMode::WithHosts,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &FakeSecrets::default(),
+            dest: &FakeSecrets::default(),
+        }),
+    )
+    .unwrap();
+    assert!(
+        result.kept_in_source.iter().any(|name| name == "web"),
+        "{:?}",
+        result.kept_in_source
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}

@@ -765,6 +765,16 @@ pub fn apply_transfer_plan_with_secrets(
         .collect::<anyhow::Result<_>>()?;
     let src_host_by_name: HashMap<&str, &ManagedHost> =
         src_hosts.iter().map(|h| (h.name.as_str(), h)).collect();
+    // The identity a host actually authenticates with, inherited group
+    // defaults included: a move must keep the host when that identity's
+    // secret fails to carry, not only when the host names it itself.
+    let effective_identity: HashMap<i64, Option<i64>> = plan
+        .runnable()
+        .iter()
+        .filter(|item| item.kind == "host")
+        .filter_map(|item| src_host_by_name.get(item.src_name.as_str()))
+        .map(|host| Ok((host.id, src_store.resolve_fields(host)?.identity_id)))
+        .collect::<anyhow::Result<_>>()?;
     let src_group_by_name: HashMap<&str, &HostGroup> =
         src_groups.iter().map(|g| (g.name.as_str(), g)).collect();
     let src_group_by_id: HashMap<i64, &HostGroup> = src_groups.iter().map(|g| (g.id, g)).collect();
@@ -1023,7 +1033,10 @@ pub fn apply_transfer_plan_with_secrets(
                                 src_id: src_host.id,
                                 dest_id: created_host.id,
                                 dest_name: item.dest_name.clone(),
-                                identity_src_id: src_host.identity_id,
+                                identity_src_id: effective_identity
+                                    .get(&src_host.id)
+                                    .copied()
+                                    .flatten(),
                                 had_secret: src_host.has_password,
                             });
                             // Restore the remaining transferred memberships.
