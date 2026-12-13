@@ -551,12 +551,14 @@ fn download_with(
     // Stream to a sibling temp, then rename over the destination on success —
     // an aborted/failed transfer never truncates an existing local file.
     let tmp = temp_sibling(local);
+    // Created outside the cleanup scope below: if the name is somehow taken,
+    // that file is not ours to remove.
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("failed to create local {}", tmp.display()))?;
     let stream = (|| -> Result<()> {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("failed to create local {}", tmp.display()))?;
         let mut buf = vec![0u8; CHUNK];
         let mut transferred: u64 = 0;
         if !progress(0, total) {
@@ -579,6 +581,7 @@ fn download_with(
         out.flush().ok();
         Ok(())
     })();
+    drop(out);
     match stream {
         Ok(()) => std::fs::rename(&tmp, local)
             .inspect_err(|_| {
@@ -606,15 +609,17 @@ fn upload_with(
     let sftp = r.sftp;
     // Upload to a remote sibling temp, then rename over the destination.
     let tmp = temp_sibling(remote);
+    // Created outside the cleanup scope below: if the name is somehow taken,
+    // that file is not ours to remove.
+    let mut remote_file = sftp
+        .open_mode(
+            &tmp,
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            0o644,
+            ssh2::OpenType::File,
+        )
+        .with_context(|| format!("failed to create remote {}", tmp.display()))?;
     let stream = (|| -> Result<()> {
-        let mut remote_file = sftp
-            .open_mode(
-                &tmp,
-                ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
-                0o644,
-                ssh2::OpenType::File,
-            )
-            .with_context(|| format!("failed to create remote {}", tmp.display()))?;
         let mut buf = vec![0u8; CHUNK];
         let mut transferred: u64 = 0;
         if !progress(0, total) {
@@ -637,6 +642,8 @@ fn upload_with(
         }
         Ok(())
     })();
+    // Close the handle (flushing the last writes) before the rename.
+    drop(remote_file);
     match stream {
         Ok(()) => finalize_upload(r, &tmp, remote)
             .with_context(|| format!("failed to finalize remote {}", remote.display())),
