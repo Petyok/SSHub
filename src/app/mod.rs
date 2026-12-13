@@ -970,6 +970,7 @@ impl App {
             },
         );
         app.profile = Some(paths);
+        app.tunnel_manager.set_ssh_config(app.ssh_config_path());
         app.refresh_profile_count();
         if !keyring_available {
             app.host_notice =

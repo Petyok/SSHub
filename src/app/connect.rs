@@ -166,10 +166,11 @@ impl App {
                         // for its password gets that host's, never this one's.
                         if let Some(jump) = resolved.as_ref().and_then(|r| r.proxy_jump.as_deref())
                         {
-                            auth.hops = hop_specs(&self.store, &self.hosts, jump)
-                                .into_iter()
-                                .map(|s| s.lazy(self.password_store.clone()))
-                                .collect();
+                            auth.hops =
+                                hop_specs(&self.store, &self.hosts, jump, jump_is_expanded(&entry))
+                                    .into_iter()
+                                    .map(|s| s.lazy(self.password_store.clone()))
+                                    .collect();
                         }
                     }
                     let mut log_path = None;

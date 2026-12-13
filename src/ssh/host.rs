@@ -132,14 +132,26 @@ pub fn destination_problem(address: &str, username: Option<&str>) -> Option<Stri
 /// the config the alias was discovered in: ssh must read the same one, or the
 /// alias can resolve to a different destination.
 pub fn build_ssh_alias_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec<String> {
-    let mut argv = vec!["ssh".to_string()];
-    // An explicit `-F` also skips `/etc/ssh/ssh_config`: only pass it when
-    // the config is not the one ssh reads by default.
-    if ssh_config != super::expand_tilde("~/.ssh/config") {
-        argv.push("-F".into());
-        argv.push(ssh_config.to_string_lossy().into_owned());
+    with_ssh_config(
+        vec!["ssh".to_string(), safe_ssh_target(host.name.clone())],
+        ssh_config,
+    )
+}
+
+/// Point an `ssh` argv at the profile's selected `ssh_config`: the
+/// destination and every jump hop name (ssh passes `-F` on to its ProxyJump
+/// helper) resolve in the config they were discovered in. Nothing for the
+/// default config, since an explicit `-F` also skips `/etc/ssh/ssh_config`;
+/// any other argv (mosh) is returned as is.
+pub fn with_ssh_config(mut argv: Vec<String>, ssh_config: &std::path::Path) -> Vec<String> {
+    if argv.first().map(String::as_str) == Some("ssh")
+        && ssh_config != super::expand_tilde("~/.ssh/config")
+    {
+        argv.splice(
+            1..1,
+            ["-F".to_string(), ssh_config.to_string_lossy().into_owned()],
+        );
     }
-    argv.push(safe_ssh_target(host.name.clone()));
     argv
 }
 

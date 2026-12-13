@@ -363,6 +363,7 @@ impl App {
                     &self.hosts,
                     pw_store,
                     effective.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+                    jump_is_expanded(entry),
                 );
                 Some(BroadcastCandidate {
                     host_id,

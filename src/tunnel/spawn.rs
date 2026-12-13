@@ -35,12 +35,14 @@ impl TunnelRuntimeState {
 /// `resolved` is the effective connection for `host` (host-explicit → group
 /// chain → global, via `LauncherStore::resolve_connection`): tunnels honour
 /// the same group defaults as every connect path. Callers that cannot resolve
-/// refuse the tunnel.
+/// refuse the tunnel. `ssh_config` is the profile's selected config, where a
+/// jump hop's name resolves.
 pub fn build_tunnel_argv(
     tunnel: &Tunnel,
     host: &ManagedHost,
     resolved: &ResolvedConnection,
     has_stored_secret: bool,
+    ssh_config: &Path,
 ) -> Result<Vec<String>> {
     // A jump that is not valid hops would be dropped from the argv, and a
     // tunnel that skips the configured bastion is a direct connection nobody
@@ -105,7 +107,7 @@ pub fn build_tunnel_argv(
     // Same guard as the connect path: an address stored with a leading `-` would
     // reach ssh as an option, not a host. See `ssh::safe_ssh_target`.
     args.push(crate::ssh::safe_ssh_target(target));
-    Ok(args)
+    Ok(crate::ssh::with_ssh_config(args, ssh_config))
 }
 
 /// Insert non-interactive ssh options after the `ssh` argv0. Background tunnels
@@ -393,6 +395,7 @@ pub fn spawn_detached_tunnel(
     secret: Option<&PendingSecret>,
     hops: &[HopSecret],
     data_dir: &Path,
+    ssh_config: &Path,
 ) -> Result<u32> {
     let pid_dir = ensure_tunnel_pid_dir(data_dir)?;
     let pid_path = tunnel_pid_path(&pid_dir, tunnel.id);
@@ -408,7 +411,13 @@ pub fn spawn_detached_tunnel(
         anyhow::bail!("local port {port} already in use");
     }
 
-    let mut args = build_tunnel_argv(tunnel, host, resolved, secret.is_some() || !hops.is_empty())?;
+    let mut args = build_tunnel_argv(
+        tunnel,
+        host,
+        resolved,
+        secret.is_some() || !hops.is_empty(),
+        ssh_config,
+    )?;
     let staged = stage_tunnel_askpass(&mut args, secret, hops)?;
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
@@ -470,6 +479,10 @@ pub fn stop_detached_tunnel(data_dir: &Path, tunnel_id: i64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_ssh_config() -> PathBuf {
+        crate::ssh::expand_tilde("~/.ssh/config")
+    }
 
     #[test]
     fn splice_tunnel_ssh_options_forces_batchmode_without_secret() {
@@ -542,6 +555,7 @@ mod tests {
             Some(&secret),
             &[],
             data.path(),
+            &default_ssh_config(),
         )
         .unwrap();
 
@@ -745,6 +759,7 @@ mod tests {
                 None,
                 &[],
                 tmp.path(),
+                &default_ssh_config(),
             )
             .unwrap_err();
             assert!(format!("{err:#}").contains(want), "{ty:?}: {err:#}");
@@ -795,6 +810,7 @@ mod tests {
             Some(&secret),
             &[],
             data.path(),
+            &default_ssh_config(),
         );
         assert!(result.is_err());
 
@@ -832,6 +848,7 @@ mod tests {
             &host,
             &ResolvedConnection::from_stored(&host),
             false,
+            &default_ssh_config(),
         )
         .expect_err("must refuse");
         assert!(format!("{err:#}").contains("not a valid"), "{err:#}");
@@ -839,8 +856,14 @@ mod tests {
         let mut ok = crate::store::NewHost::launcher("ok", "10.0.0.2");
         ok.proxy_jump = Some("bastion".into());
         let ok = store.create_host(&ok).unwrap();
-        let argv =
-            build_tunnel_argv(&tunnel, &ok, &ResolvedConnection::from_stored(&ok), false).unwrap();
+        let argv = build_tunnel_argv(
+            &tunnel,
+            &ok,
+            &ResolvedConnection::from_stored(&ok),
+            false,
+            &default_ssh_config(),
+        )
+        .unwrap();
         assert!(argv.windows(2).any(|w| w == ["-J", "bastion"]));
     }
 
@@ -900,7 +923,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let argv = build_tunnel_argv(&tunnel, &host, &resolved, false).unwrap();
+        let argv =
+            build_tunnel_argv(&tunnel, &host, &resolved, false, &default_ssh_config()).unwrap();
         let expected: Vec<String> = [
             "ssh",
             "-o",

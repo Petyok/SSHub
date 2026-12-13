@@ -239,6 +239,7 @@ fn cmd_connect(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         &ctx.hosts,
         ctx.password_store(),
         resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+        crate::app::jump_is_expanded(&entry),
     );
     if pending_secret.is_some() || !hops.is_empty() {
         if let Ok(exe) = crate::session::askpass::helper_exe() {

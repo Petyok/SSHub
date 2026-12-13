@@ -117,6 +117,7 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         &ctx.hosts,
         ctx.password_store(),
         resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+        crate::app::jump_is_expanded(&entry),
     );
     let base_argv = match (entry.managed(), resolved.as_ref()) {
         (Some(m), Some(r)) => resolved_session_argv(m, r, &ctx.profile.ssh_config),

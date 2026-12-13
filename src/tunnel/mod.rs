@@ -148,6 +148,8 @@ pub struct TunnelManager {
     user_stopped: HashSet<i64>,
     /// Last error for tunnels without keep-alive (no live process entry).
     terminal_errors: HashMap<i64, String>,
+    /// The profile's selected ssh config, where a jump hop's name resolves.
+    ssh_config: std::path::PathBuf,
 }
 
 impl Default for TunnelManager {
@@ -163,7 +165,14 @@ impl TunnelManager {
             reconnect: HashMap::new(),
             user_stopped: HashSet::new(),
             terminal_errors: HashMap::new(),
+            ssh_config: crate::ssh::expand_tilde("~/.ssh/config"),
         }
+    }
+
+    /// Tunnels started from now on read `ssh_config` (the profile's selected
+    /// one) instead of ssh's default.
+    pub fn set_ssh_config(&mut self, ssh_config: std::path::PathBuf) {
+        self.ssh_config = ssh_config;
     }
 
     pub fn start(
@@ -178,8 +187,13 @@ impl TunnelManager {
             self.stop_process(tunnel.id)?;
         }
 
-        let mut args =
-            build_tunnel_argv(tunnel, host, resolved, secret.is_some() || !hops.is_empty())?;
+        let mut args = build_tunnel_argv(
+            tunnel,
+            host,
+            resolved,
+            secret.is_some() || !hops.is_empty(),
+            &self.ssh_config,
+        )?;
         let staged = stage_tunnel_askpass(&mut args, secret, hops)?;
 
         let mut cmd = Command::new(&args[0]);

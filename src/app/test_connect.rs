@@ -264,7 +264,7 @@ impl App {
                     Arc::clone(&self.password_store),
                 );
                 step.hops = Some(Arc::new(move || {
-                    hop_secrets(&store, &entries, passwords.as_ref(), Some(&before))
+                    hop_secrets(&store, &entries, passwords.as_ref(), Some(&before), true)
                 }));
             }
             let via: Vec<&str> = hops[..i.min(hops.len())]

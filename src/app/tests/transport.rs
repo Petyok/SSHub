@@ -60,6 +60,57 @@ pub(crate) fn an_alias_is_run_against_the_profiles_ssh_config() {
 }
 
 #[test]
+pub(crate) fn a_jump_hop_name_resolves_in_the_profiles_ssh_config() {
+    // `hop-1` is an alias of the profile's own ssh config, not a saved host:
+    // `-J hop-1` must be read there, by the session, key push and tunnels.
+    let mut app = crate::app::tests::test_app(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("ssh_config");
+    app.profile = Some(crate::profile::ProfilePaths {
+        data_root: dir.path().to_path_buf(),
+        id: "test".into(),
+        name: "team-prod".into(),
+        config_file: dir.path().join("config.toml"),
+        ssh_config: cfg.clone(),
+        root: dir.path().to_path_buf(),
+        compat: false,
+    });
+    let mut nh = NewHost::launcher("dest-1", "192.0.2.5");
+    nh.proxy_jump = Some("hop-1".into());
+    let host = app.store().create_host(&nh).unwrap();
+    app.reload_hosts().unwrap();
+    let resolved = app.store().resolve_connection(&host).unwrap();
+    let tunnel = crate::store::Tunnel {
+        id: 1,
+        host_id: Some(host.id),
+        tunnel_type: crate::store::TunnelType::Local,
+        local_port: 18085,
+        remote_host: "localhost".into(),
+        remote_port: 80,
+        label: None,
+        auto_connect: false,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let entry = HostEntry::from_managed(host.clone());
+    let cfg_arg = cfg.to_string_lossy().into_owned();
+    for argv in [
+        resolved_session_argv(&host, &resolved, &cfg),
+        app.ssh_argv_for_key_push(&entry, "true"),
+        crate::tunnel::build_tunnel_argv(&tunnel, &host, &resolved, false, &cfg).unwrap(),
+    ] {
+        assert!(argv.windows(2).any(|w| w == ["-J", "hop-1"]), "{argv:?}");
+        assert!(
+            argv.windows(2).any(|w| w[0] == "-F" && w[1] == cfg_arg),
+            "{argv:?}"
+        );
+    }
+    // The default config adds nothing: ssh reads it (and the system one) anyway.
+    let plain = resolved_session_argv(&host, &resolved, &default_ssh_config());
+    assert!(!plain.iter().any(|a| a == "-F"), "{plain:?}");
+}
+
+#[test]
 pub(crate) fn legacy_host_mosh_uses_alias_argv() {
     let mut host = host("roam");
     host.hostname = Some("roam.example".into());
@@ -474,7 +525,7 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
 
     let resolved = app.store().resolve_connection(&target).unwrap();
     let jump = resolved.proxy_jump.as_deref();
-    let staged = hop_secrets(app.store(), &app.hosts, secrets.as_ref(), jump);
+    let staged = hop_secrets(app.store(), &app.hosts, secrets.as_ref(), jump, true);
     // References only: no stored secret is read, nor copied anywhere.
     let view: Vec<(&str, &str, &[crate::credentials::SecretRef])> = staged
         .iter()
@@ -501,19 +552,26 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
     assert!(!format!("{staged:?}").contains("-pw"));
     // A saved hop with nothing stored (key auth) is not staged at all, so
     // callers keep BatchMode and strict host-key checking for key-only chains.
-    let only_lb3 = hop_secrets(app.store(), &app.hosts, secrets.as_ref(), Some("hop-3"));
+    let only_lb3 = hop_secrets(
+        app.store(),
+        &app.hosts,
+        secrets.as_ref(),
+        Some("hop-3"),
+        true,
+    );
     assert!(only_lb3.is_empty());
     let mixed = hop_secrets(
         app.store(),
         &app.hosts,
         secrets.as_ref(),
         Some("hop-1,hop-3"),
+        true,
     );
     assert_eq!(mixed.len(), 1);
     assert!(staged.iter().all(|h| h.class == PromptClass::Password));
 
     // Lazy form: nothing is read until a hop asks, and then only that hop's.
-    let creds: Vec<_> = hop_specs(app.store(), &app.hosts, jump.unwrap())
+    let creds: Vec<_> = hop_specs(app.store(), &app.hosts, jump.unwrap(), true)
         .into_iter()
         .map(|s| {
             s.lazy(std::sync::Arc::new(crate::app::tests::SharedStore(
@@ -532,7 +590,12 @@ pub(crate) fn a_chain_resolves_each_hops_own_stored_secret_and_never_the_targets
     assert!(crate::session::hop_auth::find(&creds, "ops@192.0.2.91's password: ").is_none());
 
     // A hop written as its address is still that host; a raw hop is nobody.
-    let by_address = hop_specs(app.store(), &app.hosts, "ops@192.0.2.11:22,ops@192.0.2.1");
+    let by_address = hop_specs(
+        app.store(),
+        &app.hosts,
+        "ops@192.0.2.11:22,ops@192.0.2.1",
+        true,
+    );
     assert_eq!(by_address.len(), 1);
 }
 
@@ -546,19 +609,32 @@ pub(crate) fn a_launcher_hop_is_answered_for_the_ssh_that_runs_for_its_address()
     // `-J` names the launcher-only hop by its address, so the ssh process
     // that connects to it runs for the address, never for the name.
     assert_eq!(app.store().expand_jump("hop-1").unwrap(), "ops@192.0.2.21");
-    let creds: Vec<_> = hop_specs(app.store(), &app.hosts, "hop-1")
-        .into_iter()
-        .map(|s| {
-            s.lazy(std::sync::Arc::new(crate::app::tests::SharedStore(
-                secrets.clone(),
-            )))
-        })
-        .collect();
+    let creds = |expanded: bool| -> Vec<_> {
+        hop_specs(app.store(), &app.hosts, "hop-1", expanded)
+            .into_iter()
+            .map(|s| {
+                s.lazy(std::sync::Arc::new(crate::app::tests::SharedStore(
+                    secrets.clone(),
+                )))
+            })
+            .collect()
+    };
     const HOP_PID: u32 = 4_000_021;
     crate::session::hop_auth::pretend_target(HOP_PID, "192.0.2.21");
-    let found =
-        crate::session::hop_auth::find_for(&creds, "ops@192.0.2.21's password: ", Some(HOP_PID));
+    let prompt = "ops@192.0.2.21's password: ";
+    let expanded = creds(true);
+    let found = crate::session::hop_auth::find_for(&expanded, prompt, Some(HOP_PID));
     assert_eq!(found.map(|h| h.name.as_str()), Some("hop-1"));
+
+    // An ssh_config alias destination gets no `-J`: ssh takes `ProxyJump hop-1`
+    // from the config and runs that hop's ssh for the name as written.
+    const ALIAS_HOP_PID: u32 = 4_000_022;
+    crate::session::hop_auth::pretend_target(ALIAS_HOP_PID, "hop-1");
+    let from_config = creds(false);
+    let found = crate::session::hop_auth::find_for(&from_config, prompt, Some(ALIAS_HOP_PID));
+    assert_eq!(found.map(|h| h.name.as_str()), Some("hop-1"));
+    // And each binding answers only its own ssh.
+    assert!(crate::session::hop_auth::find_for(&expanded, prompt, Some(ALIAS_HOP_PID)).is_none());
 }
 
 #[test]

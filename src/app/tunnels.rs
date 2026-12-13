@@ -693,6 +693,8 @@ impl App {
             &self.hosts,
             self.password_store.as_ref(),
             resolved.proxy_jump.as_deref(),
+            // A tunnel's argv always carries the expanded `-J`.
+            true,
         );
         self.tunnel_manager
             .start(tunnel, host, &resolved, secret.as_ref(), &hops)
@@ -788,6 +790,8 @@ impl App {
                         &self.hosts,
                         self.password_store.as_ref(),
                         resolved.proxy_jump.as_deref(),
+                        // A tunnel's argv always carries the expanded `-J`.
+                        true,
                     ),
                 )
             },

@@ -203,8 +203,18 @@ fn cmd_start(ctx: &CliContext, args: &[String]) -> Result<()> {
         &ctx.hosts,
         ctx.password_store(),
         resolved.proxy_jump.as_deref(),
+        // A tunnel's argv always carries the expanded `-J`.
+        true,
     );
-    let pid = spawn_detached_tunnel(&tunnel, &host, &resolved, secret.as_ref(), &hops, &data_dir)?;
+    let pid = spawn_detached_tunnel(
+        &tunnel,
+        &host,
+        &resolved,
+        secret.as_ref(),
+        &hops,
+        &data_dir,
+        &ctx.profile.ssh_config,
+    )?;
     let _ = ctx.store.log_auth_event(
         host_name,
         None,
@@ -235,11 +245,14 @@ fn run_foreground(
     let local_port = tunnel.local_port;
 
     let mut mgr = TunnelManager::new();
+    mgr.set_ssh_config(ctx.profile.ssh_config.clone());
     let hops = crate::app::hop_secrets(
         &ctx.store,
         &ctx.hosts,
         password_store,
         resolved.proxy_jump.as_deref(),
+        // A tunnel's argv always carries the expanded `-J`.
+        true,
     );
     mgr.start(tunnel, host, resolved, secret.as_ref(), &hops)
         .context("tunnel start failed")?;
@@ -284,6 +297,8 @@ fn run_foreground(
                         &ctx.hosts,
                         password_store,
                         resolved.proxy_jump.as_deref(),
+                        // A tunnel's argv always carries the expanded `-J`.
+                        true,
                     ),
                 )
             },

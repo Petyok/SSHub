@@ -13,9 +13,9 @@ pub use export::{
     exported_conf_path_in, render_launcher_hosts,
 };
 pub use host::{
-    build_mosh_alias_argv, build_mosh_argv, build_ssh_alias_argv, build_ssh_argv,
-    destination_problem, inject_mosh_ssh_accept_new, safe_ssh_target, without_remote_command,
-    SshHost,
+    build_mosh_alias_argv, build_mosh_argv, build_mosh_from_ssh_argv, build_ssh_alias_argv,
+    build_ssh_argv, destination_problem, inject_mosh_ssh_accept_new, safe_ssh_target,
+    with_ssh_config, without_remote_command, SshHost,
 };
 pub use import::{
     compute_ssh_config_hash, import_ssh_config, materialize_ssh_config_host,

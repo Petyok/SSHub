@@ -384,6 +384,7 @@ impl App {
             &self.hosts,
             self.password_store.as_ref(),
             resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
+            jump_is_expanded(entry),
         );
         let config = crate::session::SessionConfig {
             hops,
@@ -453,7 +454,7 @@ impl App {
                 if m.source == HostSource::SshConfig {
                     crate::ssh::build_ssh_alias_argv(&ssh_host, &ssh_config)
                 } else {
-                    crate::ssh::build_ssh_argv(&ssh_host)
+                    crate::ssh::with_ssh_config(crate::ssh::build_ssh_argv(&ssh_host), &ssh_config)
                 }
             }
             HostEntry::Legacy { host, .. } => {
