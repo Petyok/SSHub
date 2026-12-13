@@ -810,6 +810,8 @@ pub fn apply_transfer_plan_with_secrets(
     let mut failed_identities: HashSet<String> = HashSet::new();
     let mut failed_names: Vec<String> = Vec::new();
     let mut first_error: Option<anyhow::Error> = None;
+    // Destination audit rows this run inserted, by source host name.
+    let mut dest_audit_ids: HashMap<String, Vec<i64>> = HashMap::new();
 
     // Record one creation failure: the item is reported blocked, its name is
     // remembered for the error below, and dependents block on it. The open
@@ -825,16 +827,6 @@ pub fn apply_transfer_plan_with_secrets(
         }};
     }
 
-    // Audit rows above this id are the ones this run writes.
-    let audit_floor: i64 = dest_store
-        .with_conn(|conn| {
-            Ok(
-                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM auth_events", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
-        .unwrap_or(0);
     dest_store
         .with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1163,18 +1155,26 @@ pub fn apply_transfer_plan_with_secrets(
                             // The host row exists by now (kind order); a failed
                             // host already rolled everything back.
                             for event in src_audit.get(&item.src_name).into_iter().flatten() {
-                                if let Err(e) =
-                                    super::hosts::insert_auth_event_on(conn, &item.dest_name, event)
-                                {
-                                    record_failure!(
-                                        item,
-                                        failed_groups,
-                                        e.context(format!(
-                                            "copy audit events of '{}'",
-                                            item.src_name
-                                        ))
-                                    );
-                                    break;
+                                match super::hosts::insert_auth_event_on(
+                                    conn,
+                                    &item.dest_name,
+                                    event,
+                                ) {
+                                    Ok(id) => dest_audit_ids
+                                        .entry(item.src_name.clone())
+                                        .or_default()
+                                        .push(id),
+                                    Err(e) => {
+                                        record_failure!(
+                                            item,
+                                            failed_groups,
+                                            e.context(format!(
+                                                "copy audit events of '{}'",
+                                                item.src_name
+                                            ))
+                                        );
+                                        break;
+                                    }
                                 }
                                 result.audit_events += 1;
                             }
@@ -1293,7 +1293,6 @@ pub fn apply_transfer_plan_with_secrets(
         );
         remove_kept_from_destination(
             &mut result,
-            plan,
             &stores,
             dest_store,
             &Keep {
@@ -1302,7 +1301,7 @@ pub fn apply_transfer_plan_with_secrets(
             },
             &deleted_groups,
             &stale_tunnels,
-            audit_floor,
+            &dest_audit_ids,
         );
         for (kind, _, name) in changed {
             result.carry_failures.push(format!(
@@ -1323,16 +1322,14 @@ pub fn apply_transfer_plan_with_secrets(
 /// created that nothing in the destination uses any more, unless the source
 /// deletion removed their original (`deleted_groups`, `deleted_identity_ids`):
 /// that copy is the only one left. Failures are appended to `carry_failures`.
-#[allow(clippy::too_many_arguments)]
 fn remove_kept_from_destination(
     result: &mut TransferResult,
-    plan: &TransferPlan,
     stores: &SecretStores<'_>,
     dest_store: &LauncherStore,
     keep: &Keep<'_>,
     deleted_groups: &[i64],
     stale_tunnels: &[i64],
-    audit_floor: i64,
+    dest_audit_ids: &HashMap<String, Vec<i64>>,
 ) {
     use crate::credentials::{host_key, identity_key};
     let (keep_hosts, keep_identities) = (keep.hosts, keep.identities);
@@ -1345,10 +1342,7 @@ fn remove_kept_from_destination(
         .cloned()
         .collect();
     for row in &kept_rows {
-        let with_audit = plan
-            .runnable()
-            .iter()
-            .any(|i| i.kind == "audit" && i.src_name == row.name);
+        let events = dest_audit_ids.get(&row.name).map_or(&[][..], Vec::as_slice);
         let cleaned = dest_store.with_conn(|conn| {
             // The host's tunnels go with it (cascade): count them out.
             let tunnels = super::tunnels::list_tunnels_on(conn)?
@@ -1356,12 +1350,8 @@ fn remove_kept_from_destination(
                 .filter(|t| t.host_id == Some(row.dest_id))
                 .count();
             super::hosts::delete_host_on(conn, row.dest_id)?;
-            let events = if with_audit {
-                super::hosts::delete_auth_events_since_on(conn, &row.dest_name, audit_floor)?
-            } else {
-                0
-            };
-            Ok((1 + tunnels, events))
+            super::hosts::delete_auth_events_on(conn, events)?;
+            Ok((1 + tunnels, events.len()))
         });
         match cleaned {
             Ok((gone, events)) => {

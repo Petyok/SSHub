@@ -885,12 +885,13 @@ pub(super) fn create_group_on(
 }
 
 /// Connection-level audit event insert under `host_name`, keeping the original
-/// timestamp (caller holds the transaction). Used by profile transfers.
+/// timestamp (caller holds the transaction); returns the new row's id. Used by
+/// profile transfers.
 pub(super) fn insert_auth_event_on(
     conn: &rusqlite::Connection,
     host_name: &str,
     event: &AuthEvent,
-) -> Result<()> {
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO auth_events (host_name, username, via, status, note, log_path, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -904,7 +905,7 @@ pub(super) fn insert_auth_event_on(
             event.created_at
         ],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 /// Connection-level delete of audit events by id (caller holds the
@@ -920,19 +921,6 @@ pub(super) fn delete_auth_events_on(conn: &rusqlite::Connection, ids: &[i64]) ->
 /// [`LauncherStore::get_host`] on a caller-held connection.
 pub(super) fn get_host_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<ManagedHost>> {
     load_host_by_id(conn, id)
-}
-
-/// Delete one host's audit events with an id above `floor`, returning how many
-/// went: only what a transfer inserted, never older rows under the same name.
-pub(super) fn delete_auth_events_since_on(
-    conn: &rusqlite::Connection,
-    host_name: &str,
-    floor: i64,
-) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM auth_events WHERE host_name = ?1 AND id > ?2",
-        params![host_name, floor],
-    )?)
 }
 
 /// The checks [`create_host_on`] makes before it inserts, for an import

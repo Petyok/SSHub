@@ -772,7 +772,8 @@ fn move_with_concurrent_edit(
 }
 
 /// [`move_with_concurrent_edit`] with extra source rows made by `setup` (given
-/// the source and `web`'s id) before planning.
+/// the source and `web`'s id) before planning. The destination database is
+/// `dest.db` next to the source's.
 fn move_after_setup_with_concurrent_edit(
     setup: impl FnOnce(&LauncherStore, i64),
     selection: TransferSelection,
@@ -809,7 +810,7 @@ fn move_after_setup_with_concurrent_edit(
         }))),
     };
     secrets.inner.set(&host_key(web), "pw").unwrap();
-    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let mut dest = LauncherStore::open(dir.path().join("dest.db")).unwrap();
     let plan = build_transfer_plan(
         &TransferSnapshot::capture(&src).unwrap(),
         &DestIndex::capture(&dest, "dest").unwrap(),
@@ -1227,6 +1228,38 @@ fn a_tunnel_added_to_a_moving_host_keeps_the_host() {
     let added = &src.find_tunnels_by_label("new-forward").unwrap()[0];
     assert_eq!(added.host_id, Some(web.id));
     assert!(added.auto_connect);
+}
+
+/// Removing a kept host's copy removes the audit events this move copied
+/// there, not one the destination recorded for that name meanwhile.
+#[test]
+fn a_kept_host_leaves_destination_audit_events_it_did_not_copy() {
+    let (result, _src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            audit_hosts: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, path| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            LauncherStore::open(path.with_file_name("dest.db"))
+                .unwrap()
+                .log_auth_event("web", None, "ssh", "ok", "dest meanwhile", None)
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    let events = dest.list_auth_events_for_host("web").unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].note.as_deref(), Some("dest meanwhile"));
 }
 
 #[test]
