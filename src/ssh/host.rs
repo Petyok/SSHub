@@ -128,9 +128,19 @@ pub fn destination_problem(address: &str, username: Option<&str>) -> Option<Stri
     })
 }
 
-/// Build argv for alias connect (`ssh name` via ssh_config).
-pub fn build_ssh_alias_argv(host: &SshHost) -> Vec<String> {
-    vec!["ssh".into(), safe_ssh_target(host.name.clone())]
+/// Build argv for alias connect (`ssh name` via ssh_config). `ssh_config` is
+/// the config the alias was discovered in: ssh must read the same one, or the
+/// alias can resolve to a different destination.
+pub fn build_ssh_alias_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec<String> {
+    let mut argv = vec!["ssh".to_string()];
+    // An explicit `-F` also skips `/etc/ssh/ssh_config`: only pass it when
+    // the config is not the one ssh reads by default.
+    if ssh_config != super::expand_tilde("~/.ssh/config") {
+        argv.push("-F".into());
+        argv.push(ssh_config.to_string_lossy().into_owned());
+    }
+    argv.push(safe_ssh_target(host.name.clone()));
+    argv
 }
 
 /// Make a connection target one ssh cannot read as an **option**.
@@ -159,9 +169,10 @@ pub fn build_mosh_argv(host: &SshHost) -> Vec<String> {
     build_mosh_from_ssh_argv(&build_ssh_argv(host))
 }
 
-/// Build argv for alias connect (`mosh name` via ssh_config).
-pub fn build_mosh_alias_argv(host: &SshHost) -> Vec<String> {
-    vec!["mosh".into(), safe_ssh_target(host.name.clone())]
+/// Build argv for alias connect (`mosh name` via ssh_config); a non-default
+/// `ssh_config` reaches mosh's ssh through `--ssh=`.
+pub fn build_mosh_alias_argv(host: &SshHost, ssh_config: &std::path::Path) -> Vec<String> {
+    build_mosh_from_ssh_argv(&build_ssh_alias_argv(host, ssh_config))
 }
 
 const ACCEPT_NEW_SSH_OPT: &str = "StrictHostKeyChecking=accept-new";
@@ -300,12 +311,72 @@ mod tests {
         );
     }
 
+    fn default_config() -> std::path::PathBuf {
+        crate::ssh::expand_tilde("~/.ssh/config")
+    }
+
     #[test]
     fn build_ssh_alias_argv_uses_host_name() {
         let host = SshHost::new("staging");
         assert_eq!(
-            build_ssh_alias_argv(&host),
+            build_ssh_alias_argv(&host, &default_config()),
             vec!["ssh".to_string(), "staging".to_string()]
+        );
+    }
+
+    #[test]
+    fn alias_argv_reads_the_config_the_alias_came_from() {
+        let host = SshHost::new("dev-lab");
+        let cfg = std::path::Path::new("/profiles/team prod/ssh_config");
+        assert_eq!(
+            build_ssh_alias_argv(&host, cfg),
+            ["ssh", "-F", "/profiles/team prod/ssh_config", "dev-lab"]
+        );
+        assert_eq!(
+            build_mosh_alias_argv(&host, cfg),
+            [
+                "mosh",
+                "--ssh=ssh -F '/profiles/team prod/ssh_config'",
+                "dev-lab"
+            ]
+        );
+        assert_eq!(
+            build_mosh_alias_argv(&host, &default_config()),
+            ["mosh", "dev-lab"]
+        );
+    }
+
+    /// Asked of the real ssh: an alias only the selected config defines
+    /// resolves to that config's destination through the argv we build.
+    #[test]
+    fn alias_argv_resolves_through_the_selected_config_via_real_ssh() {
+        if std::process::Command::new("ssh")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host dev-lab\n    HostName 192.0.2.81\n").unwrap();
+        let argv = build_ssh_alias_argv(&SshHost::new("dev-lab"), &cfg);
+        let out = std::process::Command::new("ssh")
+            .arg("-G")
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l == "hostname 192.0.2.81"),
+            "argv {argv:?} did not read the selected config"
         );
     }
 
@@ -349,7 +420,7 @@ mod tests {
     fn build_mosh_alias_argv_uses_host_name() {
         let host = SshHost::new("staging");
         assert_eq!(
-            build_mosh_alias_argv(&host),
+            build_mosh_alias_argv(&host, &default_config()),
             vec!["mosh".to_string(), "staging".to_string()]
         );
     }
@@ -387,7 +458,7 @@ mod tests {
         host.remote_command = Some("tmux attach".into());
         let argv = build_ssh_argv(&host);
         assert_eq!(without_remote_command(&argv), &["ssh", "prod"]);
-        let alias = build_ssh_alias_argv(&host);
+        let alias = build_ssh_alias_argv(&host, &default_config());
         assert_eq!(without_remote_command(&alias), &alias[..]);
     }
 
@@ -520,7 +591,13 @@ mod tests {
     #[test]
     fn alias_and_mosh_argv_guard_the_target_too() {
         let host = SshHost::new("-oProxyCommand=id");
-        assert_eq!(build_ssh_alias_argv(&host)[1], "ssh://-oProxyCommand=id");
-        assert_eq!(build_mosh_alias_argv(&host)[1], "ssh://-oProxyCommand=id");
+        assert_eq!(
+            build_ssh_alias_argv(&host, &default_config())[1],
+            "ssh://-oProxyCommand=id"
+        );
+        assert_eq!(
+            build_mosh_alias_argv(&host, &default_config())[1],
+            "ssh://-oProxyCommand=id"
+        );
     }
 }

@@ -104,7 +104,13 @@ fn cmd_resolve(ctx: &CliContext, args: &[String]) -> Result<i32> {
         host_usage("resolve requires <name>");
     };
     let entry = ctx.host_by_name(name)?;
-    let resolve = host_resolve_json(entry, &ctx.store, ctx.password_store(), verbose);
+    let resolve = host_resolve_json(
+        entry,
+        &ctx.store,
+        ctx.password_store(),
+        &ctx.profile.ssh_config,
+        verbose,
+    );
     match fmt {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resolve)?),
         OutputFormat::Plain => println!("{}", format_resolve_plain(&resolve)),
@@ -160,8 +166,8 @@ fn cmd_connect(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         eprintln!("sshub: {credential_diag}");
     }
     let base_argv = match (entry.managed(), resolved.as_ref()) {
-        (Some(m), Some(r)) => resolved_session_argv(m, r),
-        _ => session_argv_for_entry(&entry),
+        (Some(m), Some(r)) => resolved_session_argv(m, r, &ctx.profile.ssh_config),
+        _ => session_argv_for_entry(&entry, &ctx.profile.ssh_config),
     };
     let mut argv = prepare_cli_session_argv(base_argv, pending_secret.is_some(), verbose);
     if share_net {

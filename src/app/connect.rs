@@ -44,12 +44,13 @@ impl App {
         let (pending_secret, credential_diag): (Option<crate::session::PendingSecret>, String) =
             resolve_pending_secret(&entry, effective_identity, self.password_store.as_ref());
 
+        let ssh_config = self.ssh_config_path();
         // Interactive SSH asks the TUI before trusting a new host key. The
         // argv itself comes from the resolved (group-inherited) connection
         // when the entry is a managed host.
         let base_argv = match (entry.managed(), resolved.as_ref()) {
-            (Some(m), Some(r)) => resolved_session_argv(m, r),
-            _ => session_argv_for_entry(&entry),
+            (Some(m), Some(r)) => resolved_session_argv(m, r, &ssh_config),
+            _ => session_argv_for_entry(&entry, &ssh_config),
         };
         let session_argv = prepare_session_connect_argv(base_argv, pending_secret.is_some());
 
@@ -265,8 +266,8 @@ impl App {
                     // second Secret Service confirm prompt for a #142 host.
                     let secret = pending_secret.clone();
                     let argv = match resolved.as_ref() {
-                        Some(r) => resolved_session_argv(m, r),
-                        None => ssh_argv_for_entry(&entry),
+                        Some(r) => resolved_session_argv(m, r, &ssh_config),
+                        None => ssh_argv_for_entry(&entry, &ssh_config),
                     };
                     if tx
                         .send(crate::osinfo::OsDetectCmd {

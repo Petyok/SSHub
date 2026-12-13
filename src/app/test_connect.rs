@@ -294,7 +294,11 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_test(steps.clone(), Arc::new(test_runner()), Arc::clone(&cancel));
+        let rx = spawn_test(
+            steps.clone(),
+            Arc::new(test_runner(&self.ssh_config_path())),
+            Arc::clone(&cancel),
+        );
         self.test_run = Some(TestRun {
             owner,
             title,
@@ -809,7 +813,11 @@ mod tests {
                 Err(_) => true,
                 Ok(r) => {
                     if r.jump_error.is_none() {
-                        run_ssh(&crate::app::resolved_session_argv(h, &r));
+                        run_ssh(&crate::app::resolved_session_argv(
+                            h,
+                            &r,
+                            &app.ssh_config_path(),
+                        ));
                     }
                     r.jump_error.is_some()
                 }
@@ -823,7 +831,11 @@ mod tests {
         for h in &hosts {
             let r = crate::store::ResolvedConnection::from_stored(h);
             if r.jump_error.is_none() {
-                run_ssh(&crate::app::resolved_session_argv(h, &r));
+                run_ssh(&crate::app::resolved_session_argv(
+                    h,
+                    &r,
+                    &app.ssh_config_path(),
+                ));
             }
         }
 

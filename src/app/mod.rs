@@ -1240,6 +1240,17 @@ impl App {
             .or_else(|| config::data_dir().ok())
     }
 
+    /// The ssh config this profile's hosts were discovered in: alias connects
+    /// must hand ssh the same one. Apps built without a profile (unit tests
+    /// injecting deps) use the default resolver's.
+    pub fn ssh_config_path(&self) -> std::path::PathBuf {
+        match self.profile.as_ref() {
+            Some(p) => p.ssh_config.clone(),
+            None => crate::ssh::ssh_config_path()
+                .unwrap_or_else(|_| crate::ssh::expand_tilde("~/.ssh/config")),
+        }
+    }
+
     /// Refresh the auth events cache if more than 10 seconds have elapsed.
     pub fn refresh_auth_cache(&mut self) {
         if self.auth_cache_updated.elapsed() > std::time::Duration::from_secs(10) {

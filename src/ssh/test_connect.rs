@@ -154,16 +154,15 @@ fn offers_interactive_auth(stderr: &str) -> bool {
 
 /// The runner test connect uses: key/agent only unless the step has a stored
 /// secret, no `accept-new`, and the whole process group dies on cancel.
-pub fn test_runner() -> SshCommandRunner {
+/// `user_config` is the profile's selected ssh config, `Include`d by each
+/// step's isolated config.
+pub fn test_runner(user_config: &std::path::Path) -> SshCommandRunner {
     SshCommandRunner {
         connect_timeout_secs: STEP_CONNECT_TIMEOUT_SECS,
         run_timeout: STEP_RUN_TIMEOUT,
         accept_new_host_keys: false,
         kill_process_group: true,
-        isolated_config: Some(
-            crate::ssh::ssh_config_path()
-                .unwrap_or_else(|_| crate::ssh::expand_tilde("~/.ssh/config")),
-        ),
+        isolated_config: Some(user_config.to_path_buf()),
     }
 }
 

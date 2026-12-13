@@ -439,6 +439,7 @@ impl App {
     }
 
     pub(crate) fn ssh_argv_for_key_push(&self, entry: &HostEntry, remote_cmd: &str) -> Vec<String> {
+        let ssh_config = self.ssh_config_path();
         let mut base_argv = match entry {
             HostEntry::Managed(m) => {
                 // Group defaults apply to key pushes too; a resolution
@@ -450,7 +451,7 @@ impl App {
                 let mut ssh_host = ssh_host;
                 ssh_host.remote_command = None;
                 if m.source == HostSource::SshConfig {
-                    crate::ssh::build_ssh_alias_argv(&ssh_host)
+                    crate::ssh::build_ssh_alias_argv(&ssh_host, &ssh_config)
                 } else {
                     crate::ssh::build_ssh_argv(&ssh_host)
                 }
@@ -458,7 +459,7 @@ impl App {
             HostEntry::Legacy { host, .. } => {
                 let mut ssh_host = host.clone();
                 ssh_host.remote_command = None;
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, &ssh_config)
             }
         };
         // An alias whose ssh_config sets `RemoteCommand` makes ssh refuse the

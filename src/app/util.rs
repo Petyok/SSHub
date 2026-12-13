@@ -261,18 +261,19 @@ pub(crate) fn session_meta_for_entry(entry: &HostEntry) -> crate::session::Sessi
     }
 }
 
-/// Build the bare `mosh` argv for a host entry.
-pub fn mosh_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+/// Build the bare `mosh` argv for a host entry. `ssh_config` is the profile's
+/// selected config, the one an alias resolves in.
+pub fn mosh_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry {
         HostEntry::Managed(m) => {
             let ssh_host = managed_to_ssh_host(m);
             if m.source == HostSource::SshConfig {
-                crate::ssh::build_mosh_alias_argv(&ssh_host)
+                crate::ssh::build_mosh_alias_argv(&ssh_host, ssh_config)
             } else {
                 crate::ssh::build_mosh_argv(&ssh_host)
             }
         }
-        HostEntry::Legacy { host, .. } => crate::ssh::build_mosh_alias_argv(host),
+        HostEntry::Legacy { host, .. } => crate::ssh::build_mosh_alias_argv(host, ssh_config),
     }
 }
 
@@ -384,20 +385,21 @@ fn keep_login_shell(argv: &mut [String]) {
 pub fn resolved_session_argv(
     m: &ManagedHost,
     resolved: &crate::store::ResolvedConnection,
+    ssh_config: &std::path::Path,
 ) -> Vec<String> {
     let ssh_host = resolved_to_ssh_host(m, resolved);
     let alias = m.source == HostSource::SshConfig;
     match resolved.transport {
         crate::session_transport::SessionTransport::Ssh => {
             if alias {
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, ssh_config)
             } else {
                 crate::ssh::build_ssh_argv(&ssh_host)
             }
         }
         crate::session_transport::SessionTransport::Mosh => {
             if alias {
-                crate::ssh::build_mosh_alias_argv(&ssh_host)
+                crate::ssh::build_mosh_alias_argv(&ssh_host, ssh_config)
             } else {
                 crate::ssh::build_mosh_argv(&ssh_host)
             }
@@ -408,10 +410,10 @@ pub fn resolved_session_argv(
 /// Build session argv (`ssh` or `mosh`) from the stored transport setting.
 /// Prefer [`resolved_session_argv`] on connect paths: this stored-only
 /// variant misses a group-level transport default.
-pub fn session_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+pub fn session_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry.session_transport() {
-        crate::session_transport::SessionTransport::Ssh => ssh_argv_for_entry(entry),
-        crate::session_transport::SessionTransport::Mosh => mosh_argv_for_entry(entry),
+        crate::session_transport::SessionTransport::Ssh => ssh_argv_for_entry(entry, ssh_config),
+        crate::session_transport::SessionTransport::Mosh => mosh_argv_for_entry(entry, ssh_config),
     }
 }
 
@@ -422,17 +424,17 @@ pub fn session_argv_for_entry(entry: &HostEntry) -> Vec<String> {
 /// - SSH-config-sourced hosts: alias-only argv via `build_ssh_alias_argv` so
 ///   ssh inherits all options from the user's config.
 /// - Legacy entries (ssh_config only, not in launcher DB): alias-only argv.
-pub fn ssh_argv_for_entry(entry: &HostEntry) -> Vec<String> {
+pub fn ssh_argv_for_entry(entry: &HostEntry, ssh_config: &std::path::Path) -> Vec<String> {
     match entry {
         HostEntry::Managed(m) => {
             let ssh_host = managed_to_ssh_host(m);
             if m.source == HostSource::SshConfig {
-                crate::ssh::build_ssh_alias_argv(&ssh_host)
+                crate::ssh::build_ssh_alias_argv(&ssh_host, ssh_config)
             } else {
                 crate::ssh::build_ssh_argv(&ssh_host)
             }
         }
-        HostEntry::Legacy { host, .. } => crate::ssh::build_ssh_alias_argv(host),
+        HostEntry::Legacy { host, .. } => crate::ssh::build_ssh_alias_argv(host, ssh_config),
     }
 }
 

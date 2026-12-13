@@ -119,8 +119,8 @@ pub fn run(ctx: &mut CliContext, args: &[String]) -> Result<i32> {
         resolved.as_ref().and_then(|r| r.proxy_jump.as_deref()),
     );
     let base_argv = match (entry.managed(), resolved.as_ref()) {
-        (Some(m), Some(r)) => resolved_session_argv(m, r),
-        _ => session_argv_for_entry(&entry),
+        (Some(m), Some(r)) => resolved_session_argv(m, r, &ctx.profile.ssh_config),
+        _ => session_argv_for_entry(&entry, &ctx.profile.ssh_config),
     };
     let argv = exec_argv(
         prepare_cli_connect_argv(base_argv, pending_secret.is_some(), verbose),

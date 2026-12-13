@@ -2,6 +2,10 @@ use super::*;
 use crate::session_transport::SessionTransport;
 use crate::store::{HostSource, NewHost};
 
+fn default_ssh_config() -> std::path::PathBuf {
+    crate::ssh::expand_tilde("~/.ssh/config")
+}
+
 #[test]
 pub(crate) fn session_argv_uses_mosh_when_transport_set() {
     let store = test_store();
@@ -11,7 +15,7 @@ pub(crate) fn session_argv_uses_mosh_when_transport_set() {
     let managed = store.create_host(&nh).unwrap();
     let entry = HostEntry::from_managed(managed);
 
-    let argv = session_argv_for_entry(&entry);
+    let argv = session_argv_for_entry(&entry, &default_ssh_config());
     assert_eq!(argv.first().map(String::as_str), Some("mosh"));
     assert!(argv.iter().any(|a| a.starts_with("--ssh=")));
     assert!(argv.iter().any(|a| a.contains("10.0.0.1")));
@@ -25,8 +29,34 @@ pub(crate) fn session_argv_stays_ssh_by_default() {
         .unwrap();
     let entry = HostEntry::from_managed(managed);
 
-    let argv = session_argv_for_entry(&entry);
+    let argv = session_argv_for_entry(&entry, &default_ssh_config());
     assert_eq!(argv.first().map(String::as_str), Some("ssh"));
+}
+
+#[test]
+pub(crate) fn an_alias_is_run_against_the_profiles_ssh_config() {
+    // The profile discovered `dev-lab` in its own ssh config; key push (and
+    // every other alias argv) must hand ssh that config, not ~/.ssh/config.
+    let mut app = crate::app::tests::test_app(vec![("dev-lab", host("dev-lab"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("ssh_config");
+    app.profile = Some(crate::profile::ProfilePaths {
+        data_root: dir.path().to_path_buf(),
+        id: "test".into(),
+        name: "team-prod".into(),
+        config_file: dir.path().join("config.toml"),
+        ssh_config: cfg.clone(),
+        root: dir.path().to_path_buf(),
+        compat: false,
+    });
+    let entry = app.hosts[0].clone();
+    let argv = app.ssh_argv_for_key_push(&entry, "true");
+    let at = argv
+        .iter()
+        .position(|a| a == "-F")
+        .unwrap_or_else(|| panic!("no -F in {argv:?}"));
+    assert_eq!(argv[at + 1], cfg.to_string_lossy());
+    assert!(at < argv.iter().position(|a| a == "dev-lab").unwrap());
 }
 
 #[test]
@@ -36,7 +66,7 @@ pub(crate) fn legacy_host_mosh_uses_alias_argv() {
     let mut entry = HostEntry::new(host);
     legacy_meta(&mut entry).transport = SessionTransport::Mosh;
 
-    let argv = session_argv_for_entry(&entry);
+    let argv = session_argv_for_entry(&entry, &default_ssh_config());
     assert_eq!(argv, vec!["mosh".to_string(), "roam".to_string()]);
 }
 
@@ -49,7 +79,7 @@ pub(crate) fn ssh_config_managed_mosh_uses_alias() {
     let managed = store.create_host(&nh).unwrap();
     let entry = HostEntry::from_managed(managed);
 
-    let argv = session_argv_for_entry(&entry);
+    let argv = session_argv_for_entry(&entry, &default_ssh_config());
     assert_eq!(argv, vec!["mosh".to_string(), "cfg".to_string()]);
 }
 
@@ -61,7 +91,8 @@ pub(crate) fn mosh_managed_accept_new_when_stored_secret() {
     nh.port = Some(2222);
     let entry = HostEntry::from_managed(store.create_host(&nh).unwrap());
 
-    let argv = prepare_session_connect_argv(session_argv_for_entry(&entry), true);
+    let argv =
+        prepare_session_connect_argv(session_argv_for_entry(&entry, &default_ssh_config()), true);
     assert_eq!(argv.first().map(String::as_str), Some("mosh"));
     assert!(
         argv.iter()
@@ -77,7 +108,8 @@ pub(crate) fn mosh_alias_accept_new_when_stored_secret() {
     let mut entry = HostEntry::new(host);
     legacy_meta(&mut entry).transport = SessionTransport::Mosh;
 
-    let argv = prepare_session_connect_argv(session_argv_for_entry(&entry), true);
+    let argv =
+        prepare_session_connect_argv(session_argv_for_entry(&entry, &default_ssh_config()), true);
     assert_eq!(
         argv,
         vec![
@@ -95,7 +127,8 @@ pub(crate) fn mosh_skips_accept_new_without_stored_secret() {
     nh.transport = Some(SessionTransport::Mosh);
     let entry = HostEntry::from_managed(store.create_host(&nh).unwrap());
 
-    let argv = prepare_session_connect_argv(session_argv_for_entry(&entry), false);
+    let argv =
+        prepare_session_connect_argv(session_argv_for_entry(&entry, &default_ssh_config()), false);
     assert!(!argv.iter().any(|a| a.contains("accept-new")));
 }
 
@@ -127,7 +160,7 @@ pub(crate) fn connect_argv_uses_group_inherited_values() {
     let resolved = store.resolve_connection(&managed).unwrap();
     assert_eq!(resolved.port, 2222);
     assert_eq!(resolved.username.as_deref(), Some("deploy"));
-    let argv = resolved_session_argv(&managed, &resolved);
+    let argv = resolved_session_argv(&managed, &resolved, &default_ssh_config());
     assert_eq!(
         argv,
         vec![
@@ -174,7 +207,7 @@ pub(crate) fn connect_argv_expands_launcher_only_jump_hops() {
         resolved.proxy_jump.as_deref(),
         Some("jump-2,dns.example.com")
     );
-    let argv = resolved_session_argv(&managed, &resolved);
+    let argv = resolved_session_argv(&managed, &resolved, &default_ssh_config());
     let at = argv.iter().position(|a| a == "-J").unwrap();
     assert_eq!(argv[at + 1], want);
 
