@@ -376,8 +376,8 @@ pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> 
 ///
 /// Known limitations (acceptable for the v1 CLI, single-user local use):
 /// - The stale-PID and port-bound checks are best-effort with no advisory
-///   lock, so two near-simultaneous `tunnel start <id>` invocations can race
-///   between the checks and the PID write and leak one ssh child.
+///   lock; of two near-simultaneous `tunnel start <id>` invocations, the one
+///   that loses the exclusive PID write stops its ssh child and fails.
 /// - A pid file written before start times were recorded is trusted only while
 ///   its pid is an `ssh` process (see [`tunnel_pid_alive`]).
 pub fn spawn_detached_tunnel(
@@ -414,9 +414,17 @@ pub fn spawn_detached_tunnel(
         cmd.env(askpass::READ_ONCE_ENV, "1");
     }
     let staged = staged.map(|(guard, _)| guard);
-    let child = cmd.spawn().context("spawn tunnel ssh")?;
+    let mut child = cmd.spawn().context("spawn tunnel ssh")?;
     let pid = child.id();
-    write_tunnel_pid(&pid_path, pid)?;
+    // A start reported as failed must not leave its ssh running untracked.
+    let abort = |child: &mut std::process::Child, e: anyhow::Error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(e)
+    };
+    if let Err(e) = write_tunnel_pid(&pid_path, pid) {
+        return abort(&mut child, e);
+    }
     if let Some(staged) = staged {
         // ssh outlives this process and asks for the secret later (#144): leave
         // the file to it (the helper deletes it once read) and record it, so
@@ -425,7 +433,11 @@ pub fn spawn_detached_tunnel(
         let path = staged.outlive();
         if let Err(e) = fs::write(staged_secret_record(&pid_path), path.as_os_str().as_bytes()) {
             askpass::remove_outlived(&path);
-            return Err(e).context("record staged tunnel secret");
+            let _ = remove_tunnel_pid(&pid_path);
+            return abort(
+                &mut child,
+                anyhow::Error::new(e).context("record staged tunnel secret"),
+            );
         }
     }
     Ok(pid)
@@ -665,6 +677,62 @@ mod tests {
         let _ = other.kill();
         let _ = other.wait();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_start_that_fails_after_spawn_leaves_no_ssh_running() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        // Accepts and never speaks: ssh waits for the banner, alive until killed.
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let local_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let mut nh = crate::store::NewHost::launcher("dest-1", "127.0.0.1");
+        nh.port = Some(server.local_addr().unwrap().port());
+        let host = store.create_host(&nh).unwrap();
+        let tunnel = Tunnel {
+            id: 7,
+            host_id: Some(host.id),
+            tunnel_type: TunnelType::Local,
+            local_port,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let data = tempfile::tempdir().unwrap();
+        let pid_dir = ensure_tunnel_pid_dir(data.path()).unwrap();
+        // The staged-secret record cannot be written: the start fails after
+        // ssh was spawned.
+        fs::create_dir(staged_secret_record(&tunnel_pid_path(&pid_dir, 7))).unwrap();
+        let secret = PendingSecret::Password("pw".into());
+        let result = spawn_detached_tunnel(
+            &tunnel,
+            &host,
+            &ResolvedConnection::from_stored(&host),
+            Some(&secret),
+            &[],
+            data.path(),
+        );
+        assert!(result.is_err());
+
+        let spec = format!("{local_port}:localhost:80");
+        let running = fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            fs::read(e.path().join("cmdline"))
+                .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == spec.as_bytes()))
+        });
+        assert!(!running, "the failed start left its ssh running");
+        drop(server);
+    }
+
     #[test]
     fn a_tunnel_through_an_invalid_stored_jump_is_refused_not_run_direct() {
         // `from_stored` drops the bad jump from the argv, so the tunnel
