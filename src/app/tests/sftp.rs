@@ -312,6 +312,65 @@ fn failed_relay_is_not_restarted_by_the_trailing_completion() {
     );
 }
 
+/// Regression: stopping a relay always expected one more `QueueDone`, even
+/// from a worker that was gone and never sent it. The next run's real
+/// completion was eaten instead, leaving the browser busy (and the left pane
+/// pinned) for good.
+#[test]
+fn a_relay_stopped_with_its_worker_gone_does_not_eat_the_next_completion() {
+    use crate::sftp::model::{Direction, Phase, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let item = |direction, name: &str| QueuedTransfer {
+        direction,
+        src: format!("/src/{name}").into(),
+        dst: format!("/dst/{name}").into(),
+        name: name.into(),
+        is_dir: false,
+    };
+    let plain_run_settles = |app: &mut App| {
+        app.sftp.as_mut().unwrap().queue = vec![item(Direction::Download, "b.bin")];
+        app.sftp_run_queue();
+        assert_eq!(app.sftp.as_ref().unwrap().phase, Phase::Running);
+        app.apply_sftp_event(SftpEvent::TransferDone(0));
+        app.apply_sftp_event(SftpEvent::QueueDone);
+        assert_eq!(app.sftp.as_ref().unwrap().phase, Phase::Browsing);
+    };
+
+    // The left server drops while its worker fetches the first leg.
+    let mut app = test_app(vec![]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item(Direction::Upload, "a.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    assert!(app.sftp_relay.is_some());
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    assert!(app.sftp_relay.is_none());
+    plain_run_settles(&mut app);
+
+    // A leg fails and the session is closed before its `QueueDone` arrives.
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue = vec![item(Direction::Download, "a.bin")];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    app.apply_sftp_event(SftpEvent::Error("write error".into()));
+    app.sftp_disconnect();
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    app.sftp = Some(SftpState::new("/srv", "/data"));
+    plain_run_settles(&mut app);
+}
+
 /// A plain (non-relayed) run that reports an error stops there too, instead of
 /// rolling whatever is left into another pass that fails the same way.
 #[test]

@@ -934,6 +934,7 @@ impl App {
         self.sftp = Some(state);
         self.sftp_tx = Some(tx);
         self.sftp_rx = Some(rx);
+        self.sftp_swallow_done = 0;
         self.sftp_host = Some(entry.name().to_string());
         self.apply_saved_hidden();
         // Slide the "connecting…" layer in from the right over the picker (#35).
@@ -1033,6 +1034,7 @@ impl App {
         let _ = tx.send(SftpCommand::ListDir(Side::Remote, cwd.clone()));
         self.sftp_tx2 = Some(tx);
         self.sftp_rx2 = Some(rx);
+        self.sftp_swallow_done2 = 0;
         if let Some(s) = self.sftp.as_mut() {
             s.left_host = Some(entry.name().to_string());
             s.left_connecting = true;
@@ -1070,12 +1072,9 @@ impl App {
         if self.sftp_queue_pins_left_pane() {
             return;
         }
-        // Any relay in flight has one end on the server we're dropping.
-        if self.sftp_relay.is_some() {
-            self.sftp_relay_abort("second host disconnected — transfer stopped");
-        }
         self.sftp_tx2 = None;
         self.sftp_rx2 = None;
+        self.sftp_swallow_done2 = 0;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_local_dir(&cwd);
         if let Some(s) = self.sftp.as_mut() {
@@ -1251,7 +1250,7 @@ impl App {
             .map(|tx| tx.send(SftpCommand::RunQueue(vec![cmd])).is_ok())
             .unwrap_or(false);
         if !sent {
-            self.sftp_relay_abort("not connected — transfer stopped");
+            self.sftp_relay_abort("not connected — transfer stopped", false);
         }
     }
 
@@ -1320,24 +1319,48 @@ impl App {
         }
     }
 
-    /// Consume one owed trailing `QueueDone`, if any. Returns whether this
-    /// event was one of them and should be ignored.
-    fn sftp_take_swallowed_done(&mut self) -> bool {
-        if self.sftp_swallow_done == 0 {
+    /// `QueueDone` events still owed by the worker of `side`'s pane.
+    fn sftp_swallow(&mut self, side: Side) -> &mut usize {
+        match side {
+            Side::Remote => &mut self.sftp_swallow_done,
+            Side::Local => &mut self.sftp_swallow_done2,
+        }
+    }
+
+    /// Consume one owed trailing `QueueDone` from `side`'s worker, if any.
+    /// Returns whether this event was one of them and should be ignored.
+    fn sftp_take_swallowed_done(&mut self, side: Side) -> bool {
+        let owed = self.sftp_swallow(side);
+        if *owed == 0 {
             return false;
         }
-        self.sftp_swallow_done -= 1;
+        *owed -= 1;
         true
     }
 
+    /// The pane whose worker runs the relay's current leg.
+    fn sftp_relay_leg_side(&self) -> Option<Side> {
+        let relay = self.sftp_relay.as_ref()?;
+        // `Download` means right-to-left, so the source is the right pane.
+        let from_right = relay.items.front()?.direction == Direction::Download;
+        Some(match (relay.leg, from_right) {
+            (RelayLeg::Fetching, true) | (RelayLeg::Pushing, false) => Side::Remote,
+            _ => Side::Local,
+        })
+    }
+
     /// Stop a relay part-way with a notice, leaving whatever hasn't moved in
-    /// the queue so it can be retried.
-    fn sftp_relay_abort(&mut self, msg: &str) {
+    /// the queue so it can be retried. `leg_alive`: the current leg's worker
+    /// still runs it, so its `QueueDone` is still to come.
+    fn sftp_relay_abort(&mut self, msg: &str, leg_alive: bool) {
+        // The leg that failed still owes us a `QueueDone`; swallow it (unless
+        // its worker is gone and never sends it), and tell both workers to
+        // stop in case one is still grinding through a tree.
+        if let Some(side) = self.sftp_relay_leg_side().filter(|_| leg_alive) {
+            *self.sftp_swallow(side) += 1;
+        }
         // Dropping the relay drops its scratch directory with it.
         self.sftp_relay = None;
-        // The leg that failed still owes us a `QueueDone`; swallow it, and tell
-        // both workers to stop in case one is still grinding through a tree.
-        self.sftp_swallow_done += 1;
         for tx in [self.sftp_tx.as_ref(), self.sftp_tx2.as_ref()]
             .into_iter()
             .flatten()
@@ -1410,6 +1433,9 @@ impl App {
         self.sftp_host = None;
         self.sftp_tx2 = None;
         self.sftp_rx2 = None;
+        // Their workers are gone; nothing they owed will arrive.
+        self.sftp_swallow_done = 0;
+        self.sftp_swallow_done2 = 0;
     }
 
     /// An async connect failure lands whenever the handshake gives up, so it
@@ -1447,7 +1473,8 @@ impl App {
                 // pane stuck on a server that never answered. Anything staged
                 // or running meanwhile pointed at that server, so it goes too.
                 if self.sftp_relay.is_some() {
-                    self.sftp_relay_abort("second host disconnected — transfer stopped");
+                    let leg_alive = self.sftp_relay_leg_side() == Some(Side::Remote);
+                    self.sftp_relay_abort("second host disconnected — transfer stopped", leg_alive);
                 }
                 if let Some(s) = self.sftp.as_mut() {
                     s.queue.clear();
@@ -1467,7 +1494,7 @@ impl App {
             SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
-                self.sftp_relay_abort(&msg);
+                self.sftp_relay_abort(&msg, true);
                 self.sftp_refresh_panes();
             }
             SftpEvent::Error(msg) => {
@@ -1479,7 +1506,7 @@ impl App {
             }
             // This worker only ever runs one leg of a relay at a time.
             SftpEvent::QueueDone => {
-                if !self.sftp_take_swallowed_done() {
+                if !self.sftp_take_swallowed_done(Side::Local) {
                     self.sftp_relay_queue_done();
                 }
             }
@@ -1560,7 +1587,7 @@ impl App {
                     s.transfer_done(index);
                 }
             }
-            SftpEvent::QueueDone if self.sftp_take_swallowed_done() => {}
+            SftpEvent::QueueDone if self.sftp_take_swallowed_done(Side::Remote) => {}
             SftpEvent::QueueDone if self.sftp_relay.is_some() => {
                 self.sftp_relay_queue_done();
             }
@@ -1593,7 +1620,7 @@ impl App {
             SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
-                self.sftp_relay_abort(&msg);
+                self.sftp_relay_abort(&msg, true);
                 self.sftp_refresh_panes();
             }
             SftpEvent::Error(msg) => {
