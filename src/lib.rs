@@ -77,7 +77,8 @@ pub struct PurgeReport {
     /// The database files actually removed.
     pub removed: Vec<std::path::PathBuf>,
     /// Secret entries cleared: one per host and identity row (absent ones
-    /// included, a delete of nothing succeeds).
+    /// included, a delete of nothing succeeds). Zero when the keyring was not
+    /// reachable: only `credentials.json` was cleaned, a warning says so.
     pub secrets_deleted: usize,
     /// What the purge could not clean up, for the user to read.
     pub warnings: Vec<String>,
@@ -124,7 +125,9 @@ pub fn purge_profile_database_with(
                     .delete(key)
                     .with_context(|| format!("remove stored secret {key}"))?;
             }
-            report.secrets_deleted = keys.len();
+            if opened.keyring {
+                report.secrets_deleted = keys.len();
+            }
         }
         Err(e) => report.warnings.push(format!(
             "could not read the database to find its stored secrets ({e:#}); saved passwords \
@@ -862,6 +865,28 @@ mod tests {
         assert_eq!(report.removed, [paths.launcher_db()]);
         assert_eq!(report.secrets_deleted, 0);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    }
+
+    /// Without the keyring only `credentials.json` is cleaned: the purge warns
+    /// and does not also claim the secrets were deleted.
+    #[test]
+    fn purge_without_the_keyring_warns_instead_of_claiming_deletion() {
+        use crate::store::{LauncherStore, NewHost};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = compat_profile(&dir);
+        LauncherStore::open(paths.launcher_db())
+            .unwrap()
+            .create_host(&NewHost::launcher("dev-lab", "192.0.2.10"))
+            .unwrap();
+        let report = purge_profile_database_with(&paths, || credentials::OpenedStore {
+            keyring: false,
+            ..file_store(&dir)
+        })
+        .unwrap();
+        assert!(!report.removed.is_empty());
+        assert_eq!(report.secrets_deleted, 0);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("keyring"));
     }
 
     #[test]
