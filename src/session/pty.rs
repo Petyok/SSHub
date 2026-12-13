@@ -382,14 +382,13 @@ impl PtyRuntime {
         self.child.as_ref()?.process_id()
     }
 
-    /// Reap a child that has already exited. Prevents zombies while the
-    /// [`Session`] object stays alive in a detached tab.
-    pub fn reap_child(&mut self) -> Option<portable_pty::ExitStatus> {
-        if let Some(mut child) = self.child.take() {
-            child.wait().ok()
-        } else {
-            None
-        }
+    /// Reap the child if it has exited, without waiting: a closed PTY does not
+    /// mean the process is gone, and this runs on the frame loop. Prevents
+    /// zombies while the [`Session`] object stays alive in a detached tab.
+    pub fn try_reap(&mut self) -> Option<portable_pty::ExitStatus> {
+        let status = self.child.as_mut()?.try_wait().ok()??;
+        self.child = None;
+        Some(status)
     }
 
     pub(super) fn terminate_child(&mut self) {
