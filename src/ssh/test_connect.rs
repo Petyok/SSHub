@@ -171,17 +171,19 @@ pub fn test_runner(user_config: &std::path::Path) -> SshCommandRunner {
 /// what keeps a wildcard `ProxyCommand` of the user's from running in the `-W`
 /// helper of a `-J` hop. With a stored secret the hops may prompt (askpass
 /// answers them); without one nothing may.
-pub fn isolated_config(user_config: &std::path::Path, askpass: bool) -> String {
-    let mut text = format!(
-        "Host *\n    ProxyCommand none\n    BatchMode {}\n    StrictHostKeyChecking yes\n    UpdateHostKeys no\n",
-        if askpass { "no" } else { "yes" }
-    );
-    let path = user_config.to_string_lossy();
-    // No way to quote these in ssh_config: leave the user's config out.
-    if !path.contains(['"', '\n', '\r']) {
-        text.push_str(&format!("Include \"{path}\"\n"));
-    }
-    text
+///
+/// `Include` expands globs and cannot quote every path, so an awkward path is
+/// included through the same plain link a connection's `-F` gets. Without
+/// one the step is refused: it would read no config and could reach another
+/// destination than a connection.
+pub fn isolated_config(user_config: &std::path::Path, askpass: bool) -> Result<String, String> {
+    let path = super::config_wrapper::linked_config_path(user_config)
+        .map_err(|e| format!("ssh config {}: {e}", user_config.display()))?;
+    Ok(format!(
+        "Host *\n    ProxyCommand none\n    BatchMode {}\n    StrictHostKeyChecking yes\n    UpdateHostKeys no\nInclude \"{}\"\n",
+        if askpass { "no" } else { "yes" },
+        path.display()
+    ))
 }
 
 /// Run `steps` in order on a worker thread; `cancel` stops it and kills the
@@ -709,9 +711,82 @@ mod tests {
         );
     }
 
+    /// What a test step's ssh reads for `dest-1` through the isolated config
+    /// of `user_config`.
+    fn step_reads(user_config: &std::path::Path) -> Result<(i32, String, String), String> {
+        let runner = SshCommandRunner {
+            isolated_config: Some(user_config.to_path_buf()),
+            ..SshCommandRunner::new()
+        };
+        let argv = ["ssh", "-G", "dest-1"].map(String::from);
+        runner.run(&argv, "true", None, &AtomicBool::new(false))
+    }
+
+    /// Asked of the real ssh: a step reads the selected config itself, also
+    /// when `Include` would glob its path or a lossy copy of it would name
+    /// another file.
+    #[cfg(unix)]
     #[test]
-    fn a_config_path_that_cannot_be_quoted_is_left_out_of_the_include() {
-        assert!(!isolated_config(std::path::Path::new("/a\"b"), false).contains("Include"));
-        assert!(isolated_config(std::path::Path::new("/h"), true).contains("BatchMode no"));
+    fn a_test_step_reads_an_awkward_config_path_like_a_connection() {
+        use std::os::unix::ffi::OsStrExt;
+        if !have_ssh() {
+            return;
+        }
+        // The links go to the runtime dir: one of the child's own.
+        let runtime = tempfile::tempdir().unwrap();
+        if !crate::ssh::test_in_child(
+            "ssh::test_connect::tests::a_test_step_reads_an_awkward_config_path_like_a_connection",
+            &[("XDG_RUNTIME_DIR", Some(runtime.path().as_os_str()))],
+        ) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let write = |dir: &std::ffi::OsStr, host: &str| {
+            let dir = root.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let cfg = dir.join("ssh_config");
+            std::fs::write(&cfg, format!("Host dest-1\n    HostName {host}\n")).unwrap();
+            cfg
+        };
+        // Where `Include` globbing `[b]` would land.
+        write("ab c".as_ref(), "192.0.2.10");
+        for dir in [
+            std::ffi::OsStr::new("a[b] c"),
+            std::ffi::OsStr::from_bytes(b"x\xff y"),
+        ] {
+            let cfg = write(dir, "192.0.2.9");
+            let (code, stdout, stderr) = step_reads(&cfg).unwrap();
+            assert_eq!(code, 0, "{cfg:?}: {stderr}");
+            assert!(
+                stdout.contains("\nhostname 192.0.2.9\n"),
+                "{cfg:?}: {stdout}"
+            );
+        }
+    }
+
+    /// No runtime dir to link an awkward path in: the step is refused, not
+    /// run against no config at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_step_whose_config_cannot_be_linked_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced = tmp.path().join("t d");
+        std::fs::create_dir(&spaced).unwrap();
+        if !crate::ssh::test_in_child(
+            "ssh::test_connect::tests::a_test_step_whose_config_cannot_be_linked_is_refused",
+            &[
+                ("XDG_RUNTIME_DIR", None),
+                ("TMPDIR", Some(spaced.as_os_str())),
+            ],
+        ) {
+            return;
+        }
+        let cfg = spaced.join("ssh_config");
+        std::fs::write(&cfg, "Host dest-1\n    HostName 192.0.2.9\n").unwrap();
+        let err = step_reads(&cfg).unwrap_err();
+        assert!(err.contains("ssh config"), "{err}");
+        assert!(isolated_config(std::path::Path::new("/h"), true)
+            .unwrap()
+            .contains("BatchMode no"));
     }
 }

@@ -251,7 +251,7 @@ impl CommandRunner for SshCommandRunner {
         // Kept alive until the child has exited: ssh re-reads it for each hop.
         let mut _config = None;
         if let Some(user_config) = &self.isolated_config {
-            let text = crate::ssh::test_connect::isolated_config(user_config, askpass);
+            let text = crate::ssh::test_connect::isolated_config(user_config, askpass)?;
             let file = tempfile::Builder::new()
                 .prefix("sshub-test-")
                 .suffix(".conf")
