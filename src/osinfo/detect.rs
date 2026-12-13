@@ -45,8 +45,8 @@ pub enum OsDetectEvent {
 /// How the probe is executed. Abstracted so tests can inject canned output
 /// without spawning ssh.
 pub trait ProbeRunner: Send {
-    /// Run the probe for `argv` and return the combined stdout on success, or
-    /// `None` on any failure (spawn error, non-zero exit).
+    /// Run the probe for `argv` and return its stdout once the remote command
+    /// ran, or `None` when it did not (spawn error, ssh's own failure).
     fn run(
         &self,
         argv: &[String],
@@ -67,12 +67,18 @@ impl ProbeRunner for SshProbeRunner {
         hops: &[HopSecret],
     ) -> Option<String> {
         let (mut cmd, _askpass) = probe_command(argv, secret, hops).ok()??;
-        let output = cmd.output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        remote_stdout(cmd.output().ok()?)
     }
+}
+
+/// The probe's stdout unless ssh itself failed (exit 255, or killed). Any
+/// other status is the remote command's: a device with neither
+/// `/etc/os-release` nor `uname` answers the same way every time.
+fn remote_stdout(output: std::process::Output) -> Option<String> {
+    if output.status.code().is_none_or(|code| code == 255) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Build the probe `ssh` command for a session `argv`, with `secret` and the
@@ -216,6 +222,21 @@ mod tests {
             _ => panic!("expected a Detected event"),
         }
         assert!(rx.recv().is_err(), "no further events after Sender drops");
+    }
+
+    #[test]
+    fn only_ssh_failing_itself_fails_the_probe() {
+        let run =
+            |script: &str| remote_stdout(Command::new("sh").args(["-c", script]).output().unwrap());
+        // The remote shell found neither command: an answer, unrecognised.
+        assert_eq!(
+            run("echo 'sh: uname: not found' >&2; exit 127"),
+            Some(String::new())
+        );
+        assert_eq!(run("echo Linux; exit 1"), Some("Linux\n".into()));
+        // Connect, host key or auth failure.
+        assert_eq!(run("exit 255"), None);
+        assert_eq!(run("kill -9 $$"), None);
     }
 
     /// Asked of the real ssh (`-G` resolves the argv, connects nowhere): the
