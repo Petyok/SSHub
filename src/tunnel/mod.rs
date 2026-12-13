@@ -134,6 +134,8 @@ fn read_stderr_lines(r: impl std::io::BufRead, buf: &Mutex<String>) {
 
 struct TunnelProcess {
     child: Child,
+    /// The definition the child was started with.
+    tunnel: Tunnel,
     started_at: Instant,
     status: TunnelStatus,
     /// True until the child survives [`TunnelReconnectConfig::stable_secs`].
@@ -220,6 +222,7 @@ impl TunnelManager {
             tunnel.id,
             TunnelProcess {
                 child,
+                tunnel: tunnel.clone(),
                 started_at: Instant::now(),
                 status: TunnelStatus::Up,
                 proving: true,
@@ -579,6 +582,24 @@ impl TunnelManager {
         self.processes.contains_key(&tunnel_id)
     }
 
+    /// Whether our child for `tunnel` forwards something other than `tunnel`
+    /// now says (host, type, ports, remote host): an edit made elsewhere. A
+    /// label or keep-alive change needs no new child.
+    pub fn forwards_stale(&self, tunnel: &Tunnel) -> bool {
+        let forward = |t: &Tunnel| {
+            (
+                t.host_id,
+                t.tunnel_type,
+                t.local_port,
+                t.remote_host.clone(),
+                t.remote_port,
+            )
+        };
+        self.processes
+            .get(&tunnel.id)
+            .is_some_and(|p| forward(&p.tunnel) != forward(tunnel))
+    }
+
     pub fn is_running(&self, tunnel_id: i64) -> bool {
         self.processes
             .get(&tunnel_id)
@@ -676,6 +697,18 @@ mod tests {
             1,
             TunnelProcess {
                 child,
+                tunnel: Tunnel {
+                    id: 1,
+                    host_id: None,
+                    tunnel_type: crate::store::TunnelType::Local,
+                    local_port: 18089,
+                    remote_host: "localhost".into(),
+                    remote_port: 80,
+                    label: None,
+                    auto_connect: true,
+                    created_at: 0,
+                    updated_at: 0,
+                },
                 started_at: Instant::now(),
                 status: TunnelStatus::Up,
                 proving: true,

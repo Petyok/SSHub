@@ -546,6 +546,19 @@ pub(crate) fn a_tunnel_edited_or_deleted_elsewhere_does_not_keep_its_old_child()
     assert!(app.tunnel_manager.has_child(id));
     assert_eq!(app.tunnel_notice.as_deref(), Some("Started tunnel :18087"));
 
+    // Same, with the edit already pulled in by another reload (a tab switch).
+    assert!(app.store().update_tunnel(id, &new(18090)).unwrap());
+    app.reload_tunnels().unwrap();
+    app.tunnel_notice = None;
+    app.sync_tunnels_from_store().unwrap();
+    assert!(app.tunnel_manager.has_child(id));
+    assert_eq!(app.tunnel_notice.as_deref(), Some("Started tunnel :18090"));
+
+    // Nothing changed since: the child is left alone.
+    app.tunnel_notice = None;
+    app.sync_tunnels_from_store().unwrap();
+    assert_eq!(app.tunnel_notice, None);
+
     // Deleted elsewhere while our edit form is open: saving stops the child.
     app.tunnel_form = Some(crate::app::TunnelFormEdit {
         editing_id: Some(id),

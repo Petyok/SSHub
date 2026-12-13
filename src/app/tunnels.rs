@@ -827,34 +827,22 @@ impl App {
     /// timer, the next `d` would have hit whatever moved under the cursor.
     ///
     /// An edit elsewhere updates the row in place under the same id. A live
-    /// child of ours still forwards the old definition, so a tunnel whose
-    /// forward changed is restarted on the new one (a label or keep-alive
-    /// change needs no restart). A child whose row is gone is left alone: an
-    /// older SSHub edits by delete plus insert, so "this id is gone" does not
-    /// mean "this tunnel is gone".
+    /// child of ours still forwards the definition it was started with, so a
+    /// tunnel whose forward differs from it is restarted on the new one
+    /// (compared with the child, not with the last list: any other reload may
+    /// have brought the edit in first). A retry already starts from the
+    /// current list. A child whose row is gone is left alone: an older SSHub
+    /// edits by delete plus insert, so "this id is gone" does not mean "this
+    /// tunnel is gone".
     pub(crate) fn sync_tunnels_from_store(&mut self) -> Result<()> {
         self.tunnels_synced = std::time::Instant::now();
         let selected_id = self.tunnels.get(self.tunnel_selected).map(|t| t.id);
-        let forward = |t: &crate::store::Tunnel| {
-            (
-                t.host_id,
-                t.tunnel_type,
-                t.local_port,
-                t.remote_host.clone(),
-                t.remote_port,
-            )
-        };
-        let before: std::collections::HashMap<i64, _> =
-            self.tunnels.iter().map(|t| (t.id, forward(t))).collect();
         self.reload_tunnels()?;
         let changed: Vec<i64> = self
             .tunnels
             .iter()
-            .filter(|t| before.get(&t.id).is_some_and(|f| *f != forward(t)))
+            .filter(|t| self.tunnel_manager.forwards_stale(t))
             .map(|t| t.id)
-            .filter(|&id| {
-                self.tunnel_manager.has_child(id) || self.tunnel_manager.is_reconnecting(id)
-            })
             .collect();
         for id in changed {
             self.tunnel_manager.stop_user(id)?;
