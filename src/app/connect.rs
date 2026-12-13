@@ -264,8 +264,17 @@ impl App {
         // (the host key is then the one the user accepted). Only Managed hosts
         // carry a stable host_id; Legacy/ssh_config hosts are skipped. mosh has
         // no one-shot mode. Guarded by the inflight set so a rapid re-connect
-        // doesn't queue duplicate probes.
+        // doesn't queue duplicate probes; a probe still waiting for an older
+        // session (one that may never authenticate) is replaced by this one.
         if let (Some(m), Some(session_id)) = (entry.managed(), self.sessions.last().map(|s| s.id)) {
+            if let Some(i) = self
+                .os_detect_pending
+                .iter()
+                .position(|(_, c)| c.host_id == m.id)
+            {
+                self.os_detect_pending.swap_remove(i);
+                self.os_detect_inflight.remove(&m.id);
+            }
             let empty = m.os_icon.as_deref().is_none_or(|s| s.is_empty());
             let argv = match resolved.as_ref() {
                 Some(r) => resolved_session_argv(m, r, &ssh_config),

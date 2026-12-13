@@ -186,6 +186,28 @@ pub(crate) fn os_detection_waits_for_the_session_to_authenticate() {
 }
 
 #[test]
+pub(crate) fn a_queued_os_probe_follows_the_newest_session_of_its_host() {
+    let mut app = crate::app::tests::test_app(vec![]);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    app.os_detect_tx = Some(tx);
+    // Nothing listens on port 1: neither session authenticates here, and the
+    // first one's tab stays open.
+    let mut nh = NewHost::launcher("dest-1", "127.0.0.1");
+    nh.port = Some(1);
+    let host = app.store().create_host(&nh).unwrap();
+    app.reload_hosts().unwrap();
+    for _ in 0..2 {
+        let entry = HostEntry::from_managed(app.store().get_host(host.id).unwrap().unwrap());
+        app.connect_host_entry(entry).unwrap();
+    }
+    assert_eq!(app.sessions.len(), 2);
+    let newest = app.sessions[1].id;
+    let queued: Vec<_> = app.os_detect_pending.iter().map(|(id, _)| *id).collect();
+    assert_eq!(queued, vec![newest]);
+    assert!(app.os_detect_inflight.contains(&host.id));
+}
+
+#[test]
 pub(crate) fn legacy_host_mosh_uses_alias_argv() {
     let mut host = host("roam");
     host.hostname = Some("roam.example".into());
