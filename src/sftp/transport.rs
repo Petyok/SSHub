@@ -979,9 +979,30 @@ fn b64encode(data: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
+
+    /// The worker's message for an upload whose finalize timed out while the
+    /// previous file was moved aside: the chain `upload_with` and `with_sftp`
+    /// wrap around it, formatted like the worker does.
+    pub(crate) fn timed_out_finalize_notice() -> String {
+        let remote = Path::new("/srv/releases/2026-12/app-bundle-x86_64.tar.gz");
+        let tmp = temp_sibling(remote);
+        let mut fs = V3Fs::new(
+            &[
+                (tmp.to_str().unwrap(), "new"),
+                (remote.to_str().unwrap(), "old"),
+            ],
+            None,
+        );
+        fs.lost_reply = Some((remote.to_path_buf(), true));
+        let err = finalize_upload(&fs, &tmp, remote)
+            .with_context(|| format!("failed to finalize remote {}", remote.display()))
+            .context(SessionLost)
+            .unwrap_err();
+        format!("{err:#}")
+    }
 
     /// A remote filesystem that, like an SFTP v3 server, never renames over an
     /// existing file. Any rename *from* `broken` fails, to stand in for the

@@ -566,6 +566,54 @@ fn a_failed_run_keeps_its_notice_over_the_relist_failure() {
     assert_eq!(notice(&app), "the upload may remain at /data/.b.part");
 }
 
+/// Regression: the queue strip cut its notice to one row, so a lost upload's
+/// error showed little more than "the server stopped answering" and never
+/// where the upload and the previous file were left.
+#[test]
+fn a_lost_upload_notice_is_readable_whole_at_120_columns() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+
+    let msg = crate::sftp::transport::tests::timed_out_finalize_notice();
+    assert!(
+        msg.contains("the upload may remain at") && msg.contains("the previous file may now be at"),
+        "{msg}"
+    );
+    let squeeze = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect::<String>()
+    };
+    let queued = QueuedTransfer {
+        direction: Direction::Upload,
+        src: "/data/b.bin".into(),
+        dst: "/srv/b.bin".into(),
+        name: "b.bin".into(),
+        is_dir: false,
+    };
+    for queue in [vec![], vec![queued]] {
+        let mut app = test_app(vec![]);
+        app.active_tab = 1;
+        let mut state = SftpState::new("/srv", "/data");
+        state.queue = queue;
+        state.notice = Some(msg.clone());
+        app.sftp = Some(state);
+        app.terminal_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::tui::render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        // Everything from the warning sign on, right of its column.
+        let (x, y) = crate::test_support::find_text(buf, "\u{26a0}");
+        let shown: String = (y..buf.area.height)
+            .flat_map(|row| (x..buf.area.width).map(move |col| (col, row)))
+            .map(|at| buf.cell(at).unwrap().symbol().to_string())
+            .collect();
+        assert!(
+            squeeze(&shown).contains(&squeeze(&format!("\u{26a0} {msg}"))),
+            "{msg}\n---\n{shown}"
+        );
+    }
+}
+
 /// Regression: only a key in the browser released a failed operation's hold on
 /// listing failures. Opening a directory by double click, or closing the
 /// session and opening another, left every later listing failure silent.
