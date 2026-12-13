@@ -420,6 +420,48 @@ fn failed_listing_is_not_listed_again() {
     );
 }
 
+/// Regression: a queued transfer holds bare paths, so switching the left pane
+/// to another endpoint used to retarget it: a download staged into a second
+/// server ran against the local disk instead.
+#[test]
+fn staged_transfers_pin_the_left_pane_endpoint() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![("dest-2", host("dest-2"))]);
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.queue.push(QueuedTransfer {
+        direction: Direction::Download,
+        src: "/srv/dump.sql".into(),
+        dst: "/data/dump.sql".into(),
+        name: "dump.sql".into(),
+        is_dir: false,
+    });
+    app.sftp = Some(state);
+
+    app.sftp_left_pane_to_local();
+    let idx = app.hosts.iter().position(|h| h.name() == "dest-2").unwrap();
+    app.sftp_connect_left_pane(idx).unwrap();
+
+    let s = app.sftp.as_ref().unwrap();
+    assert_eq!(s.left_host.as_deref(), Some("second-host"));
+    assert_eq!(s.queue.len(), 1);
+    assert!(s
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("run or unstage")));
+
+    // A left pane that never connected falls back to local on its own; what
+    // was staged against it goes with it instead of retargeting.
+    app.apply_sftp_event_left(SftpEvent::ConnectFailed("refused".into()));
+    let s = app.sftp.as_ref().unwrap();
+    assert!(s.left_host.is_none());
+    assert!(s.queue.is_empty());
+}
+
 /// The dotfile setting survives a restart: it is written to `ui_state` on
 /// toggle and read back when the next session builds its browser.
 #[test]

@@ -1003,6 +1003,9 @@ impl App {
             self.host_notice = Some("connect the SFTP browser first".into());
             return Ok(());
         }
+        if self.sftp_queue_pins_left_pane() {
+            return Ok(());
+        }
         let ssh_host = sftp_ssh_host(self.resolver.as_ref(), &self.store, &entry);
         if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
             self.host_notice =
@@ -1034,9 +1037,26 @@ impl App {
         Ok(())
     }
 
+    /// Queued transfers hold bare paths whose meaning depends on what the left
+    /// pane shows: a download staged into a second server would land on the
+    /// local disk once the pane went local. So the pane keeps its endpoint
+    /// while anything is staged. Returns true (and says why) when it must.
+    fn sftp_queue_pins_left_pane(&mut self) -> bool {
+        let staged = self.sftp.as_ref().map_or(0, |s| s.queue.len());
+        if staged > 0 {
+            self.sftp_notice(&format!(
+                "{staged} transfer(s) queued for this pane: run or unstage them first"
+            ));
+        }
+        staged > 0
+    }
+
     /// Send the left pane back to the local filesystem, dropping its server
     /// connection (the worker self-terminates when its sender goes).
     pub(crate) fn sftp_left_pane_to_local(&mut self) {
+        if self.sftp_queue_pins_left_pane() {
+            return;
+        }
         // Any relay in flight has one end on the server we're dropping.
         if self.sftp_relay.is_some() {
             self.sftp_relay_abort("second host disconnected — transfer stopped");
@@ -1411,7 +1431,11 @@ impl App {
                     .and_then(|s| s.left_host.clone())
                     .unwrap_or_default();
                 // Fall back to the local filesystem rather than leaving the
-                // pane stuck on a server that never answered.
+                // pane stuck on a server that never answered. Anything staged
+                // meanwhile pointed at that server, so it goes too.
+                if let Some(s) = self.sftp.as_mut() {
+                    s.queue.clear();
+                }
                 self.sftp_left_pane_to_local();
                 self.report_sftp_connect_failure(format!("Could not connect to {host}:\n{msg}"));
             }
