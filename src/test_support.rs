@@ -464,6 +464,12 @@ pub(crate) fn tempdir_sshd() -> Option<TempdirSshd> {
     tempdir_sshd_with(false, "", None)
 }
 
+/// Like [`tempdir_sshd`], serving SFTP in-process (`internal-sftp`), so no
+/// `sftp-server` binary path is needed.
+pub(crate) fn tempdir_sshd_with_sftp() -> Option<TempdirSshd> {
+    tempdir_sshd_with(false, "Subsystem sftp internal-sftp\n", None)
+}
+
 /// Like [`tempdir_sshd`], with `AllowTcpForwarding no`: the server refuses
 /// every port forward a client asks for.
 pub(crate) fn tempdir_sshd_forbidding_forwarding() -> Option<TempdirSshd> {

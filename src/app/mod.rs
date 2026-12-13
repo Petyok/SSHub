@@ -490,7 +490,10 @@ pub struct App {
     /// `QueueDone` events still to be swallowed: a worker always finishes its
     /// run with one, even after an error we already acted on, and acting on it
     /// twice would restart the very transfer that just failed.
+    /// Counted per worker, since a dropped worker never pays: this one is the
+    /// right pane's, `sftp_swallow_done2` the left pane's.
     pub sftp_swallow_done: usize,
+    pub sftp_swallow_done2: usize,
     /// Whether the run in flight has already reported an error, so its leftover
     /// queue is left for the user to retry rather than restarted automatically.
     pub sftp_run_failed: bool,
@@ -510,8 +513,12 @@ pub struct App {
     pub sftp_snapshot: std::cell::RefCell<Option<ratatui::buffer::Buffer>>,
     pub os_detect_tx: Option<std::sync::mpsc::Sender<crate::osinfo::OsDetectCmd>>,
     pub os_detect_rx: Option<Receiver<crate::osinfo::OsDetectEvent>>,
-    /// Host ids with an in-flight OS detection probe, to avoid re-probing.
+    /// Host ids with an in-flight OS detection probe, to avoid re-probing;
+    /// a host whose output was unrecognised stays here for the run.
     pub os_detect_inflight: std::collections::HashSet<i64>,
+    /// Probes waiting for their session to authenticate (see
+    /// [`App::dispatch_os_detect`]).
+    pub os_detect_pending: Vec<(crate::session::SessionId, crate::osinfo::OsDetectCmd)>,
     /// Release check and update install (#149).
     pub update: UpdateState,
     pub ssh_log: Vec<crate::ssh::probe::SshLogEntry>,
@@ -954,22 +961,11 @@ impl App {
         let resolver = Box::new(SshConfigResolver::with_config_path(
             paths.ssh_config.clone(),
         ));
-        let keyring_available = crate::credentials::check_keyring_available();
-        let prefix = paths.credential_prefix();
-        let password_store: Box<dyn crate::credentials::PasswordStore> = if keyring_available {
-            let _ = crate::credentials::migrate_fallback_to_keyring(&paths.credentials_file());
-            Box::new(crate::credentials::NamespacedPasswordStore::new(
-                Box::new(crate::credentials::OsKeyring),
-                prefix,
-            ))
-        } else {
-            Box::new(crate::credentials::NamespacedPasswordStore::new(
-                Box::new(crate::credentials::FilePasswordStore::new(
-                    paths.credentials_file(),
-                )),
-                prefix,
-            ))
-        };
+        let crate::credentials::OpenedStore {
+            store: password_store,
+            keyring: keyring_available,
+            migration_error,
+        } = crate::credentials::open_profile_store(&paths);
 
         let mut app = Self::new_with_deps(
             config,
@@ -981,10 +977,14 @@ impl App {
             },
         );
         app.profile = Some(paths);
+        app.tunnel_manager.set_ssh_config(app.ssh_config_path());
         app.refresh_profile_count();
         if !keyring_available {
             app.host_notice =
                 Some("OS keyring unavailable. Using credentials.json fallback.".into());
+        }
+        if let Some(e) = migration_error {
+            app.host_notice = Some(format!("{e:#}"));
         }
 
         // Themes load before the hosts so a start-up theme hint is already in
@@ -1032,7 +1032,8 @@ impl App {
             profile_picker: None,
             pending_profile: None,
             pending_transfer: None,
-            open_profile_secrets: crate::credentials::open_for_profile,
+            // The TUI owns the terminal: no stderr from opening another profile.
+            open_profile_secrets: |paths| crate::credentials::open_profile_store(paths).store,
             profile_return_mode: AppMode::Normal,
             profile_count: 1,
             tag_filters: Vec::new(),
@@ -1168,6 +1169,7 @@ impl App {
             sftp_rx2: None,
             sftp_relay: None,
             sftp_swallow_done: 0,
+            sftp_swallow_done2: 0,
             sftp_run_failed: false,
             sftp_picker_searching: false,
             sftp_picker_query: String::new(),
@@ -1177,6 +1179,7 @@ impl App {
             os_detect_tx: None,
             os_detect_rx: None,
             os_detect_inflight: std::collections::HashSet::new(),
+            os_detect_pending: Vec::new(),
             update: UpdateState::default(),
             ssh_log: Vec::new(),
             ssh_log_scroll: 0,
@@ -1233,6 +1236,17 @@ impl App {
             .as_ref()
             .map(|p| p.root.clone())
             .or_else(|| config::data_dir().ok())
+    }
+
+    /// The ssh config this profile's hosts were discovered in: alias connects
+    /// must hand ssh the same one. Apps built without a profile (unit tests
+    /// injecting deps) use the default resolver's.
+    pub fn ssh_config_path(&self) -> std::path::PathBuf {
+        match self.profile.as_ref() {
+            Some(p) => p.ssh_config.clone(),
+            None => crate::ssh::ssh_config_path()
+                .unwrap_or_else(|_| crate::ssh::expand_tilde("~/.ssh/config")),
+        }
     }
 
     /// Refresh the auth events cache if more than 10 seconds have elapsed.

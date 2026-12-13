@@ -582,7 +582,7 @@ mod tests {
     fn identity(private_key: Option<&str>, has_password: bool) -> Identity {
         Identity {
             id: 1,
-            name: "selectel-core".into(),
+            name: "team-prod".into(),
             username: Some("root".into()),
             private_key: private_key.map(PathBuf::from),
             certificate: None,
@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn key_card_status_row_does_not_overlap() {
         let mut buf = Buffer::empty(Rect::new(0, 0, CARD_W, CARD_H));
-        let id = identity(Some("/home/u/.ssh/sshub_selectel-core"), true);
+        let id = identity(Some("/home/u/.ssh/sshub_team-prod"), true);
         render_card(
             &mut buf,
             Rect::new(0, 0, CARD_W, CARD_H),
@@ -819,7 +819,7 @@ mod tests {
             ("/home/u/.ssh/id_ecdsa", "ecdsa"),
             ("/home/u/.ssh/id_rsa", "rsa"),
             ("/home/u/.ssh/id_dsa", "dsa"),
-            ("/home/u/.ssh/sshub_selectel-core", "key"),
+            ("/home/u/.ssh/sshub_team-prod", "key"),
             // "task/" contains "sk" but no `-sk`/`_sk` marker: not a key.
             ("/home/u/task/id_ed25519", "ed25519"),
         ] {

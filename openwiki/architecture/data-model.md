@@ -177,7 +177,9 @@ migration and `sshub <entity> transfer`
 `sshub [--profile NAME] db purge --yes-i-am-stupid` deletes the profile's
 `launcher.db` and its `-wal`, `-shm`, `-journal` sidecars
 (`src/lib.rs::purge_profile_database`). `~/.ssh/config` is untouched and
-imported hosts reappear on next launch; keyring entries are orphaned.
+imported hosts reappear on next launch. Before the files go, the stored secrets
+of every host and identity row are deleted, so a reused id never inherits an
+old secret; a failed delete stops the purge.
 
 ## Hybrid host model (`src/hosts/loader.rs`, `src/ssh/`)
 

@@ -547,3 +547,98 @@ pub(crate) fn the_password_row_shows_the_reveal_bind_at_80x24() {
         "Ctrl+R shows the stored secret in the field"
     );
 }
+
+/// Accepts reads, refuses every write: a keyring that cannot save.
+struct RefusingStore;
+
+impl crate::credentials::PasswordStore for RefusingStore {
+    fn get(&self, _key: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    fn set(&self, _key: &str, _value: &str) -> anyhow::Result<()> {
+        anyhow::bail!("keyring locked")
+    }
+    fn delete(&self, _key: &str) -> anyhow::Result<()> {
+        anyhow::bail!("keyring locked")
+    }
+}
+
+/// The password is replaced before the host row is updated; a row update that
+/// fails must put the old password back and keep the form open.
+#[test]
+fn failed_host_update_keeps_the_stored_password() {
+    use crate::credentials::{host_key, PasswordStore};
+    let (mut app, secrets) = test_app_with_secrets(vec![]);
+    let created = app
+        .store
+        .create_host(&crate::store::NewHost {
+            has_password: true,
+            ..crate::store::NewHost::launcher("dev-lab", "192.0.2.10")
+        })
+        .unwrap();
+    secrets.set(&host_key(created.id), "old").unwrap();
+    app.reload_hosts().unwrap();
+    app.store
+        .with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON hosts BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    app.enter_host_form(Some(&created), false).unwrap();
+    app.host_form.as_mut().unwrap().password = "new".into();
+    app.save_host_form().unwrap();
+
+    assert_eq!(
+        secrets.get(&host_key(created.id)).unwrap().as_deref(),
+        Some("old")
+    );
+    assert_eq!(app.mode, AppMode::HostForm);
+    assert!(app.host_form.is_some());
+}
+
+/// A new host whose password the store refuses must not be flagged as having one.
+#[test]
+fn new_host_with_an_unstored_password_is_not_flagged() {
+    let mut app = test_app_with_store(vec![], Box::new(RefusingStore));
+    app.enter_host_form(None, false).unwrap();
+    let form = app.host_form.as_mut().unwrap();
+    form.name = "dev-lab".into();
+    form.address = "192.0.2.11".into();
+    form.password = "pw".into();
+    app.save_host_form().unwrap();
+
+    let host = app.store.get_host_by_name("dev-lab").unwrap().unwrap();
+    assert!(!host.has_password);
+    assert!(app
+        .host_notice
+        .as_deref()
+        .unwrap_or_default()
+        .contains("failed"));
+}
+
+/// Same for a new identity's passphrase.
+#[test]
+fn new_identity_with_an_unstored_passphrase_is_not_flagged() {
+    let mut app = test_app_with_store(vec![], Box::new(RefusingStore));
+    app.active_tab = 3;
+    app.enter_identity_form(None).unwrap();
+    let form = app.identity_form.as_mut().unwrap();
+    form.name = "ops-admin".into();
+    form.password = "pass".into();
+    app.save_identity_form().unwrap();
+
+    let identity = app
+        .store
+        .get_identity_by_name("ops-admin")
+        .unwrap()
+        .unwrap();
+    assert!(!identity.has_password);
+    assert!(app
+        .identity_notice
+        .as_deref()
+        .unwrap_or_default()
+        .contains("failed"));
+}

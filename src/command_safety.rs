@@ -91,35 +91,65 @@ pub fn classify_command(command: &str) -> CommandSafety {
             }
         }
     }
-    let curl = lower
-        .split_whitespace()
-        .any(|word| word.trim_matches(['\'', '"']).rsplit('/').next() == Some("curl"));
     for word in lower.split_whitespace() {
         let word = word.trim_matches(['\'', '"']);
-        if word.starts_with("-p")
-            || (curl && word.starts_with("-u"))
-            || word.starts_with("--user")
-            || word == "login"
-        {
+        if word.starts_with("-p") || word.starts_with("--user") || word == "login" {
             return reject("authentication argument");
         }
     }
     // Tools that take a secret as a short flag, which the generic rules above
-    // cannot tell from a benign one (`-a`, `-w`, `-N` mean other things elsewhere).
+    // cannot tell from a benign one (`-a`, `-w`, `-N` mean other things
+    // elsewhere). Short options cluster (`curl -su alice:pw` is `-s -u`,
+    // `ldapsearch -xw pw` is `-x -w`), so the flag counts anywhere in a
+    // single-dash word. That also rejects attached values that merely contain
+    // the letter (`curl -o/tmp/up`): dropping a safe command is the right way
+    // to be wrong here.
+    const SECRET_FLAGS: [(&[&str], &str); 6] = [
+        (&["curl"], "u"),
+        (&["redis-cli"], "a"),
+        (
+            &[
+                "ldapsearch",
+                "ldapmodify",
+                "ldapadd",
+                "ldapdelete",
+                "ldapmodrdn",
+                "ldapcompare",
+                "ldapwhoami",
+                "ldapexop",
+            ],
+            "w",
+        ),
+        (&["ssh-keygen"], "np"),
+        (
+            &[
+                "mysql",
+                "mysqldump",
+                "mysqladmin",
+                "mariadb",
+                "mariadb-dump",
+            ],
+            "p",
+        ),
+        (&["zip", "unzip"], "p"),
+    ];
     let tool = |name: &str| {
         lower
             .split_whitespace()
             .any(|w| w.trim_matches(['\'', '"']).rsplit('/').next() == Some(name))
     };
-    let flag = |f: &str| {
+    let in_cluster = |letters: &str| {
         lower.split_whitespace().any(|w| {
-            let w = w.trim_matches(['\'', '"']);
-            w == f || (w.starts_with(f) && !w.starts_with("--") && f.len() == 2)
+            w.trim_matches(['\'', '"'])
+                .strip_prefix('-')
+                .is_some_and(|opts| {
+                    !opts.starts_with('-') && opts.contains(|c| letters.contains(c))
+                })
         })
     };
-    if (tool("redis-cli") && flag("-a"))
-        || ((tool("ldapsearch") || tool("ldapmodify") || tool("ldapadd")) && flag("-w"))
-        || (tool("ssh-keygen") && flag("-n"))
+    if SECRET_FLAGS
+        .iter()
+        .any(|(tools, letters)| tools.iter().any(|t| tool(t)) && in_cluster(letters))
         || (tool("rar") && lower.split_whitespace().any(|w| w.starts_with("-hp")))
         || (tool("smbclient") && lower.split_whitespace().any(|w| w.contains('%')))
     {
@@ -141,6 +171,9 @@ mod tests {
             "printf '%s' 'hello world'",
             "journalctl -u nginx --since today",
             "curl -H foobar https://example.org",
+            "curl -fsSL https://example.org",
+            "ldapsearch -LLL -x -b ou",
+            "ssh-keygen -t ed25519 -f key",
         ] {
             assert_eq!(classify_command(command), CommandSafety::Safe);
         }
@@ -165,6 +198,14 @@ mod tests {
             "ssh-keygen -t ed25519 -N s3cr3t",
             "rar a -hpS3cr3t x.rar f",
             "smbclient //h/share -U user%S3cr3t",
+            "curl -su alice:opaque https://example.org",
+            "curl -ku alice:opaque https://example.org",
+            "ldapsearch -xw s3cr3t -b ou",
+            "ldapwhoami -x -w s3cr3t",
+            "ssh-keygen -t ed25519 -qN s3cr3t -f key",
+            "mysql -Bps3cr3t",
+            "redis-cli -ra s3cr3t get k",
+            "zip -rP s3cr3t out.zip dir",
             "vpn login --passcode 123456",
             "APP_TOKEN=abc command",
             "AWS_SECRET_ACCESS_KEY=abc aws s3 ls",

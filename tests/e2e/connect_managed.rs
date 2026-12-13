@@ -80,7 +80,8 @@ fn connect_managed_host_builds_ssh_argv_and_updates_last_connected() {
     // Argv shape: full options inlined since this host is launcher-managed
     // (not derived from ~/.ssh/config).
     let entry = app.hosts[0].clone();
-    let ssh_argv = sshub::app::ssh_argv_for_entry(&entry);
+    let ssh_argv =
+        sshub::app::ssh_argv_for_entry(&entry, &sshub::ssh::expand_tilde("~/.ssh/config"));
     assert_eq!(
         ssh_argv,
         vec![
@@ -140,6 +141,7 @@ fn connect_ssh_config_host_uses_alias_mode() {
     // ssh_config-sourced host: only `ssh <alias>`, letting ssh inherit options
     // from ~/.ssh/config.
     let entry = app.hosts[0].clone();
-    let ssh_argv = sshub::app::ssh_argv_for_entry(&entry);
+    let ssh_argv =
+        sshub::app::ssh_argv_for_entry(&entry, &sshub::ssh::expand_tilde("~/.ssh/config"));
     assert_eq!(ssh_argv, vec!["ssh".to_string(), "web-prod".to_string()]);
 }

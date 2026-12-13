@@ -683,3 +683,720 @@ fn identity_move_whose_secret_is_missing_keeps_the_identity() {
         .iter()
         .all(|i| !i.name.starts_with("deploy")));
 }
+
+#[test]
+fn a_host_inheriting_an_uncarried_group_identity_stays() {
+    // The host names no identity itself; it authenticates with its group's
+    // default, whose passphrase is flagged but missing from the store. Moved,
+    // it would land on a destination identity without its passphrase.
+    use sshub::store::NewHostGroup;
+    let mut src = LauncherStore::open_in_memory().unwrap();
+    let ident = secret_identity(&src);
+    let group = src
+        .create_group(&NewHostGroup {
+            name: "team-prod".into(),
+            default_identity_id: Some(ident),
+            ..Default::default()
+        })
+        .unwrap();
+    src.create_host(&NewHost {
+        group_id: Some(group.id),
+        ..NewHost::launcher("web", "web.example.com")
+    })
+    .unwrap();
+    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &TransferSelection {
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        TransferMode::Move,
+        GroupTransferMode::WithHosts,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &FakeSecrets::default(),
+            dest: &FakeSecrets::default(),
+        }),
+    )
+    .unwrap();
+    assert!(
+        result.kept_in_source.iter().any(|name| name == "web"),
+        "{:?}",
+        result.kept_in_source
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
+/// A source store that lets "another instance" edit the source database the
+/// first time a secret is read: between the destination commit and the
+/// source deletion, where a concurrent edit can land.
+struct EditingSecrets {
+    inner: FakeSecrets,
+    edit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl PasswordStore for EditingSecrets {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        if let Some(edit) = self.edit.lock().unwrap().take() {
+            edit();
+        }
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, password: &str) -> Result<()> {
+        self.inner.set(key, password)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+fn move_with_concurrent_edit(
+    selection: TransferSelection,
+    edit: impl FnOnce(&LauncherStore, i64, &std::path::Path) + Send + 'static,
+) -> (
+    sshub::store::TransferResult,
+    LauncherStore,
+    LauncherStore,
+    tempfile::TempDir,
+) {
+    move_after_setup_with_concurrent_edit(|_, _| {}, selection, edit)
+}
+
+/// [`move_with_concurrent_edit`] with extra source rows made by `setup` (given
+/// the source and `web`'s id) before planning. The destination database is
+/// `dest.db` next to the source's.
+fn move_after_setup_with_concurrent_edit(
+    setup: impl FnOnce(&LauncherStore, i64),
+    selection: TransferSelection,
+    edit: impl FnOnce(&LauncherStore, i64, &std::path::Path) + Send + 'static,
+) -> (
+    sshub::store::TransferResult,
+    LauncherStore,
+    LauncherStore,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launcher.db");
+    let mut src = LauncherStore::open(&path).unwrap();
+    let web = secret_host(&src, "web", None);
+    src.log_auth_event("web", None, "ssh", "ok", "before", None)
+        .unwrap();
+    // Unused rows a test may select alongside the host.
+    src.create_identity(&NewIdentity {
+        name: "ops-admin".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_group(&sshub::store::NewHostGroup {
+        name: "team-prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_tunnel(&db_forward(5432)).unwrap();
+    setup(&src, web);
+    let secrets = EditingSecrets {
+        inner: FakeSecrets::default(),
+        edit: Mutex::new(Some(Box::new(move || {
+            edit(&LauncherStore::open(&path).unwrap(), web, &path)
+        }))),
+    };
+    secrets.inner.set(&host_key(web), "pw").unwrap();
+    let mut dest = LauncherStore::open(dir.path().join("dest.db")).unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &selection,
+        TransferMode::Move,
+        GroupTransferMode::GroupOnly,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &secrets,
+            dest: &FakeSecrets::default(),
+        }),
+    )
+    .unwrap();
+    (result, src, dest, dir)
+}
+
+#[test]
+fn a_host_edited_during_a_move_stays_in_the_source() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    let kept = src.get_host_by_name("web").unwrap().expect("edited host");
+    assert_eq!(kept.notes.as_deref(), Some("edited meanwhile"));
+    assert!(
+        dest.get_host_by_name("web").unwrap().is_none(),
+        "the earlier copy is removed, so the move can be repeated"
+    );
+}
+
+#[test]
+fn a_connect_during_a_move_does_not_keep_the_host() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| other.set_host_last_connected(web, 42).unwrap(),
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_none());
+}
+
+/// Saving a new password rewrites the row with the same `has_password`, so
+/// only `updated_at` moves (a second later here, the stamp has 1 s steps).
+#[test]
+fn a_password_changed_during_a_move_keeps_the_host() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |_, web, path| {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute(
+                    "UPDATE hosts SET updated_at = updated_at + 1 WHERE id = ?1",
+                    [web],
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
+/// `ops-admin` and `team-prod` are in exactly one of the two profiles.
+fn assert_unused_rows_in_one_profile(src: &LauncherStore, dest: &LauncherStore) {
+    let identity = |s: &LauncherStore| s.get_identity_by_name("ops-admin").unwrap().is_some();
+    assert!(identity(src) ^ identity(dest), "identity ops-admin");
+    let group = |s: &LauncherStore| {
+        s.list_groups()
+            .unwrap()
+            .iter()
+            .any(|g| g.name == "team-prod")
+    };
+    assert!(group(src) ^ group(dest), "group team-prod");
+}
+
+/// Keeping an edited host removes its destination copy; the unused identity
+/// and empty group moved beside it were deleted from the source, so their
+/// destination copies are the only ones left and must stay.
+#[test]
+fn a_host_edited_during_a_move_loses_none_of_the_rows_moved_with_it() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+    assert_unused_rows_in_one_profile(&src, &dest);
+}
+
+/// The same for a host kept because its password could not be carried.
+#[test]
+fn a_host_kept_for_its_secret_loses_none_of_the_rows_moved_with_it() {
+    let mut src = LauncherStore::open_in_memory().unwrap();
+    // Flagged, but the store does not hold it: the host stays.
+    secret_host(&src, "web", None);
+    src.create_identity(&NewIdentity {
+        name: "ops-admin".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    src.create_group(&sshub::store::NewHostGroup {
+        name: "team-prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let dest = move_with(
+        &mut src,
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        GroupTransferMode::GroupOnly,
+        &FakeSecrets::default(),
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+    assert_unused_rows_in_one_profile(&src, &dest);
+}
+
+fn db_forward(remote_port: u16) -> sshub::store::NewTunnel {
+    sshub::store::NewTunnel {
+        host_id: None,
+        tunnel_type: sshub::store::TunnelType::Local,
+        local_port: 15432,
+        remote_host: "db.example.com".into(),
+        remote_port,
+        label: Some("db-forward".into()),
+        auto_connect: false,
+    }
+}
+
+#[test]
+fn an_identity_edited_during_a_move_stays_in_the_source() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            identity_names: vec!["ops-admin".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let id = other.get_identity_by_name("ops-admin").unwrap().unwrap().id;
+            other
+                .update_identity(
+                    id,
+                    &sshub::store::IdentityUpdate {
+                        username: Some(Some("alice".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["ops-admin"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let kept = src.get_identity_by_name("ops-admin").unwrap().unwrap();
+    assert_eq!(kept.username.as_deref(), Some("alice"));
+    assert!(dest.get_identity_by_name("ops-admin").unwrap().is_none());
+}
+
+#[test]
+fn a_group_edited_during_a_move_stays_in_the_source() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            group_names: vec!["team-prod".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let group = other.list_groups().unwrap();
+            let id = group.iter().find(|g| g.name == "team-prod").unwrap().id;
+            other
+                .update_group(
+                    id,
+                    &sshub::store::HostGroupUpdate {
+                        default_username: Some(Some("alice".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["team-prod"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let groups = src.list_groups().unwrap();
+    let kept = groups.iter().find(|g| g.name == "team-prod").unwrap();
+    assert_eq!(kept.default_username.as_deref(), Some("alice"));
+}
+
+#[test]
+fn a_tunnel_edited_during_a_move_stays_in_the_source() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            tunnel_names: vec!["db-forward".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let id = other.find_tunnels_by_label("db-forward").unwrap()[0].id;
+            assert!(other.update_tunnel(id, &db_forward(6543)).unwrap());
+        },
+    );
+    assert_eq!(result.kept_in_source, ["db-forward"]);
+    assert_eq!(result.deleted_host_ids.len(), 1);
+    let kept = src.find_tunnels_by_label("db-forward").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].remote_port, 6543);
+}
+
+/// Deleting the host would detach the edited tunnel: the host stays with it.
+#[test]
+fn a_tunnel_edited_onto_a_moving_host_keeps_the_host() {
+    let (result, src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            tunnel_names: vec!["db-forward".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            let id = other.find_tunnels_by_label("db-forward").unwrap()[0].id;
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(web),
+                auto_connect: true,
+                ..db_forward(6543)
+            };
+            assert!(other.update_tunnel(id, &edited).unwrap());
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web", "db-forward"]);
+    assert!(result.deleted_host_ids.is_empty());
+    let web = src.get_host_by_name("web").unwrap().expect("kept host");
+    let kept = src.find_tunnels_by_label("db-forward").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].host_id, Some(web.id));
+    assert!(kept[0].auto_connect);
+    assert_eq!(kept[0].remote_port, 6543);
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
+/// Another host's tunnel labelled `tunnel#<id>` reads as the handle of the
+/// moving host's unlabelled tunnel: only the row actually copied may go.
+#[test]
+fn a_move_never_deletes_a_tunnel_it_did_not_copy() {
+    let (result, src, _dest, _dir) = move_after_setup_with_concurrent_edit(
+        |src, web| {
+            let hop = host(src, "hop-1", None);
+            let other = src
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(hop),
+                    label: Some("hop-forward".into()),
+                    ..db_forward(5432)
+                })
+                .unwrap();
+            let own = src
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(web),
+                    label: None,
+                    ..db_forward(5432)
+                })
+                .unwrap();
+            let clashing = sshub::store::NewTunnel {
+                host_id: Some(hop),
+                label: Some(format!("tunnel#{own}")),
+                ..db_forward(5432)
+            };
+            assert!(src.update_tunnel(other, &clashing).unwrap());
+        },
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            let own = other
+                .list_tunnels()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.host_id == Some(web))
+                .unwrap();
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(web),
+                label: None,
+                ..db_forward(6543)
+            };
+            assert!(other.update_tunnel(own.id, &edited).unwrap());
+        },
+    );
+    assert!(result.kept_in_source.iter().any(|n| n == "web"));
+    let hop = src.get_host_by_name("hop-1").unwrap().unwrap().id;
+    let tunnels = src.list_tunnels().unwrap();
+    assert!(
+        tunnels.iter().any(|t| t.host_id == Some(hop)
+            && t.label.as_deref().is_some_and(|l| l.starts_with("tunnel#"))),
+        "hop-1's tunnel was never copied: {tunnels:?}"
+    );
+}
+
+/// A companion tunnel moved from one moving host to another during the move:
+/// it stays with that host, is reported, and its old copy leaves the
+/// destination instead of forwarding from the host it left.
+#[test]
+fn a_tunnel_reassigned_between_moving_hosts_is_reported_and_not_left_behind() {
+    let (result, src, dest, _dir) = move_after_setup_with_concurrent_edit(
+        |src, web| {
+            host(src, "hop-1", None);
+            src.create_tunnel(&sshub::store::NewTunnel {
+                host_id: Some(web),
+                label: Some("app-forward".into()),
+                ..db_forward(5432)
+            })
+            .unwrap();
+        },
+        TransferSelection {
+            host_names: vec!["web".into(), "hop-1".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            let hop = other.get_host_by_name("hop-1").unwrap().unwrap().id;
+            let id = other.find_tunnels_by_label("app-forward").unwrap()[0].id;
+            let edited = sshub::store::NewTunnel {
+                host_id: Some(hop),
+                label: Some("app-forward".into()),
+                ..db_forward(5432)
+            };
+            assert!(other.update_tunnel(id, &edited).unwrap());
+        },
+    );
+    assert!(result.kept_in_source.iter().any(|n| n == "hop-1"));
+    assert!(
+        result.kept_in_source.iter().any(|n| n == "app-forward"),
+        "{:?}",
+        result.kept_in_source
+    );
+    assert!(dest.get_host_by_name("web").unwrap().is_some());
+    assert!(dest
+        .find_tunnels_by_label("app-forward")
+        .unwrap()
+        .is_empty());
+    let hop = src.get_host_by_name("hop-1").unwrap().unwrap().id;
+    assert_eq!(
+        src.find_tunnels_by_label("app-forward").unwrap()[0].host_id,
+        Some(hop)
+    );
+}
+
+/// A tunnel added to a moving host during the move keeps that host, or the
+/// deletion would detach it and drop its auto-connect.
+#[test]
+fn a_tunnel_added_to_a_moving_host_keeps_the_host() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, _| {
+            other
+                .create_tunnel(&sshub::store::NewTunnel {
+                    host_id: Some(web),
+                    label: Some("new-forward".into()),
+                    auto_connect: true,
+                    ..db_forward(5432)
+                })
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    let web = src.get_host_by_name("web").unwrap().expect("kept host");
+    let added = &src.find_tunnels_by_label("new-forward").unwrap()[0];
+    assert_eq!(added.host_id, Some(web.id));
+    assert!(added.auto_connect);
+}
+
+/// Removing a kept host's copy removes the audit events this move copied
+/// there, not one the destination recorded for that name meanwhile.
+#[test]
+fn a_kept_host_leaves_destination_audit_events_it_did_not_copy() {
+    let (result, _src, dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            audit_hosts: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, web, path| {
+            other
+                .update_host(
+                    web,
+                    &sshub::store::HostUpdate {
+                        notes: Some(Some("edited meanwhile".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            LauncherStore::open(path.with_file_name("dest.db"))
+                .unwrap()
+                .log_auth_event("web", None, "ssh", "ok", "dest meanwhile", None)
+                .unwrap();
+        },
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    let events = dest.list_auth_events_for_host("web").unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].note.as_deref(), Some("dest meanwhile"));
+}
+
+/// A destination store that, once the first secret is carried into it, lets
+/// "another instance" save a new password for `host` in the source (the
+/// credential alone, as remember-me does) and connect to it.
+struct ReplacingAfterCarry<'a> {
+    inner: FakeSecrets,
+    src: &'a FakeSecrets,
+    path: std::path::PathBuf,
+    host: i64,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl PasswordStore for ReplacingAfterCarry<'_> {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, password: &str) -> Result<()> {
+        self.inner.set(key, password)?;
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.src.set(&host_key(self.host), "new-pw")?;
+            LauncherStore::open(&self.path)?.set_host_last_connected(self.host, 42)?;
+        }
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn a_password_replaced_after_its_carry_keeps_the_host_and_the_new_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launcher.db");
+    let mut src = LauncherStore::open(&path).unwrap();
+    let web = secret_host(&src, "web", None);
+    let src_secrets = FakeSecrets::default();
+    src_secrets.set(&host_key(web), "pw").unwrap();
+    let dest_secrets = ReplacingAfterCarry {
+        inner: FakeSecrets::default(),
+        src: &src_secrets,
+        path,
+        host: web,
+        fired: Default::default(),
+    };
+    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        TransferMode::Move,
+        GroupTransferMode::GroupOnly,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &src_secrets,
+            dest: &dest_secrets,
+        }),
+    )
+    .unwrap();
+    assert!(
+        dest_secrets.fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the carry wrote a secret"
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    assert!(result.purge_source_secrets(&src_secrets).is_empty());
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert_eq!(
+        src_secrets.get(&host_key(web)).unwrap().as_deref(),
+        Some("new-pw")
+    );
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
+#[test]
+fn a_move_waits_for_another_writer_instead_of_failing() {
+    // Another instance holds the write lock when the source deletion starts:
+    // the move waits for it rather than failing its lock upgrade at once.
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        |_, _, path| {
+            let path = path.to_owned();
+            let (locked, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+        },
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    assert!(src.get_host_by_name("web").unwrap().is_none());
+}
+
+#[test]
+fn a_move_deletes_only_the_audit_events_it_copied() {
+    let (result, src, _dest, _dir) = move_with_concurrent_edit(
+        TransferSelection {
+            host_names: vec!["web".into()],
+            audit_hosts: vec!["web".into()],
+            ..Default::default()
+        },
+        |other, _, _| {
+            other
+                .log_auth_event("web", None, "ssh", "ok", "meanwhile", None)
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        result.deleted_host_ids.len(),
+        1,
+        "{:?}",
+        result.carry_failures
+    );
+    let left = src.list_auth_events_for_host("web").unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].note.as_deref(), Some("meanwhile"));
+}

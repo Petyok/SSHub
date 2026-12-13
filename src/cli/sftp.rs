@@ -55,7 +55,7 @@ fn connect_worker(
         }
     };
     let ssh_host = crate::app::sftp_ssh_host(&ctx.resolver, &ctx.store, &entry);
-    if ssh_host.proxy_jump.is_some() {
+    if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
         eprintln!("sshub: SFTP via ProxyJump is not supported; pick a direct host");
         return Err(1);
     }
@@ -142,7 +142,7 @@ fn cmd_ls(ctx: &CliContext, args: &[String]) -> Result<i32> {
                 }
                 return Ok(0);
             }
-            Ok(SftpEvent::Error(e)) => {
+            Ok(SftpEvent::ListFailed(e)) => {
                 eprintln!("sshub: {e}");
                 return Ok(1);
             }

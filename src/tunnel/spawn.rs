@@ -35,12 +35,14 @@ impl TunnelRuntimeState {
 /// `resolved` is the effective connection for `host` (host-explicit → group
 /// chain → global, via `LauncherStore::resolve_connection`): tunnels honour
 /// the same group defaults as every connect path. Callers that cannot resolve
-/// fall back to `ResolvedConnection::from_stored`.
+/// refuse the tunnel. `ssh_config` is the profile's selected config, where a
+/// jump hop's name resolves.
 pub fn build_tunnel_argv(
     tunnel: &Tunnel,
     host: &ManagedHost,
     resolved: &ResolvedConnection,
     has_stored_secret: bool,
+    ssh_config: &Path,
 ) -> Result<Vec<String>> {
     // A jump that is not valid hops would be dropped from the argv, and a
     // tunnel that skips the configured bastion is a direct connection nobody
@@ -105,7 +107,12 @@ pub fn build_tunnel_argv(
     // Same guard as the connect path: an address stored with a leading `-` would
     // reach ssh as an option, not a host. See `ssh::safe_ssh_target`.
     args.push(crate::ssh::safe_ssh_target(target));
-    Ok(args)
+    crate::ssh::try_with_ssh_config(args, ssh_config).with_context(|| {
+        format!(
+            "ssh config {}: no private link to it could be made",
+            ssh_config.display()
+        )
+    })
 }
 
 /// Insert non-interactive ssh options after the `ssh` argv0. Background tunnels
@@ -213,6 +220,21 @@ pub fn read_tunnel_pid(path: &Path) -> Result<Option<u32>> {
 
 pub fn write_tunnel_pid(path: &Path, pid: u32) -> Result<()> {
     use std::io::Write;
+    // The start time rides on the second line so a recycled pid can be told
+    // from the process that was started (`tunnel_pid_alive`).
+    create_pid_file(path, |f| match process_start(pid) {
+        Some(start) => write!(f, "{pid}\n{start}"),
+        None => write!(f, "{pid}"),
+    })
+}
+
+/// Create `path` exclusively and fill it with `write`. A failed write removes
+/// the file again: it is ours (created just now), and a truncated one would
+/// make every later start, stop and delete fail on an unreadable pid.
+fn create_pid_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         secure_fs::restrict_dir(parent);
@@ -226,11 +248,10 @@ pub fn write_tunnel_pid(path: &Path, pid: u32) -> Result<()> {
     let mut f = options
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
-    // The start time rides on the second line so a recycled pid can be told
-    // from the process that was started (`tunnel_pid_alive`).
-    match process_start(pid) {
-        Some(start) => write!(f, "{pid}\n{start}")?,
-        None => write!(f, "{pid}")?,
+    if let Err(e) = write(&mut f) {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e).with_context(|| format!("write {}", path.display()));
     }
     secure_fs::restrict_file(path);
     Ok(())
@@ -356,8 +377,14 @@ pub fn is_local_port_bound(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_err()
 }
 
-pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> TunnelRuntimeState {
-    let pid_path = tunnel_pid_path(pid_dir, tunnel_id);
+/// The port `tunnel` listens on here: `-L` and `-D` bind locally; a `-R`
+/// listens on the remote side, so nothing local can be probed for it.
+fn local_listen_port(tunnel: &Tunnel) -> Option<u16> {
+    (tunnel.tunnel_type != TunnelType::Remote).then_some(tunnel.local_port)
+}
+
+pub fn tunnel_runtime_state(tunnel: &Tunnel, pid_dir: &Path) -> TunnelRuntimeState {
+    let pid_path = tunnel_pid_path(pid_dir, tunnel.id);
     match read_tunnel_pid(&pid_path) {
         Ok(Some(pid)) if tunnel_pid_alive(&pid_path, pid) => return TunnelRuntimeState::Running,
         Ok(Some(_)) => {
@@ -366,9 +393,9 @@ pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> 
         Ok(None) => {}
         Err(_) => return TunnelRuntimeState::Unknown,
     }
-    match TcpListener::bind(("127.0.0.1", local_port)) {
-        Err(_) => TunnelRuntimeState::External,
-        Ok(_) => TunnelRuntimeState::Stopped,
+    match local_listen_port(tunnel) {
+        Some(port) if is_local_port_bound(port) => TunnelRuntimeState::External,
+        _ => TunnelRuntimeState::Stopped,
     }
 }
 
@@ -376,8 +403,8 @@ pub fn tunnel_runtime_state(tunnel_id: i64, local_port: u16, pid_dir: &Path) -> 
 ///
 /// Known limitations (acceptable for the v1 CLI, single-user local use):
 /// - The stale-PID and port-bound checks are best-effort with no advisory
-///   lock, so two near-simultaneous `tunnel start <id>` invocations can race
-///   between the checks and the PID write and leak one ssh child.
+///   lock; of two near-simultaneous `tunnel start <id>` invocations, the one
+///   that loses the exclusive PID write stops its ssh child and fails.
 /// - A pid file written before start times were recorded is trusted only while
 ///   its pid is an `ssh` process (see [`tunnel_pid_alive`]).
 pub fn spawn_detached_tunnel(
@@ -387,6 +414,7 @@ pub fn spawn_detached_tunnel(
     secret: Option<&PendingSecret>,
     hops: &[HopSecret],
     data_dir: &Path,
+    ssh_config: &Path,
 ) -> Result<u32> {
     let pid_dir = ensure_tunnel_pid_dir(data_dir)?;
     let pid_path = tunnel_pid_path(&pid_dir, tunnel.id);
@@ -398,11 +426,17 @@ pub fn spawn_detached_tunnel(
         remove_tunnel_pid(&pid_path)?;
     }
 
-    if is_local_port_bound(tunnel.local_port) {
-        anyhow::bail!("local port {} already in use", tunnel.local_port);
+    if let Some(port) = local_listen_port(tunnel).filter(|p| is_local_port_bound(*p)) {
+        anyhow::bail!("local port {port} already in use");
     }
 
-    let mut args = build_tunnel_argv(tunnel, host, resolved, secret.is_some() || !hops.is_empty())?;
+    let mut args = build_tunnel_argv(
+        tunnel,
+        host,
+        resolved,
+        secret.is_some() || !hops.is_empty(),
+        ssh_config,
+    )?;
     let staged = stage_tunnel_askpass(&mut args, secret, hops)?;
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
@@ -414,9 +448,17 @@ pub fn spawn_detached_tunnel(
         cmd.env(askpass::READ_ONCE_ENV, "1");
     }
     let staged = staged.map(|(guard, _)| guard);
-    let child = cmd.spawn().context("spawn tunnel ssh")?;
+    let mut child = cmd.spawn().context("spawn tunnel ssh")?;
     let pid = child.id();
-    write_tunnel_pid(&pid_path, pid)?;
+    // A start reported as failed must not leave its ssh running untracked.
+    let abort = |child: &mut std::process::Child, e: anyhow::Error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(e)
+    };
+    if let Err(e) = write_tunnel_pid(&pid_path, pid) {
+        return abort(&mut child, e);
+    }
     if let Some(staged) = staged {
         // ssh outlives this process and asks for the secret later (#144): leave
         // the file to it (the helper deletes it once read) and record it, so
@@ -425,7 +467,11 @@ pub fn spawn_detached_tunnel(
         let path = staged.outlive();
         if let Err(e) = fs::write(staged_secret_record(&pid_path), path.as_os_str().as_bytes()) {
             askpass::remove_outlived(&path);
-            return Err(e).context("record staged tunnel secret");
+            let _ = remove_tunnel_pid(&pid_path);
+            return abort(
+                &mut child,
+                anyhow::Error::new(e).context("record staged tunnel secret"),
+            );
         }
     }
     Ok(pid)
@@ -452,6 +498,10 @@ pub fn stop_detached_tunnel(data_dir: &Path, tunnel_id: i64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_ssh_config() -> PathBuf {
+        crate::ssh::openssh_default_config().unwrap().to_path_buf()
+    }
 
     #[test]
     fn splice_tunnel_ssh_options_forces_batchmode_without_secret() {
@@ -486,7 +536,7 @@ mod tests {
     fn detached_tunnel_keeps_its_staged_secret_until_stopped() {
         // #144: `tunnel start` returned, dropped the staged askpass file, and
         // the detached ssh found nothing when it asked for the password. The
-        // ssh here dials a closed port, so it never asks.
+        // ssh here stops at its ProxyCommand, so it never asks.
         use crate::store::{LauncherStore, NewHost};
         if Command::new("ssh").arg("-V").output().is_err() {
             crate::test_support::tool_missing("ssh");
@@ -516,6 +566,9 @@ mod tests {
             updated_at: 0,
         };
         let data = tempfile::tempdir().unwrap();
+        // Not the user's ssh config, which could send it anywhere.
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "Host *\n    ProxyCommand false\n").unwrap();
         let secret = PendingSecret::Password("s3cr3t".into());
         spawn_detached_tunnel(
             &tunnel,
@@ -524,6 +577,7 @@ mod tests {
             Some(&secret),
             &[],
             data.path(),
+            &cfg,
         )
         .unwrap();
 
@@ -640,14 +694,11 @@ mod tests {
         fs::write(&path, format!("{pid}\nnot-the-start-time")).unwrap();
         assert_eq!(read_tunnel_pid(&path).unwrap(), Some(pid));
         assert!(!tunnel_pid_alive(&path, pid));
-        let free = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A remote forward has no local listener to probe: only the pid file
+        // decides. A "free" local port could be taken by a parallel test.
         assert!(
             matches!(
-                tunnel_runtime_state(9, free, &dir),
+                tunnel_runtime_state(&test_tunnel(9, TunnelType::Remote, 18089), &dir),
                 TunnelRuntimeState::Stopped
             ),
             "a recycled pid must not read as a running tunnel"
@@ -665,10 +716,220 @@ mod tests {
         let _ = other.kill();
         let _ = other.wait();
     }
+
+    fn test_tunnel(id: i64, tunnel_type: TunnelType, local_port: u16) -> Tunnel {
+        Tunnel {
+            id,
+            host_id: None,
+            tunnel_type,
+            local_port,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_local_listener_on_the_port_marks_only_local_forwards_external() {
+        // Something else listens on the port here; a -R tunnel's port is on
+        // the remote side, so this listener says nothing about it.
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ensure_tunnel_pid_dir(tmp.path()).unwrap();
+        for (ty, want) in [
+            (TunnelType::Local, TunnelRuntimeState::External),
+            (TunnelType::Dynamic, TunnelRuntimeState::External),
+            (TunnelType::Remote, TunnelRuntimeState::Stopped),
+        ] {
+            assert_eq!(
+                tunnel_runtime_state(&test_tunnel(1, ty, port), &dir),
+                want,
+                "{ty:?}"
+            );
+        }
+        drop(busy);
+    }
+
+    #[test]
+    fn a_busy_local_port_refuses_local_forwards_only() {
+        // The host's invalid jump stops every start before ssh is spawned;
+        // which error comes first says whether the port check refused it.
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let mut nh = crate::store::NewHost::launcher("dest-1", "192.0.2.51");
+        nh.proxy_jump = Some("-oProxyCommand=id".into());
+        let host = store.create_host(&nh).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for (ty, want) in [
+            (TunnelType::Local, "already in use"),
+            (TunnelType::Remote, "not a valid"),
+        ] {
+            let mut tunnel = test_tunnel(2, ty, port);
+            tunnel.host_id = Some(host.id);
+            let err = spawn_detached_tunnel(
+                &tunnel,
+                &host,
+                &ResolvedConnection::from_stored(&host),
+                None,
+                &[],
+                tmp.path(),
+                &default_ssh_config(),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{ty:?}: {err:#}");
+        }
+        drop(busy);
+    }
+
+    #[test]
+    fn a_pid_file_whose_write_fails_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tunnel_pid_path(&ensure_tunnel_pid_dir(tmp.path()).unwrap(), 3);
+        // A partial write, then the failure a full disk gives.
+        let err = create_pid_file(&path, |f| {
+            use std::io::Write;
+            f.write_all(b"12")?;
+            Err(std::io::Error::other("No space left on device"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("No space left"), "{err:#}");
+        assert!(!path.exists(), "the truncated pid file was left behind");
+        // So the next start can write it.
+        write_tunnel_pid(&path, std::process::id()).unwrap();
+        assert_eq!(read_tunnel_pid(&path).unwrap(), Some(std::process::id()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_start_that_fails_after_spawn_leaves_no_ssh_running() {
+        if Command::new("ssh").arg("-V").output().is_err() {
+            crate::test_support::tool_missing("ssh");
+            return;
+        }
+        // Accepts and never speaks: ssh waits for the banner, alive until killed.
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let local_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let mut nh = crate::store::NewHost::launcher("dest-1", "127.0.0.1");
+        nh.port = Some(server.local_addr().unwrap().port());
+        let host = store.create_host(&nh).unwrap();
+        let tunnel = Tunnel {
+            id: 7,
+            host_id: Some(host.id),
+            tunnel_type: TunnelType::Local,
+            local_port,
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let data = tempfile::tempdir().unwrap();
+        // Not the user's ssh config, which could send it elsewhere: ssh dials
+        // the server above itself.
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "").unwrap();
+        let pid_dir = ensure_tunnel_pid_dir(data.path()).unwrap();
+        // The staged-secret record cannot be written: the start fails after
+        // ssh was spawned.
+        fs::create_dir(staged_secret_record(&tunnel_pid_path(&pid_dir, 7))).unwrap();
+        let secret = PendingSecret::Password("pw".into());
+        let result = spawn_detached_tunnel(
+            &tunnel,
+            &host,
+            &ResolvedConnection::from_stored(&host),
+            Some(&secret),
+            &[],
+            data.path(),
+            &cfg,
+        );
+        assert!(result.is_err());
+
+        let spec = format!("{local_port}:localhost:80");
+        let running = fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            fs::read(e.path().join("cmdline"))
+                .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == spec.as_bytes()))
+        });
+        assert!(!running, "the failed start left its ssh running");
+        drop(server);
+    }
+
+    /// Without a usable runtime dir no link to an awkward config path can be
+    /// made, and ssh would fail on the stand-in path after a detached start
+    /// was already reported (its secret left staged). The start fails first.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_tunnel_whose_config_cannot_be_linked_stages_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced = tmp.path().join("t d");
+        fs::create_dir(&spaced).unwrap();
+        if !crate::ssh::test_in_child(
+            "tunnel::spawn::tests::a_detached_tunnel_whose_config_cannot_be_linked_stages_nothing",
+            &[
+                ("XDG_RUNTIME_DIR", None),
+                ("TMPDIR", Some(spaced.as_os_str())),
+            ],
+        ) {
+            let staged = fs::read_dir(&spaced)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("sshub-askpass"))
+                .count();
+            assert_eq!(staged, 0, "a secret was staged");
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let cfg = data.path().join("ssh_config");
+        fs::write(&cfg, "Host *\n    ProxyCommand false\n").unwrap();
+        let store = crate::store::LauncherStore::open_in_memory().unwrap();
+        let host = store
+            .create_host(&crate::store::NewHost::launcher("dest-1", "192.0.2.41"))
+            .unwrap();
+        let tunnel = Tunnel {
+            id: 7,
+            host_id: Some(host.id),
+            tunnel_type: TunnelType::Local,
+            local_port: TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+            remote_host: "localhost".into(),
+            remote_port: 80,
+            label: None,
+            auto_connect: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let err = spawn_detached_tunnel(
+            &tunnel,
+            &host,
+            &ResolvedConnection::from_stored(&host),
+            Some(&PendingSecret::Password("pw".into())),
+            &[],
+            data.path(),
+            &cfg,
+        )
+        .expect_err("a start whose ssh cannot read its config");
+        assert!(format!("{err:#}").contains("ssh config"), "{err:#}");
+        let pid_dir = ensure_tunnel_pid_dir(data.path()).unwrap();
+        assert!(!tunnel_pid_path(&pid_dir, 7).exists());
+    }
+
     #[test]
     fn a_tunnel_through_an_invalid_stored_jump_is_refused_not_run_direct() {
-        // `from_stored` is what callers fall back to when resolving fails; it
-        // drops the bad jump from the argv, so the tunnel itself must refuse.
+        // `from_stored` drops the bad jump from the argv, so the tunnel
+        // itself must refuse.
         let store = crate::store::LauncherStore::open_in_memory().unwrap();
         let mut nh = crate::store::NewHost::launcher("web", "10.0.0.1");
         nh.proxy_jump = Some("bastion,-oProxyCommand=id".into());
@@ -690,6 +951,7 @@ mod tests {
             &host,
             &ResolvedConnection::from_stored(&host),
             false,
+            &default_ssh_config(),
         )
         .expect_err("must refuse");
         assert!(format!("{err:#}").contains("not a valid"), "{err:#}");
@@ -697,8 +959,14 @@ mod tests {
         let mut ok = crate::store::NewHost::launcher("ok", "10.0.0.2");
         ok.proxy_jump = Some("bastion".into());
         let ok = store.create_host(&ok).unwrap();
-        let argv =
-            build_tunnel_argv(&tunnel, &ok, &ResolvedConnection::from_stored(&ok), false).unwrap();
+        let argv = build_tunnel_argv(
+            &tunnel,
+            &ok,
+            &ResolvedConnection::from_stored(&ok),
+            false,
+            &default_ssh_config(),
+        )
+        .unwrap();
         assert!(argv.windows(2).any(|w| w == ["-J", "bastion"]));
     }
 
@@ -758,7 +1026,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let argv = build_tunnel_argv(&tunnel, &host, &resolved, false).unwrap();
+        let argv =
+            build_tunnel_argv(&tunnel, &host, &resolved, false, &default_ssh_config()).unwrap();
         let expected: Vec<String> = [
             "ssh",
             "-o",

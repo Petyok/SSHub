@@ -229,8 +229,9 @@ sshub --manage-profiles                 # open profile picker
 ### Commands
 
 ```bash
-# Wipe the launcher database — managed hosts, groups, identities, tunnels and
-# the audit log. Irreversible, so it refuses unless you confirm. Your
+# Wipe the launcher database — managed hosts, groups, identities, tunnels, the
+# audit log, and the stored passwords and passphrases of those hosts and
+# identities. Irreversible, so it refuses unless you confirm. Your
 # ~/.ssh/config (and the hosts imported from it) are left untouched.
 sshub db purge --yes-i-am-stupid
 

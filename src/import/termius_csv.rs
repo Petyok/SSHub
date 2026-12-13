@@ -135,7 +135,12 @@ pub fn parse_loot_csv(content: &str) -> Vec<CsvHostRow> {
         if label.is_empty() && host.is_empty() {
             return None;
         }
-        let port = col(2).trim().parse::<u16>().unwrap_or(22);
+        let port = col(2)
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .unwrap_or(22);
 
         Some(CsvHostRow {
             label,
@@ -239,6 +244,7 @@ pub fn import_csv_export(
             kf.base.clone()
         };
 
+        let mut created_now = false;
         let identity_id = if let Some(existing) = store.get_identity_by_name(&name)? {
             // Re-import: make sure the identity points at the key material
             // from THIS export (the key may have been rotated since).
@@ -265,6 +271,7 @@ pub fn import_csv_export(
                 has_password: kf.passphrase.is_some(),
             })?;
             report.identities_created += 1;
+            created_now = true;
             identity.id
         };
         // Always refresh the stored passphrase, even on an existing identity
@@ -276,7 +283,22 @@ pub fn import_csv_export(
                 passphrase,
             ) {
                 Ok(()) => report.passphrases_stored += 1,
-                Err(_) => report.keyring_failures += 1,
+                Err(_) => {
+                    report.keyring_failures += 1;
+                    // A row must not claim a secret it does not have: one this
+                    // import created has none; an existing one keeps its flag
+                    // only while the store still holds a passphrase.
+                    let key = crate::credentials::identity_key(identity_id);
+                    if created_now || !matches!(password_store.get(&key), Ok(Some(_))) {
+                        store.update_identity(
+                            identity_id,
+                            &crate::store::IdentityUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
             }
         }
 
@@ -305,6 +327,7 @@ pub fn import_csv_export(
         let has_password = !row.password.is_empty();
 
         // Either create the row or look up the existing one.
+        let mut created_now = false;
         let host_id = match store.get_host_by_name(&name)? {
             Some(existing) => {
                 report.skipped += 1;
@@ -338,6 +361,7 @@ pub fn import_csv_export(
                     }
                 };
                 report.hosts_imported += 1;
+                created_now = true;
                 host.id
             }
         };
@@ -349,7 +373,18 @@ pub fn import_csv_export(
                 &row.password,
             ) {
                 Ok(()) => report.passwords_stored += 1,
-                Err(_) => report.keyring_failures += 1,
+                Err(_) => {
+                    report.keyring_failures += 1;
+                    if created_now {
+                        store.update_host(
+                            host_id,
+                            &crate::store::HostUpdate {
+                                has_password: Some(false),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -469,12 +504,23 @@ fn copy_key_into_ssh(src: &Path, name: &str) -> Result<PathBuf> {
             }
         }
 
-        std::fs::write(&dest, &content)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            // 0600 from the first byte, whatever the umask.
+            opts.mode(0o600);
         }
+        let mut file = match opts.open(&dest) {
+            Ok(f) => f,
+            // Lost a race for this name: take the next suffix.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("write key file {}", dest.display())),
+        };
+        use std::io::Write as _;
+        file.write_all(&content)
+            .with_context(|| format!("write key file {}", dest.display()))?;
         return Ok(dest);
     }
     anyhow::bail!("too many conflicting termius_{safe_name}* key files in ~/.ssh")
@@ -530,6 +576,12 @@ mod tests {
     }
 
     #[test]
+    fn parse_loot_csv_defaults_port_zero_to_22() {
+        let content = "Label,Host,Port,Username,Password,SSH_Key,OS\ndev-lab,192.0.2.9,0,u,,,\n";
+        assert_eq!(parse_loot_csv(content)[0].port, 22);
+    }
+
+    #[test]
     fn split_fingerprint_extracts_trailing_hex() {
         let (base, fp) = split_fingerprint("my-key-0123456789abcdef");
         assert_eq!(base, "my-key");
@@ -582,7 +634,7 @@ mod tests {
         assert_eq!(web.address, "10.0.0.1");
         assert_eq!(web.port, Some(22));
         assert_eq!(web.username.as_deref(), Some("admin"));
-        assert!(web.has_password);
+        assert!(!web.has_password, "the no-op store kept no password");
         assert_eq!(web.os_icon.as_deref(), Some("ubuntu"));
         assert_eq!(web.source, HostSource::Launcher);
 
@@ -643,5 +695,80 @@ mod tests {
         let store = LauncherStore::open_in_memory().unwrap();
         let pw = crate::credentials::NoopPasswordStore;
         assert!(import_csv_export(dir.path(), &store, &pw).is_err());
+    }
+
+    /// A re-import whose passphrase the store refuses must not leave the
+    /// existing identity claiming one.
+    #[test]
+    fn a_reimport_with_an_unstored_passphrase_unflags_the_identity() {
+        let _home = crate::test_env::lock_home();
+        let home = tempfile::tempdir().unwrap();
+        let export = tempfile::tempdir().unwrap();
+        let keys = export.path().join("ssh_keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("dev-lab.pem"), "KEY").unwrap();
+        std::fs::write(keys.join("dev-lab.passphrase"), "s3cret\n").unwrap();
+        std::fs::write(
+            export.path().join("L00t.csv"),
+            "Label,Host,Port,Username,Password,SSH_Key,OS\n",
+        )
+        .unwrap();
+        let store = LauncherStore::open_in_memory().unwrap();
+        store
+            .create_identity(&NewIdentity {
+                name: "dev-lab".into(),
+                username: None,
+                private_key: None,
+                certificate: None,
+                sort_order: 0,
+                has_password: true,
+            })
+            .unwrap();
+
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let report = import_csv_export(
+            export.path(),
+            &store,
+            &crate::credentials::NoopPasswordStore,
+        );
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(report.unwrap().keyring_failures, 1);
+        let identity = store.get_identity_by_name("dev-lab").unwrap().unwrap();
+        assert!(!identity.has_password);
+    }
+
+    /// A planted symlink at the key path must not redirect the key: the file is
+    /// created exclusively (never through a link) and owner-only from the start.
+    #[cfg(unix)]
+    #[test]
+    fn imported_key_never_follows_a_planted_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::test_env::lock_home();
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let elsewhere = home.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, ssh.join("termius_dev-lab")).unwrap();
+        let pem = home.path().join("key.pem");
+        std::fs::write(&pem, "KEY").unwrap();
+
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let dest = copy_key_into_ssh(&pem, "dev-lab");
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let dest = dest.unwrap();
+        assert!(!elsewhere.exists(), "the key followed the symlink");
+        assert_eq!(dest, ssh.join("termius_dev-lab-2"));
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

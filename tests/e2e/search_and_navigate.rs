@@ -93,7 +93,7 @@ fn palette_search_and_connect() {
     // We verify the connect path was taken — argv shape is covered in
     // tests/e2e/connect_managed.rs.
     let entry = app.hosts[app.palette_results[0]].clone();
-    let argv = sshub::app::ssh_argv_for_entry(&entry);
+    let argv = sshub::app::ssh_argv_for_entry(&entry, &sshub::ssh::expand_tilde("~/.ssh/config"));
     assert!(argv.last().is_some_and(|s| s == "bastion"));
 }
 

@@ -18,17 +18,7 @@ impl LauncherStore {
     }
 
     pub fn get_group(&self, id: i64) -> Result<Option<HostGroup>> {
-        self.with_conn(|conn| {
-            conn.prepare(
-                "SELECT id, name, sort_order, default_identity_id, default_username,
-                        default_port, default_proxy_jump, default_transport,
-                        default_forward_agent, parent_id, reserved
-                 FROM host_groups WHERE id = ?1",
-            )?
-            .query_row(params![id], row_to_group)
-            .optional()
-            .map_err(Into::into)
-        })
+        self.with_conn(|conn| get_group_on(conn, id))
     }
 
     pub fn list_groups(&self) -> Result<Vec<HostGroup>> {
@@ -489,7 +479,10 @@ impl LauncherStore {
                         existing.last_connected,
                         now,
                         existing.id,
-                        import.transport.to_db(),
+                        // Like notes and favorite, the transport is SSHub's own
+                        // override; `None` (inherit from the group) must stay
+                        // `None`, not turn into an explicit ssh.
+                        existing.transport.map(|t| t.to_db()),
                     ],
                 )?;
                 sync_favorite_membership(conn, existing.id, existing.favorite)?;
@@ -892,12 +885,13 @@ pub(super) fn create_group_on(
 }
 
 /// Connection-level audit event insert under `host_name`, keeping the original
-/// timestamp (caller holds the transaction). Used by profile transfers.
+/// timestamp (caller holds the transaction); returns the new row's id. Used by
+/// profile transfers.
 pub(super) fn insert_auth_event_on(
     conn: &rusqlite::Connection,
     host_name: &str,
     event: &AuthEvent,
-) -> Result<()> {
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO auth_events (host_name, username, via, status, note, log_path, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -911,42 +905,38 @@ pub(super) fn insert_auth_event_on(
             event.created_at
         ],
     )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Connection-level delete of audit events by id (caller holds the
+/// transaction). The move phase of a profile transfer passes the ids it
+/// copied, so events written meanwhile stay.
+pub(super) fn delete_auth_events_on(conn: &rusqlite::Connection, ids: &[i64]) -> Result<()> {
+    for id in ids {
+        conn.execute("DELETE FROM auth_events WHERE id = ?1", params![id])?;
+    }
     Ok(())
 }
 
-/// Connection-level delete of one host's audit events (caller holds the
-/// transaction). Used by the move phase of a profile transfer.
-pub(super) fn delete_auth_events_for_host_on(
-    conn: &rusqlite::Connection,
-    host_name: &str,
-) -> Result<()> {
-    conn.execute(
-        "DELETE FROM auth_events WHERE host_name = ?1",
-        params![host_name],
-    )?;
-    Ok(())
+/// [`LauncherStore::get_host`] on a caller-held connection.
+pub(super) fn get_host_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<ManagedHost>> {
+    load_host_by_id(conn, id)
 }
 
-/// Delete one host's audit events with an id above `floor`, returning how many
-/// went: only what a transfer inserted, never older rows under the same name.
-pub(super) fn delete_auth_events_since_on(
-    conn: &rusqlite::Connection,
-    host_name: &str,
-    floor: i64,
-) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM auth_events WHERE host_name = ?1 AND id > ?2",
-        params![host_name, floor],
-    )?)
-}
-
-/// Connection-level host insert + reload (caller holds the transaction).
-pub(super) fn create_host_on(conn: &rusqlite::Connection, host: &NewHost) -> Result<ManagedHost> {
+/// The checks [`create_host_on`] makes before it inserts, for an import
+/// preview that must refuse exactly what the import would.
+pub(crate) fn check_new_host(host: &NewHost) -> Result<()> {
     reject_option_like("name", &host.name)?;
     reject_option_like("address", &host.address)?;
     if let Some(user) = &host.username {
         reject_option_like("username", user)?;
     }
+    Ok(())
+}
+
+/// Connection-level host insert + reload (caller holds the transaction).
+pub(super) fn create_host_on(conn: &rusqlite::Connection, host: &NewHost) -> Result<ManagedHost> {
+    check_new_host(host)?;
     let now = now_ts();
     let tags_json = tags_to_json(&host.tags)?;
     let source = host.source.as_str();
@@ -1416,6 +1406,19 @@ fn tree_ordered_groups(flat: Vec<HostGroup>) -> Vec<HostGroup> {
         }
     }
     out
+}
+
+/// Connection-level [`LauncherStore::get_group`] (caller holds the transaction).
+pub(super) fn get_group_on(conn: &rusqlite::Connection, id: i64) -> Result<Option<HostGroup>> {
+    conn.prepare(
+        "SELECT id, name, sort_order, default_identity_id, default_username,
+                default_port, default_proxy_jump, default_transport,
+                default_forward_agent, parent_id, reserved
+         FROM host_groups WHERE id = ?1",
+    )?
+    .query_row(params![id], row_to_group)
+    .optional()
+    .map_err(Into::into)
 }
 
 fn row_to_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostGroup> {

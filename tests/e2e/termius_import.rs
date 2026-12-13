@@ -229,3 +229,31 @@ fn import_prompt_bad_path_keeps_prompt_open_with_notice() {
         .unwrap_or("")
         .contains("L00t.csv not found"));
 }
+
+#[test]
+fn an_unstored_import_password_leaves_the_row_unflagged() {
+    // A store that accepts writes but keeps nothing (no session bus): the
+    // row must not claim a password that is not there.
+    let export = tempfile::tempdir().unwrap();
+    std::fs::write(
+        export.path().join("L00t.csv"),
+        "Label,Host,Port,Username,Password,SSH_Key,OS\n\
+         dev-lab,192.0.2.15,22,alice,s3cret,,\n",
+    )
+    .unwrap();
+    let store = Arc::new(LauncherStore::open_in_memory().unwrap());
+    let report = sshub::import::termius_csv::import_csv_export(
+        export.path(),
+        &store,
+        &sshub::credentials::NoopPasswordStore,
+    )
+    .unwrap();
+    assert_eq!(report.keyring_failures, 1);
+    assert!(
+        !store
+            .get_host_by_name("dev-lab")
+            .unwrap()
+            .unwrap()
+            .has_password
+    );
+}

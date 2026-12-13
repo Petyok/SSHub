@@ -289,6 +289,18 @@ fn replace_binary(tag: &str) -> Result<String> {
     let dir = exe
         .parent()
         .context("the running binary has no directory")?;
+    let download = |file: &str| {
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--proto-redir", "=https", "--max-time", "300"])
+            .arg(format!(
+                "https://github.com/{REPO}/releases/download/{tag}/{file}"
+            ));
+        curl
+    };
+    // Fetched before the update directory exists, so the one download that
+    // does write there is all the sweep's ten minutes have to cover.
+    let sums = run(&mut download("SHA256SUMS"))
+        .with_context(|| format!("cannot fetch the checksums of {tag}"))?;
     sweep_stale_update_dirs(dir);
     // Next to the binary, so the final rename stays on one filesystem and the
     // swap is atomic. Removed on every return from here; a quit or a kill
@@ -297,20 +309,14 @@ fn replace_binary(tag: &str) -> Result<String> {
         .prefix(UPDATE_DIR_PREFIX)
         .tempdir_in(dir)
         .with_context(|| format!("cannot write to {}", dir.display()))?;
+    std::fs::write(tmp.path().join(UPDATE_MARKER), "")
+        .with_context(|| format!("cannot write to {}", dir.display()))?;
+    let name = format!("sshub-{tag}-{target}.tar.gz");
     let archive = tmp.path().join("sshub.tar.gz");
-    run(Command::new("curl")
-        .args([
-            "-fsSL",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            "300",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg(format!(
-            "https://github.com/{REPO}/releases/download/{tag}/sshub-{tag}-{target}.tar.gz"
-        )))?;
+    run(download(&name).arg("-o").arg(&archive))?;
+    // Before anything is unpacked or run: the version check below only asks
+    // the downloaded binary itself.
+    verify_digest(&archive, &sums, &name)?;
     // Run as root, tar would otherwise give the file the release runner's uid.
     run(Command::new("tar")
         .args(["--no-same-owner", "-xzf"])
@@ -334,11 +340,50 @@ fn replace_binary(tag: &str) -> Result<String> {
     Ok(reported)
 }
 
+/// Check `file` against the line for `name` in a `sha256sum`-format listing
+/// (the release's `SHA256SUMS`).
+fn verify_digest(file: &std::path::Path, sums: &str, name: &str) -> Result<()> {
+    let listed = sums
+        .lines()
+        .find_map(|line| {
+            let (digest, listed_name) = line.trim().split_once(char::is_whitespace)?;
+            // `*name` is sha256sum's binary-mode spelling of the same file.
+            (listed_name.trim_start().trim_start_matches('*') == name).then_some(digest)
+        })
+        .ok_or_else(|| anyhow!("the release checksums do not list {name}"))?;
+    let mut hasher = if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("shasum");
+        cmd.args(["-a", "256"]);
+        cmd
+    } else {
+        Command::new("sha256sum")
+    };
+    let out = run(hasher.arg(file))?;
+    // A path with a backslash or a line break makes both tools escape it and
+    // mark the line with a leading `\`.
+    let actual = out
+        .trim_start_matches('\\')
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(listed) {
+        bail!("the download of {name} does not match the release checksum");
+    }
+    Ok(())
+}
+
 const UPDATE_DIR_PREFIX: &str = ".sshub-update-";
+/// Written into every update directory as it is made: the sweep's proof that a
+/// directory with the prefix is ours, not the user's `.sshub-update-backup`.
+const UPDATE_MARKER: &str = ".sshub-updater";
+/// Everything an update directory ever holds.
+const UPDATE_FILES: [&str; 3] = [UPDATE_MARKER, "sshub.tar.gz", "sshub"];
 
 /// Remove update directories an earlier run left in `dir`. A live one is never
 /// older than the 300 s download limit (its mtime moves when the first byte of
 /// the archive arrives and again when it is unpacked), so ten minutes means dead.
+/// Only a directory holding the marker and nothing but [`UPDATE_FILES`] is
+/// removed, file by file, never recursively.
 fn sweep_stale_update_dirs(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -354,8 +399,25 @@ fn sweep_stale_update_dirs(dir: &std::path::Path) {
                     && m.modified()
                         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 600))
             });
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(names) = std::fs::read_dir(&path).and_then(|d| {
+            d.map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        }) else {
+            continue;
+        };
+        let ours = names.iter().any(|n| n == UPDATE_MARKER)
+            && names.iter().all(|n| UPDATE_FILES.iter().any(|f| n == *f));
+        if ours {
+            // A directory named like one of these files makes `remove_dir`
+            // fail below, which leaves the rest alone.
+            for name in &names {
+                let _ = std::fs::remove_file(path.join(name));
+            }
+            let _ = std::fs::remove_dir(&path);
         }
     }
 }
@@ -554,6 +616,35 @@ mod tests {
     }
 
     #[test]
+    fn a_download_must_match_its_listed_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sshub.tar.gz");
+        std::fs::write(&file, "hello").unwrap();
+        // `printf hello | sha256sum`
+        let hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let name = "sshub-v1.2.3-x86_64-unknown-linux-gnu.tar.gz";
+        let other = "sshub-v1.2.3-aarch64-apple-darwin.tar.gz";
+
+        let sums = format!("{}  {other}\n{hello}  {name}\n", "0".repeat(64));
+        verify_digest(&file, &sums, name).unwrap();
+        verify_digest(&file, &format!("{hello} *{name}\n"), name).unwrap();
+
+        // Another file's digest, a wrong one, or none at all: refused.
+        let wrong = format!("{hello}  {other}\n{}  {name}\n", "0".repeat(64));
+        assert!(verify_digest(&file, &wrong, name).is_err());
+        assert!(verify_digest(&file, &format!("{hello}  {other}\n"), name).is_err());
+        assert!(verify_digest(&file, "", name).is_err());
+
+        // An install dir with a backslash in its name: the tool escapes the
+        // path and prefixes its output line with `\`.
+        let odd = dir.path().join("bin\\dir");
+        std::fs::create_dir(&odd).unwrap();
+        let file = odd.join("sshub.tar.gz");
+        std::fs::write(&file, "hello").unwrap();
+        verify_digest(&file, &format!("{hello}  {name}\n"), name).unwrap();
+    }
+
+    #[test]
     fn sweep_removes_only_dead_update_dirs() {
         // The sweep deletes inside the user's bin directory: anything but an
         // old update directory of ours must survive it.
@@ -567,8 +658,19 @@ mod tests {
         };
         let dead = bin.path().join(".sshub-update-dead");
         std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join(UPDATE_MARKER), "").unwrap();
         std::fs::write(dead.join("sshub.tar.gz"), "x").unwrap();
         age(&dead);
+        // The user's own, named like ours: no marker, or more than we write.
+        let backup = bin.path().join(".sshub-update-backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("sshub"), "x").unwrap();
+        age(&backup);
+        let crowded = bin.path().join(".sshub-update-crowded");
+        std::fs::create_dir(&crowded).unwrap();
+        std::fs::write(crowded.join(UPDATE_MARKER), "").unwrap();
+        std::fs::write(crowded.join("notes.txt"), "x").unwrap();
+        age(&crowded);
         let live = bin.path().join(".sshub-update-live");
         std::fs::create_dir(&live).unwrap();
         let other = bin.path().join("tools");
@@ -585,6 +687,14 @@ mod tests {
         assert!(!dead.exists(), "an hour-old update dir is dead");
         assert!(live.exists(), "a fresh one may be another sshub's download");
         assert!(other.exists() && file.exists());
+        assert!(
+            backup.join("sshub").exists(),
+            "no marker: not ours to delete"
+        );
+        assert!(
+            crowded.join("notes.txt").exists(),
+            "a file we never write: not ours to delete"
+        );
         assert!(link.symlink_metadata().is_ok(), "a symlink is not followed");
     }
 

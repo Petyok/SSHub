@@ -151,6 +151,7 @@ pub fn host_resolve_json(
     entry: &HostEntry,
     store: &LauncherStore,
     password_store: &dyn PasswordStore,
+    ssh_config: &std::path::Path,
     verbose: bool,
 ) -> HostResolveJson {
     let resolved = match entry.managed() {
@@ -160,8 +161,8 @@ pub fn host_resolve_json(
     let effective_identity = resolved.as_ref().and_then(|r| r.identity.as_ref());
     let (pending_secret, _) = resolve_pending_secret(entry, effective_identity, password_store);
     let base_argv = match (entry.managed(), resolved.as_ref()) {
-        (Some(m), Some(r)) => resolved_session_argv(m, r),
-        _ => session_argv_for_entry(entry),
+        (Some(m), Some(r)) => resolved_session_argv(m, r, ssh_config),
+        _ => session_argv_for_entry(entry, ssh_config),
     };
     let argv = prepare_cli_session_argv(base_argv, pending_secret.is_some(), verbose);
     HostResolveJson {

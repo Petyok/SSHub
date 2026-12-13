@@ -1131,7 +1131,7 @@ pub(crate) fn sharing_logs_in_with_the_hosts_stored_password_after_the_session_d
     // read that copy, so the second connection had nothing to log in with
     // and failed. A new connection must look the stored secret up again.
     let store = test_store();
-    let mut nh = crate::store::NewHost::launcher("dev-proxy", "10.0.0.9");
+    let mut nh = crate::store::NewHost::launcher("dest-1", "192.0.2.9");
     nh.has_password = true;
     let created = store.create_host(&nh).unwrap();
     let secrets = Arc::new(MemoryPasswordStore::default());
@@ -1154,12 +1154,12 @@ pub(crate) fn sharing_logs_in_with_the_hosts_stored_password_after_the_session_d
     let cfg = crate::session::SessionConfig {
         hops: Vec::new(),
         argv: vec!["sleep".into(), "30".into()],
-        display_name: "dev-proxy".into(),
+        display_name: "dest-1".into(),
         meta: crate::session::SessionMeta::default(),
         // What an authenticated session holds: no copy of the secret.
         pending_secret: None,
         key_push_identity: None,
-        host_name: "dev-proxy".into(),
+        host_name: "dest-1".into(),
     };
     app.sessions
         .push(crate::session::Session::spawn(cfg, (24, 80), None).unwrap());
@@ -1172,7 +1172,7 @@ pub(crate) fn sharing_logs_in_with_the_hosts_stored_password_after_the_session_d
         "the share must log in with the host's stored password"
     );
     // A session with no saved host (ad-hoc) has none to look up.
-    app.sessions[0].config.host_name = "10.0.0.9".into();
+    app.sessions[0].config.host_name = "192.0.2.9".into();
     assert!(app.stored_secret_for_session(0).is_none());
     app.shutdown_all();
 }

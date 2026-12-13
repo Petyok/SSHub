@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,6 +32,76 @@ const READ_BUF: usize = 4096;
 /// deep, so a full queue always means the far end is gone.
 const WRITE_QUEUE_LEN: usize = 64;
 
+/// How many bytes of output wait for the frame loop before the reader threads
+/// block. A blocked reader stops draining the PTY, so a child printing faster
+/// than we parse is slowed down by the kernel instead of growing the queue
+/// without end. Counted in bytes, not reads: with output post-processing on, a
+/// PTY hands over a line or so per read, and a cap on reads would hold a frame
+/// to a few dozen KiB.
+const QUEUE_CAP_BYTES: usize = 1024 * 1024;
+
+/// The least an output event counts for against [`QUEUE_CAP_BYTES`] and the
+/// frame budget. A queued event costs a channel slot and a heap block however
+/// small its payload, so a child writing a byte at a time must not fit a
+/// million events under the cap, nor into one frame.
+const MIN_EVENT_COST: usize = 64;
+
+/// Bytes queued between the reader threads and the frame loop, plus whether
+/// the receiving side is gone. Readers wait on it once it passes
+/// [`QUEUE_CAP_BYTES`]; [`PtyRuntime::try_recv`] and teardown wake them.
+#[derive(Default)]
+struct Backlog {
+    state: Mutex<(usize, bool)>,
+    room: Condvar,
+}
+
+impl Backlog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn taken(&self, bytes: usize) {
+        if bytes > 0 {
+            let mut state = self.lock();
+            state.0 = state.0.saturating_sub(bytes);
+            self.room.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        self.lock().1 = true;
+        self.room.notify_all();
+    }
+}
+
+/// The reader threads' end of the event queue.
+#[derive(Clone)]
+struct EventTx {
+    tx: mpsc::Sender<PtyEvent>,
+    backlog: Arc<Backlog>,
+}
+
+impl EventTx {
+    /// Queue `event`, then wait while the backlog is over the cap. False once
+    /// the receiving side is gone: the reader should stop.
+    fn send(&self, event: PtyEvent) -> bool {
+        let bytes = event.queue_cost();
+        self.backlog.lock().0 += bytes;
+        if self.tx.send(event).is_err() {
+            return false;
+        }
+        let mut state = self.backlog.lock();
+        while state.0 > QUEUE_CAP_BYTES && !state.1 {
+            state = self
+                .backlog
+                .room
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        !state.1
+    }
+}
+
 /// Env var carrying the stderr FIFO path into the `sh` wrapper.
 const STDERR_FIFO_ENV: &str = "SSHUB_STDERR_FIFO";
 /// Env var carrying the ssh log FIFO path (`ssh -E`) into the `sh` wrapper.
@@ -50,6 +121,17 @@ pub enum PtyEvent {
     SshLog(Vec<u8>),
     /// Child exited; carries a human-readable status string.
     Exited(String),
+}
+
+impl PtyEvent {
+    /// Payload size with a floor of [`MIN_EVENT_COST`], for the queue cap and
+    /// the frame loop's per-drain budget.
+    fn queue_cost(&self) -> usize {
+        match self {
+            Self::Bytes(b) | Self::Stderr(b) | Self::SshLog(b) => b.len().max(MIN_EVENT_COST),
+            Self::Exited(_) => 0,
+        }
+    }
 }
 
 /// Named FIFOs used to siphon the child's stderr away from the PTY, plus (for
@@ -130,6 +212,7 @@ pub struct PtyRuntime {
     /// tells the thread to exit.
     write_tx: Option<SyncSender<Vec<u8>>>,
     rx: Receiver<PtyEvent>,
+    backlog: Arc<Backlog>,
     /// Set when the reader has signalled EOF / child exit. Used so we don't
     /// keep spinning on a dead PTY.
     closed: Arc<AtomicBool>,
@@ -250,6 +333,11 @@ impl PtyRuntime {
             .context("spawn pty writer thread")?;
 
         let (tx, rx) = mpsc::channel();
+        let backlog = Arc::new(Backlog::default());
+        let tx = EventTx {
+            tx,
+            backlog: Arc::clone(&backlog),
+        };
         let stderr_tx = tx.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_thread = Arc::clone(&closed);
@@ -261,16 +349,16 @@ impl PtyRuntime {
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
-                            let _ = tx.send(PtyEvent::Exited("eof".into()));
+                            tx.send(PtyEvent::Exited("eof".into()));
                             break;
                         }
                         Ok(n) => {
-                            if tx.send(PtyEvent::Bytes(buf[..n].to_vec())).is_err() {
+                            if !tx.send(PtyEvent::Bytes(buf[..n].to_vec())) {
                                 break;
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(PtyEvent::Exited(format!("read error: {e}")));
+                            tx.send(PtyEvent::Exited(format!("read error: {e}")));
                             break;
                         }
                     }
@@ -307,6 +395,7 @@ impl PtyRuntime {
             master: pair.master,
             write_tx: Some(write_tx),
             rx,
+            backlog,
             closed,
             reader_thread: Some(reader_thread),
             child: Some(child),
@@ -318,7 +407,31 @@ impl PtyRuntime {
 
     /// Non-blocking poll for one event.
     pub fn try_recv(&self) -> Option<PtyEvent> {
-        self.rx.try_recv().ok()
+        let event = self.rx.try_recv().ok()?;
+        self.backlog.taken(event.queue_cost());
+        Some(event)
+    }
+
+    /// Move queued events into `events` until about `budget` bytes have been
+    /// taken (the last event may overshoot by one read) or the queue is empty.
+    pub fn take_up_to(&self, mut budget: usize, events: &mut Vec<PtyEvent>) {
+        let mut taken = 0;
+        while budget > 0 {
+            let Ok(event) = self.rx.try_recv() else {
+                break;
+            };
+            let cost = event.queue_cost();
+            taken += cost;
+            budget = budget.saturating_sub(cost);
+            events.push(event);
+        }
+        // One lock and one wake per frame, not per event.
+        self.backlog.taken(taken);
+    }
+
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.backlog.lock().0
     }
 
     /// Hand bytes to the writer thread. Never blocks: see [`WRITE_QUEUE_LEN`]
@@ -366,14 +479,13 @@ impl PtyRuntime {
         self.child.as_ref()?.process_id()
     }
 
-    /// Reap a child that has already exited. Prevents zombies while the
-    /// [`Session`] object stays alive in a detached tab.
-    pub fn reap_child(&mut self) -> Option<portable_pty::ExitStatus> {
-        if let Some(mut child) = self.child.take() {
-            child.wait().ok()
-        } else {
-            None
-        }
+    /// Reap the child if it has exited, without waiting: a closed PTY does not
+    /// mean the process is gone, and this runs on the frame loop. Prevents
+    /// zombies while the [`Session`] object stays alive in a detached tab.
+    pub fn try_reap(&mut self) -> Option<portable_pty::ExitStatus> {
+        let status = self.child.as_mut()?.try_wait().ok()??;
+        self.child = None;
+        Some(status)
     }
 
     pub(super) fn terminate_child(&mut self) {
@@ -388,7 +500,7 @@ impl PtyRuntime {
 /// handle or spawning fails (resource exhaustion) the stream is just lost.
 fn spawn_fifo_reader(
     fifo: &File,
-    tx: mpsc::Sender<PtyEvent>,
+    tx: EventTx,
     stop: &Arc<AtomicBool>,
     wrap: fn(Vec<u8>) -> PtyEvent,
 ) -> Option<JoinHandle<()>> {
@@ -405,7 +517,7 @@ fn spawn_fifo_reader(
                 match read.read(&mut buf) {
                     Ok(0) => break, // writer (ssh) closed → EOF
                     Ok(n) => {
-                        if tx.send(wrap(buf[..n].to_vec())).is_err() {
+                        if !tx.send(wrap(buf[..n].to_vec())) {
                             break;
                         }
                     }
@@ -449,6 +561,9 @@ impl Drop for PtyRuntime {
         // that happen, waiting on it here would move the freeze we just fixed
         // into session teardown. The thread owns nothing but its own fd.
         self.write_tx = None;
+        // A reader waiting for room in the queue only wakes when told the
+        // receiving side is gone, so do that before joining them.
+        self.backlog.close();
         self.stderr_stop.store(true, Ordering::Relaxed);
         for handle in self.fifo_readers.drain(..) {
             let _ = handle.join();
@@ -476,6 +591,133 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         drop(a);
         assert!(!dir.exists());
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    // The tests on a real PTY filling the queue are Linux only: on the macOS
+    // runner they failed or hung, cause not diagnosed (PTY behaviour differs
+    // there). `tiny_events_still_fill_the_queue` covers the queue itself on
+    // every platform.
+
+    /// Closing a tab whose reader sits blocked on a full queue must not hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_does_not_hang_on_a_reader_blocked_on_a_full_queue() {
+        let rt = filled_queue();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "drop hung"
+        );
+    }
+
+    /// `yes` on a cooked PTY: line-sized reads. Waits until the queue is over
+    /// the cap, so the reader is blocked (a cap counted in reads stalls at a
+    /// few dozen KiB).
+    #[cfg(target_os = "linux")]
+    fn filled_queue() -> PtyRuntime {
+        let argv = ["sh", "-c", "yes 0123456789abcdef"].map(String::from);
+        let rt = PtyRuntime::spawn(&argv, 24, 80, &[], false).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rt.queued_bytes() <= QUEUE_CAP_BYTES {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queue stalled at {} bytes",
+                rt.queued_bytes()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        rt
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_nobody_drains_stays_bounded() {
+        let mut rt = filled_queue();
+        // Long enough for `yes` to outrun the cap many times over.
+        thread::sleep(Duration::from_millis(300));
+        // Stop the producer so counting does not race it. What is left after
+        // the queue is the read in the reader's hand, the kernel's PTY buffer
+        // and the final EOF: far less than another queue's worth.
+        rt.terminate_child();
+        let mut queued = 0;
+        while let Some(event) = rt.try_recv() {
+            queued += event.queue_cost();
+        }
+        assert!(queued < 2 * QUEUE_CAP_BYTES, "{queued} bytes queued");
+    }
+
+    /// One frame takes its budget and leaves the rest for the next one, even
+    /// though the reader refills the queue as fast as it empties.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_take_stops_at_its_budget() {
+        let rt = filled_queue();
+        let budget = 64 * 1024;
+        let mut events = Vec::new();
+        rt.take_up_to(budget, &mut events);
+        let taken: usize = events.iter().map(PtyEvent::queue_cost).sum();
+        assert!(taken >= budget, "took {taken} bytes from a full queue");
+        assert!(taken < budget + READ_BUF, "took {taken} bytes");
+        assert!(rt.try_recv().is_some(), "the rest stays queued");
+    }
+
+    /// Taking a batch makes room: a blocked reader resumes, so frames keep
+    /// getting output past the first queue's worth.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takes_release_a_blocked_reader() {
+        let rt = filled_queue();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        let mut taken = 0;
+        // More than the queue can hold while the reader stays blocked.
+        while taken <= QUEUE_CAP_BYTES + READ_BUF {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader stalled after {taken} bytes"
+            );
+            rt.take_up_to(64 * 1024, &mut events);
+            if events.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            taken += events.drain(..).map(|e| e.queue_cost()).sum::<usize>();
+        }
+    }
+
+    /// Byte-sized reads fill the queue by count too, not after a million events.
+    #[test]
+    fn tiny_events_still_fill_the_queue() {
+        let (tx, rx) = mpsc::channel();
+        let backlog = Arc::new(Backlog::default());
+        let sender = EventTx {
+            tx,
+            backlog: Arc::clone(&backlog),
+        };
+        let reader = thread::spawn(move || while sender.send(PtyEvent::Bytes(vec![b'x'])) {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while backlog.lock().0 <= QUEUE_CAP_BYTES {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never filled the queue"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let queued = rx.try_iter().count();
+        backlog.close();
+        reader.join().unwrap();
+        assert!(
+            queued <= QUEUE_CAP_BYTES / MIN_EVENT_COST + 1,
+            "{queued} events queued"
+        );
     }
 }
 

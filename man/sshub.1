@@ -450,7 +450,8 @@ writes/reads a host-name cache for faster dynamic completion.
 .TP
 .B sshub db purge \fR[\fB\-\-yes\-i\-am\-stupid\fR]
 Delete the selected profile's launcher database (hosts, groups, identities,
-tunnels, audit log); keyring passwords are left in place.
+tunnels, audit log) and the stored passwords and passphrases of its hosts and
+identities.
 Irreversible; requires
 .BR \-\-yes\-i\-am\-stupid .
 Leaves

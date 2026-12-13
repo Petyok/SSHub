@@ -233,6 +233,11 @@ impl App {
             .sftp
             .as_ref()
             .is_some_and(|s| s.phase == crate::sftp::model::Phase::Running);
+        // A key after a failed run means its notice was seen: listing failures
+        // may show again (see `ListFailed`).
+        if !running {
+            self.sftp_run_failed = false;
+        }
         // The local pane stays browsable during a run (its listings are read
         // straight off the filesystem). The remote one doesn't: the worker
         // handles commands in order, so a listing queued behind a transfer
@@ -893,7 +898,7 @@ impl App {
     pub(crate) fn sftp_connect_to(&mut self, entry: HostEntry) -> Result<()> {
         let ssh_host = sftp_ssh_host(self.resolver.as_ref(), &self.store, &entry);
 
-        if ssh_host.proxy_jump.is_some() {
+        if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
             self.host_notice =
                 Some("SFTP via ProxyJump isn't supported yet — pick a direct host.".into());
             return Ok(());
@@ -929,6 +934,7 @@ impl App {
         self.sftp = Some(state);
         self.sftp_tx = Some(tx);
         self.sftp_rx = Some(rx);
+        self.sftp_swallow_done = 0;
         self.sftp_host = Some(entry.name().to_string());
         self.apply_saved_hidden();
         // Slide the "connecting…" layer in from the right over the picker (#35).
@@ -1003,8 +1009,11 @@ impl App {
             self.host_notice = Some("connect the SFTP browser first".into());
             return Ok(());
         }
+        if self.sftp_queue_pins_left_pane() {
+            return Ok(());
+        }
         let ssh_host = sftp_ssh_host(self.resolver.as_ref(), &self.store, &entry);
-        if ssh_host.proxy_jump.is_some() {
+        if crate::sftp::transport::needs_proxy_jump(&ssh_host) {
             self.host_notice =
                 Some("SFTP via ProxyJump isn't supported yet — pick a direct host.".into());
             return Ok(());
@@ -1025,6 +1034,7 @@ impl App {
         let _ = tx.send(SftpCommand::ListDir(Side::Remote, cwd.clone()));
         self.sftp_tx2 = Some(tx);
         self.sftp_rx2 = Some(rx);
+        self.sftp_swallow_done2 = 0;
         if let Some(s) = self.sftp.as_mut() {
             s.left_host = Some(entry.name().to_string());
             s.left_connecting = true;
@@ -1034,15 +1044,37 @@ impl App {
         Ok(())
     }
 
+    /// Queued transfers hold bare paths whose meaning depends on what the left
+    /// pane shows: a download staged into a second server would land on the
+    /// local disk once the pane went local. So the pane keeps its endpoint
+    /// while anything is staged or in flight (a run keeps its own copy, so an
+    /// emptied queue does not mean idle). Returns true (and says why) when it must.
+    fn sftp_queue_pins_left_pane(&mut self) -> bool {
+        let staged = self.sftp.as_ref().map_or(0, |s| s.queue.len());
+        let running = self.sftp_relay.is_some()
+            || self
+                .sftp
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Running);
+        if running {
+            self.sftp_notice("a transfer is running: wait for it to finish first");
+        } else if staged > 0 {
+            self.sftp_notice(&format!(
+                "{staged} transfer(s) queued for this pane: run or unstage them first"
+            ));
+        }
+        running || staged > 0
+    }
+
     /// Send the left pane back to the local filesystem, dropping its server
     /// connection (the worker self-terminates when its sender goes).
     pub(crate) fn sftp_left_pane_to_local(&mut self) {
-        // Any relay in flight has one end on the server we're dropping.
-        if self.sftp_relay.is_some() {
-            self.sftp_relay_abort("second host disconnected — transfer stopped");
+        if self.sftp_queue_pins_left_pane() {
+            return;
         }
         self.sftp_tx2 = None;
         self.sftp_rx2 = None;
+        self.sftp_swallow_done2 = 0;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_local_dir(&cwd);
         if let Some(s) = self.sftp.as_mut() {
@@ -1081,6 +1113,15 @@ impl App {
     /// worker (async, applied on the `DirListing` event); local listings are
     /// read synchronously from the filesystem here.
     fn sftp_navigate(&mut self, side: Side, path: PathBuf) {
+        // Moving on (by key, click or the go-to prompt) after a failed run
+        // means its notice was seen: this listing's failure may show.
+        if !self
+            .sftp
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::sftp::model::Phase::Running)
+        {
+            self.sftp_run_failed = false;
+        }
         match side {
             Side::Remote => {
                 // Don't touch cwd/entries optimistically: the DirListing event
@@ -1218,7 +1259,7 @@ impl App {
             .map(|tx| tx.send(SftpCommand::RunQueue(vec![cmd])).is_ok())
             .unwrap_or(false);
         if !sent {
-            self.sftp_relay_abort("not connected — transfer stopped");
+            self.sftp_relay_abort("not connected — transfer stopped", false);
         }
     }
 
@@ -1287,24 +1328,48 @@ impl App {
         }
     }
 
-    /// Consume one owed trailing `QueueDone`, if any. Returns whether this
-    /// event was one of them and should be ignored.
-    fn sftp_take_swallowed_done(&mut self) -> bool {
-        if self.sftp_swallow_done == 0 {
+    /// `QueueDone` events still owed by the worker of `side`'s pane.
+    fn sftp_swallow(&mut self, side: Side) -> &mut usize {
+        match side {
+            Side::Remote => &mut self.sftp_swallow_done,
+            Side::Local => &mut self.sftp_swallow_done2,
+        }
+    }
+
+    /// Consume one owed trailing `QueueDone` from `side`'s worker, if any.
+    /// Returns whether this event was one of them and should be ignored.
+    fn sftp_take_swallowed_done(&mut self, side: Side) -> bool {
+        let owed = self.sftp_swallow(side);
+        if *owed == 0 {
             return false;
         }
-        self.sftp_swallow_done -= 1;
+        *owed -= 1;
         true
     }
 
+    /// The pane whose worker runs the relay's current leg.
+    fn sftp_relay_leg_side(&self) -> Option<Side> {
+        let relay = self.sftp_relay.as_ref()?;
+        // `Download` means right-to-left, so the source is the right pane.
+        let from_right = relay.items.front()?.direction == Direction::Download;
+        Some(match (relay.leg, from_right) {
+            (RelayLeg::Fetching, true) | (RelayLeg::Pushing, false) => Side::Remote,
+            _ => Side::Local,
+        })
+    }
+
     /// Stop a relay part-way with a notice, leaving whatever hasn't moved in
-    /// the queue so it can be retried.
-    fn sftp_relay_abort(&mut self, msg: &str) {
+    /// the queue so it can be retried. `leg_alive`: the current leg's worker
+    /// still runs it, so its `QueueDone` is still to come.
+    fn sftp_relay_abort(&mut self, msg: &str, leg_alive: bool) {
+        // The leg that failed still owes us a `QueueDone`; swallow it (unless
+        // its worker is gone and never sends it), and tell both workers to
+        // stop in case one is still grinding through a tree.
+        if let Some(side) = self.sftp_relay_leg_side().filter(|_| leg_alive) {
+            *self.sftp_swallow(side) += 1;
+        }
         // Dropping the relay drops its scratch directory with it.
         self.sftp_relay = None;
-        // The leg that failed still owes us a `QueueDone`; swallow it, and tell
-        // both workers to stop in case one is still grinding through a tree.
-        self.sftp_swallow_done += 1;
         for tx in [self.sftp_tx.as_ref(), self.sftp_tx2.as_ref()]
             .into_iter()
             .flatten()
@@ -1377,6 +1442,10 @@ impl App {
         self.sftp_host = None;
         self.sftp_tx2 = None;
         self.sftp_rx2 = None;
+        // Their workers are gone; nothing they owed will arrive.
+        self.sftp_swallow_done = 0;
+        self.sftp_swallow_done2 = 0;
+        self.sftp_run_failed = false;
     }
 
     /// An async connect failure lands whenever the handshake gives up, so it
@@ -1411,7 +1480,15 @@ impl App {
                     .and_then(|s| s.left_host.clone())
                     .unwrap_or_default();
                 // Fall back to the local filesystem rather than leaving the
-                // pane stuck on a server that never answered.
+                // pane stuck on a server that never answered. Anything staged
+                // or running meanwhile pointed at that server, so it goes too.
+                if self.sftp_relay.is_some() {
+                    let leg_alive = self.sftp_relay_leg_side() == Some(Side::Remote);
+                    self.sftp_relay_abort("second host disconnected — transfer stopped", leg_alive);
+                }
+                if let Some(s) = self.sftp.as_mut() {
+                    s.queue.clear();
+                }
                 self.sftp_left_pane_to_local();
                 self.report_sftp_connect_failure(format!("Could not connect to {host}:\n{msg}"));
             }
@@ -1423,9 +1500,11 @@ impl App {
                 }
             }
             SftpEvent::OpDone => self.sftp_refresh_panes(),
+            SftpEvent::ListFailed(msg) if !self.sftp_run_failed => self.sftp_notice(&msg),
+            SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
-                self.sftp_relay_abort(&msg);
+                self.sftp_relay_abort(&msg, true);
                 self.sftp_refresh_panes();
             }
             SftpEvent::Error(msg) => {
@@ -1437,7 +1516,7 @@ impl App {
             }
             // This worker only ever runs one leg of a relay at a time.
             SftpEvent::QueueDone => {
-                if !self.sftp_take_swallowed_done() {
+                if !self.sftp_take_swallowed_done(Side::Local) {
                     self.sftp_relay_queue_done();
                 }
             }
@@ -1492,6 +1571,11 @@ impl App {
                 }
             }
             SftpEvent::Names(path, entries) => self.sftp_goto_names(Side::Remote, path, entries),
+            // Until an aborted relay leg's `QueueDone` arrives, this worker's
+            // item events are that leg's: indices into its one-item run, not
+            // into whatever run started since.
+            SftpEvent::Progress { .. } | SftpEvent::TransferDone(_)
+                if self.sftp_swallow_done > 0 => {}
             SftpEvent::Progress {
                 transferred, size, ..
             } if self.sftp_relay.is_some() => self.sftp_relay_progress(transferred, size),
@@ -1510,8 +1594,15 @@ impl App {
                     });
                 }
             }
-            SftpEvent::TransferDone(_) => {}
-            SftpEvent::QueueDone if self.sftp_take_swallowed_done() => {}
+            // A relay leg's index is into its own one-item run, not the queue;
+            // the relay takes items off the queue itself.
+            SftpEvent::TransferDone(_) if self.sftp_relay.is_some() => {}
+            SftpEvent::TransferDone(index) => {
+                if let Some(s) = self.sftp.as_mut() {
+                    s.transfer_done(index);
+                }
+            }
+            SftpEvent::QueueDone if self.sftp_take_swallowed_done(Side::Remote) => {}
             SftpEvent::QueueDone if self.sftp_relay.is_some() => {
                 self.sftp_relay_queue_done();
             }
@@ -1536,9 +1627,15 @@ impl App {
                 // A remote remove/mkdir/rename landed — re-list so it shows.
                 self.sftp_refresh_panes();
             }
+            // No re-list here: the directory that just failed would fail again.
+            // The re-list after a failed run fails at once when the run lost
+            // the session; it must not hide the run's error, which may be the
+            // only place naming where the partial files are.
+            SftpEvent::ListFailed(msg) if !self.sftp_run_failed => self.sftp_notice(&msg),
+            SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
-                self.sftp_relay_abort(&msg);
+                self.sftp_relay_abort(&msg, true);
                 self.sftp_refresh_panes();
             }
             SftpEvent::Error(msg) => {

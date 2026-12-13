@@ -210,28 +210,8 @@ impl App {
             );
         } else {
             self.tunnel_manager.resume_auto_reconnect(tunnel.id);
-            let (secret, _) = host
-                .as_ref()
-                .map(|h| resolve_pending_secret_for_managed(h, self.password_store.as_ref()))
-                .unwrap_or((None, String::new()));
-            // Effective connection (host-explicit → group chain → global), the
-            // same resolution every connect path uses; a failure falls back to
-            // the stored row rather than refusing the tunnel.
             let start_result = match host.as_ref() {
-                Some(h) => {
-                    let resolved = self
-                        .store
-                        .resolve_connection(h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(h));
-                    let hops = hop_secrets(
-                        &self.store,
-                        &self.hosts,
-                        self.password_store.as_ref(),
-                        resolved.proxy_jump.as_deref(),
-                    );
-                    self.tunnel_manager
-                        .start(&tunnel, h, &resolved, secret.as_ref(), &hops)
-                }
+                Some(h) => self.start_tunnel_for(&tunnel, h),
                 None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
             match start_result {
@@ -628,38 +608,56 @@ impl App {
             host_id: form.host_id,
             tunnel_type: form.tunnel_type,
             local_port,
-            remote_host: form.remote_host,
+            remote_host: form.remote_host.clone(),
             remote_port,
-            label: if form.label.is_empty() {
-                None
-            } else {
-                Some(form.label)
-            },
+            label: (!form.label.is_empty()).then(|| form.label.clone()),
             // Preserved below when editing an existing tunnel.
             auto_connect: form.auto_connect,
         };
 
+        // A failed write (the picked host deleted meanwhile, a locked
+        // database) keeps the form open with the reason; it must not unwind
+        // the event loop, which would take every session and tunnel down.
+        let written = match form.editing_id {
+            None => self.store.create_tunnel(&new).map(|_| true),
+            // In place: a failed write leaves the old definition, and the
+            // running child (if any) untouched.
+            Some(id) => self.store.update_tunnel(id, &new),
+        };
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => {
+                self.tunnel_notice = Some(format!("Not saved: {e:#}"));
+                self.tunnel_form = Some(form);
+                return Ok(());
+            }
+        };
         let mut restart = None;
         match form.editing_id {
             None => {
-                self.store.create_tunnel(&new)?;
                 self.tunnel_notice = Some(format!("Created tunnel :{local_port}"));
             }
             Some(id) => {
-                // Editing recreates the row under a fresh id, so a still-running
-                // child would be orphaned (holding its local port, invisible to
-                // the UI). Stop it first, mirroring the delete path, and bring
-                // the new row back up below if it was live.
+                if !written {
+                    // Deleted elsewhere: its child must not keep the port
+                    // after the row is gone from this window's list.
+                    self.tunnel_manager.stop_user(id)?;
+                    self.tunnel_notice =
+                        Some(format!("Tunnel :{local_port} was deleted elsewhere"));
+                    self.reload_tunnels()?;
+                    self.mode = AppMode::Normal;
+                    return Ok(());
+                }
+                // A running child still forwards the old definition: stop it
+                // and bring the tunnel back up below if it was live.
                 let live = self.tunnel_manager.is_running(id)
                     || self.tunnel_manager.has_child(id)
                     || self.tunnel_manager.is_reconnecting(id);
                 if live || self.tunnel_manager.is_gave_up(id) {
                     self.tunnel_manager.stop_user(id)?;
                 }
-                self.store.delete_tunnel(id)?;
-                let new_id = self.store.create_tunnel(&new)?;
                 self.tunnel_notice = Some(format!("Updated tunnel :{local_port}"));
-                restart = live.then_some(new_id);
+                restart = live.then_some(id);
             }
         }
 
@@ -688,6 +686,33 @@ impl App {
         Ok(())
     }
 
+    /// Start `tunnel` over `host`'s effective connection (host-explicit →
+    /// group chain → global), the same resolution every connect path uses. A
+    /// resolution failure refuses the tunnel: the stored row alone may lack
+    /// an inherited jump, and the tunnel would then go direct.
+    fn start_tunnel_for(
+        &mut self,
+        tunnel: &crate::store::Tunnel,
+        host: &ManagedHost,
+    ) -> Result<()> {
+        let resolved = self.store.resolve_connection(host)?;
+        let (secret, _) = resolve_pending_secret_for_managed(
+            host,
+            resolved.identity.as_ref(),
+            self.password_store.as_ref(),
+        );
+        let hops = hop_secrets(
+            &self.store,
+            &self.hosts,
+            self.password_store.as_ref(),
+            resolved.proxy_jump.as_deref(),
+            // A tunnel's argv always carries the expanded `-J`.
+            true,
+        );
+        self.tunnel_manager
+            .start(tunnel, host, &resolved, secret.as_ref(), &hops)
+    }
+
     pub(crate) fn bootstrap_auto_connect_tunnels(&mut self) -> Result<()> {
         self.reload_tunnels()?;
         let tunnels: Vec<_> = self
@@ -709,25 +734,8 @@ impl App {
             let host_name = host.as_ref().map(|h| h.name.as_str()).unwrap_or("unknown");
             let label = tunnel.label.as_deref().unwrap_or("");
             self.tunnel_manager.resume_auto_reconnect(tunnel.id);
-            let (secret, _) = host
-                .as_ref()
-                .map(|h| resolve_pending_secret_for_managed(h, self.password_store.as_ref()))
-                .unwrap_or((None, String::new()));
             let start_result = match host.as_ref() {
-                Some(h) => {
-                    let resolved = self
-                        .store
-                        .resolve_connection(h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(h));
-                    let hops = hop_secrets(
-                        &self.store,
-                        &self.hosts,
-                        self.password_store.as_ref(),
-                        resolved.proxy_jump.as_deref(),
-                    );
-                    self.tunnel_manager
-                        .start(&tunnel, h, &resolved, secret.as_ref(), &hops)
-                }
+                Some(h) => self.start_tunnel_for(&tunnel, h),
                 None => Err(anyhow::anyhow!("No host associated with tunnel")),
             };
             match start_result {
@@ -781,22 +789,22 @@ impl App {
         let events = self.tunnel_manager.tick_reconnect(
             &self.tunnels,
             &self.config.tunnel_reconnect,
-            |host_id| {
-                store.get_host(host_id).ok().flatten().map(|h| {
-                    let resolved = store
-                        .resolve_connection(&h)
-                        .unwrap_or_else(|_| crate::store::ResolvedConnection::from_stored(&h));
-                    (h, resolved)
-                })
-            },
+            |host_id| crate::tunnel::resolve_tunnel_host(&store, host_id),
             |host, resolved| {
                 (
-                    resolve_pending_secret_for_managed(host, self.password_store.as_ref()).0,
+                    resolve_pending_secret_for_managed(
+                        host,
+                        resolved.identity.as_ref(),
+                        self.password_store.as_ref(),
+                    )
+                    .0,
                     hop_secrets(
                         &store,
                         &self.hosts,
                         self.password_store.as_ref(),
                         resolved.proxy_jump.as_deref(),
+                        // A tunnel's argv always carries the expanded `-J`.
+                        true,
                     ),
                 )
             },
@@ -818,14 +826,28 @@ impl App {
     /// to slide it onto a different tunnel — with the reload now running on a
     /// timer, the next `d` would have hit whatever moved under the cursor.
     ///
-    /// Our own children are left alone. An edit elsewhere is a delete plus an
-    /// insert (there is no `UPDATE` for tunnels), so "this id is gone" does not
-    /// mean "this tunnel is gone", and killing the child on that signal would
-    /// take down a tunnel someone merely relabelled in another window.
+    /// An edit elsewhere updates the row in place under the same id. A live
+    /// child of ours still forwards the definition it was started with, so a
+    /// tunnel whose forward differs from it is restarted on the new one
+    /// (compared with the child, not with the last list: any other reload may
+    /// have brought the edit in first). A retry already starts from the
+    /// current list. A child whose row is gone is left alone: an older SSHub
+    /// edits by delete plus insert, so "this id is gone" does not mean "this
+    /// tunnel is gone".
     pub(crate) fn sync_tunnels_from_store(&mut self) -> Result<()> {
         self.tunnels_synced = std::time::Instant::now();
         let selected_id = self.tunnels.get(self.tunnel_selected).map(|t| t.id);
         self.reload_tunnels()?;
+        let changed: Vec<i64> = self
+            .tunnels
+            .iter()
+            .filter(|t| self.tunnel_manager.forwards_stale(t))
+            .map(|t| t.id)
+            .collect();
+        for id in changed {
+            self.tunnel_manager.stop_user(id)?;
+            self.toggle_tunnel_by_id(id)?;
+        }
         self.tunnel_selected = selected_id
             .and_then(|id| self.tunnels.iter().position(|t| t.id == id))
             .unwrap_or(self.tunnel_selected)

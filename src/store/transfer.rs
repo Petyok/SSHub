@@ -48,6 +48,9 @@ pub struct PlannedItem {
     /// `Some(message)` when this item cannot transfer (active session /
     /// running tunnel on the host, or a tunnel of such a host).
     pub blocked: Option<String>,
+    /// Tunnels: the source row's id. Applying resolves the row by it, never by
+    /// `src_name`: a label or a `tunnel#<id>` handle can also name another row.
+    pub tunnel_id: Option<i64>,
 }
 
 /// Ordered (groups, identities, hosts, tunnels) plan for one destination profile.
@@ -186,13 +189,17 @@ pub struct TransferResult {
     pub created_identities: Vec<CreatedRow>,
     /// Every group created in the destination.
     pub created_groups: Vec<CreatedRow>,
+    /// Every tunnel created in the destination (`name` = the plan's handle).
+    pub created_tunnels: Vec<CreatedRow>,
     /// One message per secret a move could not carry (never a secret value).
     pub carry_failures: Vec<String>,
-    /// Names of the hosts and identities a move left in the SOURCE because
-    /// their secret did not carry: still there, still holding their password.
-    /// A host's destination copy is removed again, so repeating the move does
-    /// not duplicate it; an identity's destination copy stays (moved hosts
-    /// point at it).
+    /// Names of the rows a move left in the SOURCE: hosts and identities whose
+    /// secret did not carry (still there, still holding their password), and
+    /// hosts, identities, groups and tunnels another instance changed during
+    /// the move (a host whose tunnel changed stays with it). A host's or
+    /// tunnel's destination copy is removed again, so repeating the move does
+    /// not duplicate it; an identity's goes when no moved host uses it; a
+    /// group's copy stays.
     pub kept_in_source: Vec<String>,
 }
 
@@ -252,6 +259,9 @@ struct CarryOutcome {
     failed_identities: HashSet<i64>,
     messages: Vec<String>,
     kept: Vec<String>,
+    /// Source key -> the secret carried for it (`None`: there was none). The
+    /// source deletion re-reads these: a secret replaced since is an edit.
+    carried: HashMap<String, Option<String>>,
 }
 
 /// Copy the saved secret of every created host and identity from the source
@@ -270,6 +280,7 @@ fn carry_secrets(
         failed_identities: HashSet::new(),
         messages: Vec::new(),
         kept: Vec::new(),
+        carried: HashMap::new(),
     };
     for row in &result.created_hosts {
         let carried = carry_one(
@@ -289,10 +300,15 @@ fn carry_secrets(
                     .map(|_| ())
             },
         );
-        if let Err(message) = carried {
-            out.failed_hosts.insert(row.src_id);
-            out.kept.push(row.name.clone());
-            out.messages.push(format!("host '{}': {message}", row.name));
+        match carried {
+            Ok(secret) => {
+                out.carried.insert(host_key(row.src_id), secret);
+            }
+            Err(message) => {
+                out.failed_hosts.insert(row.src_id);
+                out.kept.push(row.name.clone());
+                out.messages.push(format!("host '{}': {message}", row.name));
+            }
         }
     }
     for row in &result.created_identities {
@@ -313,11 +329,16 @@ fn carry_secrets(
                     .map(|_| ())
             },
         );
-        if let Err(message) = carried {
-            out.failed_identities.insert(row.src_id);
-            out.kept.push(row.name.clone());
-            out.messages
-                .push(format!("identity '{}': {message}", row.name));
+        match carried {
+            Ok(secret) => {
+                out.carried.insert(identity_key(row.src_id), secret);
+            }
+            Err(message) => {
+                out.failed_identities.insert(row.src_id);
+                out.kept.push(row.name.clone());
+                out.messages
+                    .push(format!("identity '{}': {message}", row.name));
+            }
         }
     }
     // A host whose identity stays behind must stay too: moved, it would point
@@ -337,22 +358,22 @@ fn carry_secrets(
     out
 }
 
-/// Carry one secret `from` -> `to`. A half-done carry (secret written, row
-/// flag not) is rolled back so the destination never keeps a secret nothing
-/// points at.
+/// Carry one secret `from` -> `to`, returning what was carried. A half-done
+/// carry (secret written, row flag not) is rolled back so the destination
+/// never keeps a secret nothing points at.
 fn carry_one(
     stores: &SecretStores<'_>,
     row: &CreatedRow,
     from: &str,
     to: &str,
     flag_row: impl FnOnce() -> anyhow::Result<()>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // The row flag is only a hint: a password saved through "remember" lives
     // in the store with the flag unset, and presence decides everywhere else
     // (`resolve_pending_secret`). Skipping unflagged rows would purge it.
     let secret = match stores.src.get(from) {
         Ok(Some(secret)) => secret,
-        Ok(None) if !row.had_secret => return Ok(()),
+        Ok(None) if !row.had_secret => return Ok(None),
         // Flagged but absent: a different store than the one that holds it
         // (keyring vs credentials.json), not "nothing to carry".
         Ok(None) => {
@@ -371,13 +392,13 @@ fn carry_one(
         let _ = stores.dest.delete(to);
         return Err(format!("destination row not updated: {e:#}"));
     }
-    Ok(())
+    Ok(Some(secret))
 }
 
 /// Warning for the secrets a move could not carry: one headline naming at
 /// most five of the rows left behind, then at most five failure lines. The
-/// named rows were NOT moved (the source originals stay and their destination
-/// copies were removed), so the move can be repeated once the cause is fixed.
+/// named rows were NOT moved (the source originals stay; see
+/// [`TransferResult::kept_in_source`] for their destination copies).
 pub fn secret_carry_warning(failures: &[String], kept: &[String]) -> String {
     const SHOWN: usize = 5;
     let mut names = kept
@@ -393,7 +414,7 @@ pub fn secret_carry_warning(failures: &[String], kept: &[String]) -> String {
         format!("{} problem(s) finishing the move:", failures.len())
     } else {
         format!(
-            "{} problem(s) carrying secrets; these stay in the source profile: {names}",
+            "{} problem(s) finishing the move; these stay in the source profile: {names}",
             failures.len()
         )
     };
@@ -430,9 +451,8 @@ pub fn unique_dest_name(base: &str, existing: &[String]) -> String {
         n += 1;
     }
 }
-/// Canonical tunnel token grammar, shared by the engine, the TUI scope picker
-/// (which yields `:<port>` for unlabeled tunnels), and the CLI (which passes
-/// the resolved tunnel's label or `tunnel#<id>`).
+/// Canonical tunnel token grammar, shared by the engine, the guided migration,
+/// the TUI scope picker and the CLI (the last three pass `tunnel#<id>`).
 ///
 /// A token selects a tunnel when it equals the label, the bare id (`42`), the
 /// stored fallback name (`tunnel#42`), or the port token (`:8080`). A bare
@@ -595,6 +615,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked: None,
+            tunnel_id: None,
         });
     }
     for name in &identity_names {
@@ -606,6 +627,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked: None,
+            tunnel_id: None,
         });
     }
     for name in &host_names {
@@ -620,6 +642,7 @@ pub fn build_transfer_plan(
             dest_name: dest.clone(),
             renamed: dest != *name,
             blocked,
+            tunnel_id: None,
         });
     }
     for idx in tunnel_scope {
@@ -633,10 +656,9 @@ pub fn build_transfer_plan(
                 let dest = unique_dest_name(label, &used_tunnels);
                 used_tunnels.push(dest.clone());
                 let renamed = dest != *label;
-                // The label is the plan's handle on the row only while it picks
-                // exactly this tunnel; a shared label (or one that reads as
-                // another tunnel's id or port) would apply to, and a move
-                // would delete, the wrong rows.
+                // Shown by its label only while that picks exactly this
+                // tunnel; a shared label (or one that reads as another
+                // tunnel's id or port) shows the id instead.
                 let unique = src_snapshot
                     .tunnels
                     .iter()
@@ -669,6 +691,7 @@ pub fn build_transfer_plan(
             dest_name,
             renamed,
             blocked,
+            tunnel_id: Some(tunnel.id),
         });
     }
     // Audit events ride with their host: runnable only when the host is.
@@ -682,6 +705,7 @@ pub fn build_transfer_plan(
             dest_name: host.dest_name.clone(),
             renamed: false,
             blocked: host.blocked.clone(),
+            tunnel_id: None,
         })
         .collect();
     items.extend(audit_items);
@@ -765,6 +789,16 @@ pub fn apply_transfer_plan_with_secrets(
         .collect::<anyhow::Result<_>>()?;
     let src_host_by_name: HashMap<&str, &ManagedHost> =
         src_hosts.iter().map(|h| (h.name.as_str(), h)).collect();
+    // The identity a host actually authenticates with, inherited group
+    // defaults included: a move must keep the host when that identity's
+    // secret fails to carry, not only when the host names it itself.
+    let effective_identity: HashMap<i64, Option<i64>> = plan
+        .runnable()
+        .iter()
+        .filter(|item| item.kind == "host")
+        .filter_map(|item| src_host_by_name.get(item.src_name.as_str()))
+        .map(|host| Ok((host.id, src_store.resolve_fields(host)?.identity_id)))
+        .collect::<anyhow::Result<_>>()?;
     let src_group_by_name: HashMap<&str, &HostGroup> =
         src_groups.iter().map(|g| (g.name.as_str(), g)).collect();
     let src_group_by_id: HashMap<i64, &HostGroup> = src_groups.iter().map(|g| (g.id, g)).collect();
@@ -790,8 +824,8 @@ pub fn apply_transfer_plan_with_secrets(
     let mut failed_identities: HashSet<String> = HashSet::new();
     let mut failed_names: Vec<String> = Vec::new();
     let mut first_error: Option<anyhow::Error> = None;
-    // Consumed once per matching tunnel item (labels may repeat).
-    let mut consumed_tunnel: HashSet<i64> = HashSet::new();
+    // Destination audit rows this run inserted, by source host name.
+    let mut dest_audit_ids: HashMap<String, Vec<i64>> = HashMap::new();
 
     // Record one creation failure: the item is reported blocked, its name is
     // remembered for the error below, and dependents block on it. The open
@@ -807,16 +841,6 @@ pub fn apply_transfer_plan_with_secrets(
         }};
     }
 
-    // Audit rows above this id are the ones this run writes.
-    let audit_floor: i64 = dest_store
-        .with_conn(|conn| {
-            Ok(
-                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM auth_events", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
-        .unwrap_or(0);
     dest_store
         .with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1023,7 +1047,10 @@ pub fn apply_transfer_plan_with_secrets(
                                 src_id: src_host.id,
                                 dest_id: created_host.id,
                                 dest_name: item.dest_name.clone(),
-                                identity_src_id: src_host.identity_id,
+                                identity_src_id: effective_identity
+                                    .get(&src_host.id)
+                                    .copied()
+                                    .flatten(),
                                 had_secret: src_host.has_password,
                             });
                             // Restore the remaining transferred memberships.
@@ -1091,21 +1118,12 @@ pub fn apply_transfer_plan_with_secrets(
                             transferred(&mut result, item);
                         }
                         "tunnel" => {
-                            // Match the source row with the canonical grammar:
-                            // labelled by label, unlabeled by bare id,
-                            // `tunnel#<id>`, or `:<port>`. Consumed once so
-                            // duplicate labels drain distinct rows.
-                            let src_tunnel = src_tunnels.iter().find(|t| {
-                                if consumed_tunnel.contains(&t.id) {
-                                    return false;
-                                }
-                                tunnel_token_matches(t, &item.src_name)
-                            });
+                            let src_tunnel =
+                                src_tunnels.iter().find(|t| Some(t.id) == item.tunnel_id);
                             let Some(src_tunnel) = src_tunnel else {
                                 result.blocked.push(item.src_name.clone());
                                 continue;
                             };
-                            consumed_tunnel.insert(src_tunnel.id);
                             // A tunnel whose host did not transfer (explicitly
                             // selected alone) lands detached rather than
                             // dangling.
@@ -1129,7 +1147,17 @@ pub fn apply_transfer_plan_with_secrets(
                                     auto_connect: src_tunnel.auto_connect && dest_host_id.is_some(),
                                 },
                             ) {
-                                Ok(_) => transferred(&mut result, item),
+                                Ok(dest_id) => {
+                                    result.created_tunnels.push(CreatedRow {
+                                        name: item.src_name.clone(),
+                                        dest_name: item.dest_name.clone(),
+                                        identity_src_id: None,
+                                        src_id: src_tunnel.id,
+                                        dest_id,
+                                        had_secret: false,
+                                    });
+                                    transferred(&mut result, item);
+                                }
                                 Err(e) => record_failure!(
                                     item,
                                     failed_groups,
@@ -1141,18 +1169,26 @@ pub fn apply_transfer_plan_with_secrets(
                             // The host row exists by now (kind order); a failed
                             // host already rolled everything back.
                             for event in src_audit.get(&item.src_name).into_iter().flatten() {
-                                if let Err(e) =
-                                    super::hosts::insert_auth_event_on(conn, &item.dest_name, event)
-                                {
-                                    record_failure!(
-                                        item,
-                                        failed_groups,
-                                        e.context(format!(
-                                            "copy audit events of '{}'",
-                                            item.src_name
-                                        ))
-                                    );
-                                    break;
+                                match super::hosts::insert_auth_event_on(
+                                    conn,
+                                    &item.dest_name,
+                                    event,
+                                ) {
+                                    Ok(id) => dest_audit_ids
+                                        .entry(item.src_name.clone())
+                                        .or_default()
+                                        .push(id),
+                                    Err(e) => {
+                                        record_failure!(
+                                            item,
+                                            failed_groups,
+                                            e.context(format!(
+                                                "copy audit events of '{}'",
+                                                item.src_name
+                                            ))
+                                        );
+                                        break;
+                                    }
                                 }
                                 result.audit_events += 1;
                             }
@@ -1190,21 +1226,14 @@ pub fn apply_transfer_plan_with_secrets(
     if mode == TransferMode::Move {
         let mut keep_hosts: HashSet<i64> = HashSet::new();
         let mut keep_identities: HashSet<i64> = HashSet::new();
+        let mut carried_secrets = HashMap::new();
         if let Some(stores) = &secrets {
             let carried = carry_secrets(&result, stores, dest_store);
             keep_hosts = carried.failed_hosts;
             keep_identities = carried.failed_identities;
             result.carry_failures = carried.messages;
             result.kept_in_source = carried.kept;
-            remove_kept_from_destination(
-                &mut result,
-                plan,
-                stores,
-                dest_store,
-                &keep_hosts,
-                &keep_identities,
-                audit_floor,
-            );
+            carried_secrets = carried.carried;
         }
         let owned_hosts: HashMap<String, ManagedHost> =
             src_hosts.into_iter().map(|h| (h.name.clone(), h)).collect();
@@ -1216,20 +1245,52 @@ pub fn apply_transfer_plan_with_secrets(
             .into_iter()
             .map(|i| (i.name.clone(), i))
             .collect();
+        let audit_ids: HashMap<String, Vec<i64>> = src_audit
+            .iter()
+            .map(|(name, events)| (name.clone(), events.iter().map(|e| e.id).collect()))
+            .collect();
+        let mut deleted_groups = Vec::new();
+        let mut changed = Vec::new();
+        // Destination copies of tunnels whose source original stays.
+        let mut stale_tunnels = Vec::new();
+        let noop = crate::credentials::NoopPasswordStore;
+        let stores = secrets.as_ref().map_or(
+            SecretStores {
+                src: &noop,
+                dest: &noop,
+            },
+            |s| SecretStores {
+                src: s.src,
+                dest: s.dest,
+            },
+        );
         match delete_source_originals(
             src_store,
             plan,
             &owned_hosts,
             &owned_groups,
             &owned_identities,
+            &src_tunnels,
+            &result.created_tunnels,
+            &audit_ids,
             &Keep {
                 hosts: &keep_hosts,
                 identities: &keep_identities,
             },
+            stores.src,
+            &carried_secrets,
         ) {
-            Ok((hosts, identities)) => {
-                result.deleted_host_ids = hosts;
-                result.deleted_identity_ids = identities;
+            Ok(deleted) => {
+                result.deleted_host_ids = deleted.hosts;
+                result.deleted_identity_ids = deleted.identities;
+                deleted_groups = deleted.groups;
+                changed = deleted.changed;
+                stale_tunnels = result
+                    .created_tunnels
+                    .iter()
+                    .filter(|t| !deleted.tunnels.contains(&t.src_id))
+                    .map(|t| t.dest_id)
+                    .collect();
             }
             // The destination is committed: an `Err` here would invite a retry
             // that duplicates every row. The source stays whole, so nothing is
@@ -1237,6 +1298,34 @@ pub fn apply_transfer_plan_with_secrets(
             Err(e) => result.carry_failures.push(format!(
                 "the originals could not be removed from the source profile and the destination already holds the copies, so do not repeat the move: {e:#}"
             )),
+        }
+        // Like a failed carry: the source keeps an edited host, so its
+        // destination copy goes and the move can be repeated. Runs after the
+        // source deletion, which decides which originals are left.
+        for (kind, id, _) in &changed {
+            match *kind {
+                "host" => keep_hosts.insert(*id),
+                "identity" => keep_identities.insert(*id),
+                _ => false,
+            };
+        }
+        remove_kept_from_destination(
+            &mut result,
+            &stores,
+            dest_store,
+            &Keep {
+                hosts: &keep_hosts,
+                identities: &keep_identities,
+            },
+            &deleted_groups,
+            &stale_tunnels,
+            &dest_audit_ids,
+        );
+        for (kind, _, name) in changed {
+            result.carry_failures.push(format!(
+                "{kind} '{name}' changed in the source during the move: kept there"
+            ));
+            result.kept_in_source.push(name);
         }
     }
 
@@ -1246,19 +1335,22 @@ pub fn apply_transfer_plan_with_secrets(
 /// A host that stays in the source must not also stay in the destination, or
 /// a repeated move would add `(copy 1)`: remove the destination copies of the
 /// kept hosts (tunnels cascade; the audit events this run inserted; the saved
-/// secret written for it), then the groups and identities this run created
-/// that nothing in the destination uses any more. Failures are appended to
-/// `carry_failures`.
+/// secret written for it) and of the tunnels left in the source
+/// (`stale_tunnels`, destination ids), then the groups and identities this run
+/// created that nothing in the destination uses any more, unless the source
+/// deletion removed their original (`deleted_groups`, `deleted_identity_ids`):
+/// that copy is the only one left. Failures are appended to `carry_failures`.
 fn remove_kept_from_destination(
     result: &mut TransferResult,
-    plan: &TransferPlan,
     stores: &SecretStores<'_>,
     dest_store: &LauncherStore,
-    keep_hosts: &HashSet<i64>,
-    keep_identities: &HashSet<i64>,
-    audit_floor: i64,
+    keep: &Keep<'_>,
+    deleted_groups: &[i64],
+    stale_tunnels: &[i64],
+    dest_audit_ids: &HashMap<String, Vec<i64>>,
 ) {
     use crate::credentials::{host_key, identity_key};
+    let (keep_hosts, keep_identities) = (keep.hosts, keep.identities);
     let mut problems = Vec::new();
     let mut removed_any = false;
     let kept_rows: Vec<CreatedRow> = result
@@ -1268,10 +1360,7 @@ fn remove_kept_from_destination(
         .cloned()
         .collect();
     for row in &kept_rows {
-        let with_audit = plan
-            .runnable()
-            .iter()
-            .any(|i| i.kind == "audit" && i.src_name == row.name);
+        let events = dest_audit_ids.get(&row.name).map_or(&[][..], Vec::as_slice);
         let cleaned = dest_store.with_conn(|conn| {
             // The host's tunnels go with it (cascade): count them out.
             let tunnels = super::tunnels::list_tunnels_on(conn)?
@@ -1279,12 +1368,8 @@ fn remove_kept_from_destination(
                 .filter(|t| t.host_id == Some(row.dest_id))
                 .count();
             super::hosts::delete_host_on(conn, row.dest_id)?;
-            let events = if with_audit {
-                super::hosts::delete_auth_events_since_on(conn, &row.dest_name, audit_floor)?
-            } else {
-                0
-            };
-            Ok((1 + tunnels, events))
+            super::hosts::delete_auth_events_on(conn, events)?;
+            Ok((1 + tunnels, events.len()))
         });
         match cleaned {
             Ok((gone, events)) => {
@@ -1301,10 +1386,23 @@ fn remove_kept_from_destination(
             )),
         }
     }
+    // After the hosts: a copy their cascade already took is not counted twice.
+    for &id in stale_tunnels {
+        match dest_store.with_conn(|conn| super::tunnels::delete_tunnel_on(conn, id)) {
+            Ok(gone) => result.transferred = result.transferred.saturating_sub(gone.into()),
+            Err(e) => problems.push(format!(
+                "a tunnel's destination copy could not be removed: {e:#}"
+            )),
+        }
+    }
     if removed_any || !keep_identities.is_empty() {
         let swept = dest_store.with_conn(|conn| {
             let mut gone = 0usize;
-            for group in result.created_groups.iter().filter(|_| removed_any) {
+            for group in result
+                .created_groups
+                .iter()
+                .filter(|g| removed_any && !deleted_groups.contains(&g.src_id))
+            {
                 let used: i64 = conn.query_row(
                     "SELECT (SELECT COUNT(*) FROM hosts WHERE group_id = ?1)
                           + (SELECT COUNT(*) FROM host_group_memberships WHERE group_id = ?1)",
@@ -1324,7 +1422,9 @@ fn remove_kept_from_destination(
                 // An identity kept in the source (its secret did not carry) must
                 // not stay in the destination either; others only when a removed
                 // host left them unused.
-                let sweep = removed_any || keep_identities.contains(&identity.src_id);
+                let sweep = (removed_any
+                    && !result.deleted_identity_ids.contains(&identity.src_id))
+                    || keep_identities.contains(&identity.src_id);
                 if sweep && unused && super::identities::delete_identity_on(conn, identity.dest_id)?
                 {
                     gone += 1;
@@ -1356,10 +1456,21 @@ fn transferred(result: &mut TransferResult, item: &PlannedItem) {
     }
 }
 
-/// Source rows a move must not delete: their secret did not carry.
+/// Source rows a move must not delete: their secret did not carry, or (for
+/// the destination cleanup) they changed during the move.
 struct Keep<'a> {
     hosts: &'a HashSet<i64>,
     identities: &'a HashSet<i64>,
+}
+
+/// What [`delete_source_originals`] removed (source ids), and the rows it kept
+/// because they changed during the move (kind, source id, name).
+struct SourceDeletion {
+    hosts: Vec<i64>,
+    identities: Vec<i64>,
+    groups: Vec<i64>,
+    tunnels: Vec<i64>,
+    changed: Vec<(&'static str, i64, String)>,
 }
 
 /// Move-phase deletion: runnable items only, hosts first (their tunnels and
@@ -1371,20 +1482,102 @@ struct Keep<'a> {
 /// Runs inside a single source transaction and only ever runs after a clean
 /// destination build, so a move either fully lands or leaves the source
 /// untouched. Deletion errors roll back and propagate as `Err`.
+///
+/// `copied_tunnels` are the tunnels the destination holds copies of: only
+/// these go, by source id. `carried` holds the secrets carried from
+/// `src_secrets`: a host or identity whose secret differs now was edited
+/// meanwhile (a password save need not touch its row).
+#[allow(clippy::too_many_arguments)]
 fn delete_source_originals(
     src_store: &mut LauncherStore,
     plan: &TransferPlan,
     src_hosts: &HashMap<String, ManagedHost>,
     src_groups: &HashMap<String, HostGroup>,
     src_identities: &HashMap<String, Identity>,
+    src_tunnels: &[Tunnel],
+    copied_tunnels: &[CreatedRow],
+    audit_ids: &HashMap<String, Vec<i64>>,
     keep: &Keep<'_>,
-) -> anyhow::Result<(Vec<i64>, Vec<i64>)> {
+    src_secrets: &dyn crate::credentials::PasswordStore,
+    carried: &HashMap<String, Option<String>>,
+) -> anyhow::Result<SourceDeletion> {
+    use crate::credentials::{host_key, identity_key};
+    // Unreadable now counts as replaced: the original stays.
+    let secret_replaced = |key: String| {
+        carried
+            .get(&key)
+            .is_some_and(|before| src_secrets.get(&key).ok().as_ref() != Some(before))
+    };
     let runnable: Vec<&PlannedItem> = plan.runnable();
     src_store
         .with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // IMMEDIATE: the revalidation reads come first, and a deferred read
+            // lock cannot be upgraded while another writer waits (SQLITE_BUSY
+            // with no busy wait). Taking the write lock up front waits instead.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let mut deleted_hosts: Vec<i64> = Vec::new();
             let mut deleted_identities: Vec<i64> = Vec::new();
+            let mut deleted_groups: Vec<i64> = Vec::new();
+            let mut deleted_tunnels: Vec<i64> = Vec::new();
+            // Another instance may have edited a row since the snapshot the
+            // destination copy was made from: that row stays, or the edit
+            // would be deleted unseen. Connecting only stamps last_connected.
+            let mut changed: Vec<(&'static str, i64, String)> = Vec::new();
+            let mut kept_hosts: HashSet<i64> = keep.hosts.clone();
+            for item in runnable.iter().filter(|i| i.kind == "host") {
+                let Some(host) = src_hosts.get(item.src_name.as_str()) else {
+                    continue;
+                };
+                if host.source != HostSource::Launcher || keep.hosts.contains(&host.id) {
+                    continue;
+                }
+                // Connecting stamps last_connected and updated_at only. A
+                // password change stamps updated_at alone, so it still counts.
+                let unchanged = super::hosts::get_host_on(conn, host.id)?.is_none_or(|mut now| {
+                    if now.last_connected != host.last_connected {
+                        now.last_connected = host.last_connected;
+                        now.updated_at = host.updated_at;
+                    }
+                    now == *host
+                });
+                if !unchanged || secret_replaced(host_key(host.id)) {
+                    kept_hosts.insert(host.id);
+                    changed.push(("host", host.id, host.name.clone()));
+                }
+            }
+            // Compared before deleting hosts detaches their tunnels. A changed
+            // or new tunnel keeps the host it is on, or it would stay detached.
+            let changed_tunnels: HashSet<i64> = super::tunnels::list_tunnels_on(conn)?
+                .into_iter()
+                .filter(|now| {
+                    src_tunnels.iter().find(|t| t.id == now.id).is_none_or(|t| {
+                        Tunnel {
+                            updated_at: t.updated_at,
+                            ..now.clone()
+                        } != *t
+                    })
+                })
+                .map(|t| {
+                    let moving = runnable
+                        .iter()
+                        .filter(|i| i.kind == "host")
+                        .filter_map(|i| src_hosts.get(i.src_name.as_str()))
+                        .find(|h| Some(h.id) == t.host_id && h.source == HostSource::Launcher);
+                    if let Some(host) = moving {
+                        if kept_hosts.insert(host.id) {
+                            changed.push(("host", host.id, host.name.clone()));
+                        }
+                    }
+                    t.id
+                })
+                .collect();
+            let keep = &Keep {
+                hosts: &kept_hosts,
+                identities: keep.identities,
+            };
             for item in runnable.iter().filter(|i| i.kind == "host") {
                 let Some(host) = src_hosts.get(item.src_name.as_str()) else {
                     continue;
@@ -1399,25 +1592,25 @@ fn delete_source_originals(
                     .iter()
                     .any(|i| i.kind == "audit" && i.src_name == item.src_name)
                 {
-                    super::hosts::delete_auth_events_for_host_on(conn, &host.name)?;
+                    let ids = audit_ids.get(&host.name).map_or(&[][..], Vec::as_slice);
+                    super::hosts::delete_auth_events_on(conn, ids)?;
                 }
             }
-            // Host deletion cascaded companion tunnels; remove leftovers by
-            // re-reading inside the transaction, matched with the same
-            // canonical grammar as planning.
+            // Host deletion detached the copied tunnels; remove them by the
+            // exact source rows copied, re-read inside the transaction.
             let remaining = super::tunnels::list_tunnels_on(conn)?;
-            let mut consumed: HashSet<i64> = HashSet::new();
-            for item in runnable.iter().filter(|i| i.kind == "tunnel") {
-                let target = remaining
-                    .iter()
-                    .filter(|t| !consumed.contains(&t.id))
-                    // A host kept in the source keeps its tunnels too.
-                    .filter(|t| !t.host_id.is_some_and(|h| keep.hosts.contains(&h)))
-                    .find(|t| tunnel_token_matches(t, &item.src_name))
-                    .map(|t| t.id);
-                if let Some(id) = target {
-                    consumed.insert(id);
-                    super::tunnels::delete_tunnel_on(conn, id)?;
+            for copied in copied_tunnels {
+                // Gone already: the destination copy is the only one left.
+                let Some(now) = remaining.iter().find(|t| t.id == copied.src_id) else {
+                    deleted_tunnels.push(copied.src_id);
+                    continue;
+                };
+                // A host kept in the source keeps its tunnels too.
+                if changed_tunnels.contains(&now.id) {
+                    changed.push(("tunnel", now.id, copied.name.clone()));
+                } else if !now.host_id.is_some_and(|h| keep.hosts.contains(&h)) {
+                    super::tunnels::delete_tunnel_on(conn, now.id)?;
+                    deleted_tunnels.push(now.id);
                 }
             }
             // Which planned groups really go. A host kept in the source keeps
@@ -1443,6 +1636,19 @@ fn delete_source_originals(
                 })
                 .map(|g| g.id)
                 .collect();
+            // Compared before any group goes: deleting a parent re-parents its
+            // children.
+            for item in runnable.iter().filter(|i| i.kind == "group") {
+                let Some(group) = src_groups.get(item.src_name.as_str()) else {
+                    continue;
+                };
+                if going.contains(&group.id)
+                    && super::hosts::get_group_on(conn, group.id)?.is_some_and(|now| now != *group)
+                {
+                    going.remove(&group.id);
+                    changed.push(("group", group.id, group.name.clone()));
+                }
+            }
             if plan.leave_shared_groups {
                 loop {
                     let snapshot = going.clone();
@@ -1464,6 +1670,7 @@ fn delete_source_originals(
                     continue;
                 }
                 super::hosts::delete_group_on(conn, group.id)?;
+                deleted_groups.push(group.id);
             }
             for item in runnable.iter().filter(|i| i.kind == "identity") {
                 let Some(identity) = src_identities.get(item.src_name.as_str()) else {
@@ -1477,12 +1684,25 @@ fn delete_source_originals(
                 let group_default_still_use =
                     super::hosts::group_default_uses_identity_on(conn, identity.id)?;
                 if hosts_still_use == 0 && !group_default_still_use {
+                    if super::identities::get_identity_on(conn, identity.id)?
+                        .is_some_and(|now| now != *identity)
+                        || secret_replaced(identity_key(identity.id))
+                    {
+                        changed.push(("identity", identity.id, identity.name.clone()));
+                        continue;
+                    }
                     super::identities::delete_identity_on(conn, identity.id)?;
                     deleted_identities.push(identity.id);
                 }
             }
             tx.commit()?;
-            Ok((deleted_hosts, deleted_identities))
+            Ok(SourceDeletion {
+                hosts: deleted_hosts,
+                identities: deleted_identities,
+                groups: deleted_groups,
+                tunnels: deleted_tunnels,
+                changed,
+            })
         })
         .context("delete moved source originals")
 }
