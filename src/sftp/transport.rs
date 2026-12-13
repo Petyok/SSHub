@@ -697,11 +697,12 @@ fn upload_with(
     })();
     // Close the handle (flushing the last writes) before the rename. Not in
     // `Drop`, which discards the result: a close that failed or timed out
-    // must not be finalized.
-    let stream = stream.and_then(|()| {
-        r.note(remote_file.close())
-            .with_context(|| format!("failed to close remote {}", tmp.display()))
-    });
+    // must not be finalized. Closed after a failed stream too: a close that
+    // timed out there must stop the cleanup below.
+    let close = r
+        .note(remote_file.close())
+        .with_context(|| format!("failed to close remote {}", tmp.display()));
+    let stream = stream.and(close);
     drop(remote_file);
     match stream {
         Ok(()) => finalize_upload(r, tmp, remote)
@@ -1340,6 +1341,82 @@ mod tests {
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&remote).unwrap(), "payload");
             assert!(!tmp.exists());
+        });
+    }
+
+    /// Regression: after a failed upload stream the remote file was closed by
+    /// `Drop`, which drops the result, so a close that timed out went unseen:
+    /// the temp cleanup ran on the stalled session, and once the server
+    /// answered again the session stayed in use.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_timing_out_after_a_failed_upload_retires_the_session() {
+        let Some(sshd) = crate::test_support::tempdir_sshd_with_sftp() else {
+            return;
+        };
+        // The sshd processes serving our connection: the listener's descendants.
+        let listener: i32 = std::fs::read_to_string(sshd.dir.path().join("sshd.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let session_pids =
+            move || {
+                let parent_of = |pid: i32| -> Option<i32> {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    stat.rsplit_once(')')?
+                        .1
+                        .split_whitespace()
+                        .nth(1)?
+                        .parse()
+                        .ok()
+                };
+                let all: Vec<i32> = std::fs::read_dir("/proc")
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect();
+                let mut tree = vec![listener];
+                while let Some(next) = all.iter().copied().find(|p| {
+                    !tree.contains(p) && parent_of(*p).is_some_and(|pp| tree.contains(&pp))
+                }) {
+                    tree.push(next);
+                }
+                tree.remove(0);
+                tree
+            };
+        fn signal(pids: &[i32], sig: libc::c_int) {
+            for &pid in pids {
+                // SAFETY: plain kill(2) on processes this test started.
+                unsafe { libc::kill(pid, sig) };
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let (local, remote) = (files.path().join("src.txt"), files.path().join("a.txt"));
+        std::fs::write(&local, "payload").unwrap();
+        crate::config::with_test_home(home.path(), || {
+            let mut t = sshd_transport(&sshd);
+            t.connect().unwrap();
+            t.session.as_ref().unwrap().set_timeout(2_000);
+            // Cancel the upload with the server stalled, so the close of the
+            // temp times out; it answers again before a cleanup call would.
+            let mut stalled = None;
+            let err = t
+                .upload(&local, &remote, &mut |_, _| {
+                    let pids = session_pids();
+                    assert!(!pids.is_empty(), "no sshd session process found");
+                    signal(&pids, libc::SIGSTOP);
+                    stalled = Some(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(3_000));
+                        signal(&pids, libc::SIGCONT);
+                    }));
+                    false
+                })
+                .unwrap_err();
+            stalled.unwrap().join().unwrap();
+            assert!(err.downcast_ref::<SessionLost>().is_some(), "{err:#}");
+            assert!(t.session.is_none(), "the session stayed in use");
+            assert!(format!("{err:#}").contains("the partial upload may remain at"));
         });
     }
 
