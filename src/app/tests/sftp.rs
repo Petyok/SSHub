@@ -462,6 +462,51 @@ fn staged_transfers_pin_the_left_pane_endpoint() {
     assert!(s.queue.is_empty());
 }
 
+/// Regression: the pin looked only at the queue, and `u` empties the queue
+/// while a run is in flight (it keeps its own copy). Switching the left pane
+/// then sent the run's next leg to a different machine.
+#[test]
+fn a_running_transfer_pins_the_left_pane_after_unstaging() {
+    use crate::sftp::model::{FileEntry, Phase, SftpState, Side};
+    use crate::sftp::SftpCommand;
+
+    let mut app = test_app(vec![("dest-2", host("dest-2"))]);
+    let (tx_right, _rx_right) = std::sync::mpsc::channel::<SftpCommand>();
+    let (tx_left, _rx_left) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx_right);
+    app.sftp_tx2 = Some(tx_left);
+    let mut state = SftpState::new("/srv", "/data");
+    state.left_host = Some("second-host".into());
+    state.remote.set_entries(vec![FileEntry {
+        name: "dump.sql".into(),
+        is_dir: false,
+        size: 42,
+        is_symlink: false,
+        perm: None,
+    }]);
+    state.remote.selected = 1; // past the ".." row
+    app.sftp = Some(state);
+    app.sftp
+        .as_mut()
+        .unwrap()
+        .stage_toward(Side::Local)
+        .unwrap();
+    app.sftp_run_queue();
+    assert!(app.sftp_relay.is_some(), "relay armed");
+    // What `u` does; it is allowed mid-run.
+    app.sftp.as_mut().unwrap().unstage(0);
+    assert!(app.sftp.as_ref().unwrap().queue.is_empty());
+
+    let idx = app.hosts.iter().position(|h| h.name() == "dest-2").unwrap();
+    app.sftp_connect_left_pane(idx).unwrap();
+    app.sftp_left_pane_to_local();
+
+    let s = app.sftp.as_ref().unwrap();
+    assert_eq!(s.left_host.as_deref(), Some("second-host"));
+    assert_eq!(s.phase, Phase::Running);
+    assert!(app.sftp_relay.is_some(), "the run was left alone");
+}
+
 /// The dotfile setting survives a restart: it is written to `ui_state` on
 /// toggle and read back when the next session builds its browser.
 #[test]

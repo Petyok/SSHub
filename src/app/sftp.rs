@@ -1040,15 +1040,23 @@ impl App {
     /// Queued transfers hold bare paths whose meaning depends on what the left
     /// pane shows: a download staged into a second server would land on the
     /// local disk once the pane went local. So the pane keeps its endpoint
-    /// while anything is staged. Returns true (and says why) when it must.
+    /// while anything is staged or in flight (a run keeps its own copy, so an
+    /// emptied queue does not mean idle). Returns true (and says why) when it must.
     fn sftp_queue_pins_left_pane(&mut self) -> bool {
         let staged = self.sftp.as_ref().map_or(0, |s| s.queue.len());
-        if staged > 0 {
+        let running = self.sftp_relay.is_some()
+            || self
+                .sftp
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Running);
+        if running {
+            self.sftp_notice("a transfer is running: wait for it to finish first");
+        } else if staged > 0 {
             self.sftp_notice(&format!(
                 "{staged} transfer(s) queued for this pane: run or unstage them first"
             ));
         }
-        staged > 0
+        running || staged > 0
     }
 
     /// Send the left pane back to the local filesystem, dropping its server
@@ -1432,7 +1440,10 @@ impl App {
                     .unwrap_or_default();
                 // Fall back to the local filesystem rather than leaving the
                 // pane stuck on a server that never answered. Anything staged
-                // meanwhile pointed at that server, so it goes too.
+                // or running meanwhile pointed at that server, so it goes too.
+                if self.sftp_relay.is_some() {
+                    self.sftp_relay_abort("second host disconnected — transfer stopped");
+                }
                 if let Some(s) = self.sftp.as_mut() {
                     s.queue.clear();
                 }
