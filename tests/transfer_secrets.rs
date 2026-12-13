@@ -1262,6 +1262,87 @@ fn a_kept_host_leaves_destination_audit_events_it_did_not_copy() {
     assert_eq!(events[0].note.as_deref(), Some("dest meanwhile"));
 }
 
+/// A destination store that, once the first secret is carried into it, lets
+/// "another instance" save a new password for `host` in the source (the
+/// credential alone, as remember-me does) and connect to it.
+struct ReplacingAfterCarry<'a> {
+    inner: FakeSecrets,
+    src: &'a FakeSecrets,
+    path: std::path::PathBuf,
+    host: i64,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl PasswordStore for ReplacingAfterCarry<'_> {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, password: &str) -> Result<()> {
+        self.inner.set(key, password)?;
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.src.set(&host_key(self.host), "new-pw")?;
+            LauncherStore::open(&self.path)?.set_host_last_connected(self.host, 42)?;
+        }
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn a_password_replaced_after_its_carry_keeps_the_host_and_the_new_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launcher.db");
+    let mut src = LauncherStore::open(&path).unwrap();
+    let web = secret_host(&src, "web", None);
+    let src_secrets = FakeSecrets::default();
+    src_secrets.set(&host_key(web), "pw").unwrap();
+    let dest_secrets = ReplacingAfterCarry {
+        inner: FakeSecrets::default(),
+        src: &src_secrets,
+        path,
+        host: web,
+        fired: Default::default(),
+    };
+    let mut dest = LauncherStore::open_in_memory().unwrap();
+    let plan = build_transfer_plan(
+        &TransferSnapshot::capture(&src).unwrap(),
+        &DestIndex::capture(&dest, "dest").unwrap(),
+        &TransferSelection {
+            host_names: vec!["web".into()],
+            ..Default::default()
+        },
+        TransferMode::Move,
+        GroupTransferMode::GroupOnly,
+        &HashSet::new(),
+    );
+    let result = apply_transfer_plan_with_secrets(
+        &mut src,
+        &mut dest,
+        &plan,
+        TransferMode::Move,
+        Some(SecretStores {
+            src: &src_secrets,
+            dest: &dest_secrets,
+        }),
+    )
+    .unwrap();
+    assert!(
+        dest_secrets.fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the carry wrote a secret"
+    );
+    assert_eq!(result.kept_in_source, ["web"]);
+    assert!(result.deleted_host_ids.is_empty());
+    assert!(result.purge_source_secrets(&src_secrets).is_empty());
+    assert!(src.get_host_by_name("web").unwrap().is_some());
+    assert_eq!(
+        src_secrets.get(&host_key(web)).unwrap().as_deref(),
+        Some("new-pw")
+    );
+    assert!(dest.get_host_by_name("web").unwrap().is_none());
+}
+
 #[test]
 fn a_move_waits_for_another_writer_instead_of_failing() {
     // Another instance holds the write lock when the source deletion starts:

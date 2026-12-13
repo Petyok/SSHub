@@ -259,6 +259,9 @@ struct CarryOutcome {
     failed_identities: HashSet<i64>,
     messages: Vec<String>,
     kept: Vec<String>,
+    /// Source key -> the secret carried for it (`None`: there was none). The
+    /// source deletion re-reads these: a secret replaced since is an edit.
+    carried: HashMap<String, Option<String>>,
 }
 
 /// Copy the saved secret of every created host and identity from the source
@@ -277,6 +280,7 @@ fn carry_secrets(
         failed_identities: HashSet::new(),
         messages: Vec::new(),
         kept: Vec::new(),
+        carried: HashMap::new(),
     };
     for row in &result.created_hosts {
         let carried = carry_one(
@@ -296,10 +300,15 @@ fn carry_secrets(
                     .map(|_| ())
             },
         );
-        if let Err(message) = carried {
-            out.failed_hosts.insert(row.src_id);
-            out.kept.push(row.name.clone());
-            out.messages.push(format!("host '{}': {message}", row.name));
+        match carried {
+            Ok(secret) => {
+                out.carried.insert(host_key(row.src_id), secret);
+            }
+            Err(message) => {
+                out.failed_hosts.insert(row.src_id);
+                out.kept.push(row.name.clone());
+                out.messages.push(format!("host '{}': {message}", row.name));
+            }
         }
     }
     for row in &result.created_identities {
@@ -320,11 +329,16 @@ fn carry_secrets(
                     .map(|_| ())
             },
         );
-        if let Err(message) = carried {
-            out.failed_identities.insert(row.src_id);
-            out.kept.push(row.name.clone());
-            out.messages
-                .push(format!("identity '{}': {message}", row.name));
+        match carried {
+            Ok(secret) => {
+                out.carried.insert(identity_key(row.src_id), secret);
+            }
+            Err(message) => {
+                out.failed_identities.insert(row.src_id);
+                out.kept.push(row.name.clone());
+                out.messages
+                    .push(format!("identity '{}': {message}", row.name));
+            }
         }
     }
     // A host whose identity stays behind must stay too: moved, it would point
@@ -344,22 +358,22 @@ fn carry_secrets(
     out
 }
 
-/// Carry one secret `from` -> `to`. A half-done carry (secret written, row
-/// flag not) is rolled back so the destination never keeps a secret nothing
-/// points at.
+/// Carry one secret `from` -> `to`, returning what was carried. A half-done
+/// carry (secret written, row flag not) is rolled back so the destination
+/// never keeps a secret nothing points at.
 fn carry_one(
     stores: &SecretStores<'_>,
     row: &CreatedRow,
     from: &str,
     to: &str,
     flag_row: impl FnOnce() -> anyhow::Result<()>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // The row flag is only a hint: a password saved through "remember" lives
     // in the store with the flag unset, and presence decides everywhere else
     // (`resolve_pending_secret`). Skipping unflagged rows would purge it.
     let secret = match stores.src.get(from) {
         Ok(Some(secret)) => secret,
-        Ok(None) if !row.had_secret => return Ok(()),
+        Ok(None) if !row.had_secret => return Ok(None),
         // Flagged but absent: a different store than the one that holds it
         // (keyring vs credentials.json), not "nothing to carry".
         Ok(None) => {
@@ -378,7 +392,7 @@ fn carry_one(
         let _ = stores.dest.delete(to);
         return Err(format!("destination row not updated: {e:#}"));
     }
-    Ok(())
+    Ok(Some(secret))
 }
 
 /// Warning for the secrets a move could not carry: one headline naming at
@@ -1212,12 +1226,14 @@ pub fn apply_transfer_plan_with_secrets(
     if mode == TransferMode::Move {
         let mut keep_hosts: HashSet<i64> = HashSet::new();
         let mut keep_identities: HashSet<i64> = HashSet::new();
+        let mut carried_secrets = HashMap::new();
         if let Some(stores) = &secrets {
             let carried = carry_secrets(&result, stores, dest_store);
             keep_hosts = carried.failed_hosts;
             keep_identities = carried.failed_identities;
             result.carry_failures = carried.messages;
             result.kept_in_source = carried.kept;
+            carried_secrets = carried.carried;
         }
         let owned_hosts: HashMap<String, ManagedHost> =
             src_hosts.into_iter().map(|h| (h.name.clone(), h)).collect();
@@ -1237,6 +1253,17 @@ pub fn apply_transfer_plan_with_secrets(
         let mut changed = Vec::new();
         // Destination copies of tunnels whose source original stays.
         let mut stale_tunnels = Vec::new();
+        let noop = crate::credentials::NoopPasswordStore;
+        let stores = secrets.as_ref().map_or(
+            SecretStores {
+                src: &noop,
+                dest: &noop,
+            },
+            |s| SecretStores {
+                src: s.src,
+                dest: s.dest,
+            },
+        );
         match delete_source_originals(
             src_store,
             plan,
@@ -1250,6 +1277,8 @@ pub fn apply_transfer_plan_with_secrets(
                 hosts: &keep_hosts,
                 identities: &keep_identities,
             },
+            stores.src,
+            &carried_secrets,
         ) {
             Ok(deleted) => {
                 result.deleted_host_ids = deleted.hosts;
@@ -1280,17 +1309,6 @@ pub fn apply_transfer_plan_with_secrets(
                 _ => false,
             };
         }
-        let noop = crate::credentials::NoopPasswordStore;
-        let stores = secrets.as_ref().map_or(
-            SecretStores {
-                src: &noop,
-                dest: &noop,
-            },
-            |s| SecretStores {
-                src: s.src,
-                dest: s.dest,
-            },
-        );
         remove_kept_from_destination(
             &mut result,
             &stores,
@@ -1466,7 +1484,9 @@ struct SourceDeletion {
 /// untouched. Deletion errors roll back and propagate as `Err`.
 ///
 /// `copied_tunnels` are the tunnels the destination holds copies of: only
-/// these go, by source id.
+/// these go, by source id. `carried` holds the secrets carried from
+/// `src_secrets`: a host or identity whose secret differs now was edited
+/// meanwhile (a password save need not touch its row).
 #[allow(clippy::too_many_arguments)]
 fn delete_source_originals(
     src_store: &mut LauncherStore,
@@ -1478,7 +1498,16 @@ fn delete_source_originals(
     copied_tunnels: &[CreatedRow],
     audit_ids: &HashMap<String, Vec<i64>>,
     keep: &Keep<'_>,
+    src_secrets: &dyn crate::credentials::PasswordStore,
+    carried: &HashMap<String, Option<String>>,
 ) -> anyhow::Result<SourceDeletion> {
+    use crate::credentials::{host_key, identity_key};
+    // Unreadable now counts as replaced: the original stays.
+    let secret_replaced = |key: String| {
+        carried
+            .get(&key)
+            .is_some_and(|before| src_secrets.get(&key).ok().as_ref() != Some(before))
+    };
     let runnable: Vec<&PlannedItem> = plan.runnable();
     src_store
         .with_conn(|conn| {
@@ -1514,7 +1543,7 @@ fn delete_source_originals(
                     }
                     now == *host
                 });
-                if !unchanged {
+                if !unchanged || secret_replaced(host_key(host.id)) {
                     kept_hosts.insert(host.id);
                     changed.push(("host", host.id, host.name.clone()));
                 }
@@ -1657,6 +1686,7 @@ fn delete_source_originals(
                 if hosts_still_use == 0 && !group_default_still_use {
                     if super::identities::get_identity_on(conn, identity.id)?
                         .is_some_and(|now| now != *identity)
+                        || secret_replaced(identity_key(identity.id))
                     {
                         changed.push(("identity", identity.id, identity.name.clone()));
                         continue;
