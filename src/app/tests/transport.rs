@@ -435,6 +435,40 @@ pub(crate) fn a_launcher_hop_is_answered_for_the_ssh_that_runs_for_its_address()
 }
 
 #[test]
+pub(crate) fn a_group_inherited_identity_is_where_a_remembered_passphrase_goes() {
+    // Nothing listens on port 1: the session only has to exist.
+    let mut app = crate::app::tests::test_app(vec![]);
+    let identity = app
+        .store()
+        .create_identity(&crate::store::NewIdentity {
+            name: "ops-admin".into(),
+            username: Some("ops".into()),
+            private_key: Some("/nonexistent/id_ed25519".into()),
+            certificate: None,
+            sort_order: 0,
+            has_password: false,
+        })
+        .unwrap();
+    let group = app
+        .store()
+        .create_group(&crate::store::NewHostGroup {
+            name: "team-prod".into(),
+            default_identity_id: Some(identity.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut h = NewHost::launcher("dest-1", "127.0.0.1");
+    h.port = Some(1);
+    let host = app.store().create_host(&h).unwrap();
+    app.store().add_host_to_group(host.id, group.id).unwrap();
+    app.reload_hosts().unwrap();
+    let entry = HostEntry::from_managed(app.store().get_host(host.id).unwrap().unwrap());
+    app.connect_host_entry(entry).unwrap();
+    let auth = app.sessions.last().unwrap().auth.as_ref().unwrap();
+    assert_eq!(auth.identity_id, Some(identity.id));
+}
+
+#[test]
 pub(crate) fn connecting_through_a_chain_arms_the_session_with_each_hops_own_credential() {
     // Nothing listens on port 1: the session only has to exist and carry its
     // hops. ssh is killed when the app drops.
