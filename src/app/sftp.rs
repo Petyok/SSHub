@@ -233,6 +233,11 @@ impl App {
             .sftp
             .as_ref()
             .is_some_and(|s| s.phase == crate::sftp::model::Phase::Running);
+        // A key after a failed run means its notice was seen: listing failures
+        // may show again (see `ListFailed`).
+        if !running {
+            self.sftp_run_failed = false;
+        }
         // The local pane stays browsable during a run (its listings are read
         // straight off the filesystem). The remote one doesn't: the worker
         // handles commands in order, so a listing queued behind a transfer
@@ -1458,7 +1463,8 @@ impl App {
                 }
             }
             SftpEvent::OpDone => self.sftp_refresh_panes(),
-            SftpEvent::ListFailed(msg) => self.sftp_notice(&msg),
+            SftpEvent::ListFailed(msg) if !self.sftp_run_failed => self.sftp_notice(&msg),
+            SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
                 self.sftp_relay_abort(&msg);
@@ -1580,7 +1586,11 @@ impl App {
                 self.sftp_refresh_panes();
             }
             // No re-list here: the directory that just failed would fail again.
-            SftpEvent::ListFailed(msg) => self.sftp_notice(&msg),
+            // The re-list after a failed run fails at once when the run lost
+            // the session; it must not hide the run's error, which may be the
+            // only place naming where the partial files are.
+            SftpEvent::ListFailed(msg) if !self.sftp_run_failed => self.sftp_notice(&msg),
+            SftpEvent::ListFailed(_) => {}
             SftpEvent::Error(msg) if self.sftp_relay.is_some() => {
                 self.sftp_run_failed = true;
                 self.sftp_relay_abort(&msg);

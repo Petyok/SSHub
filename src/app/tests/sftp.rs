@@ -420,6 +420,50 @@ fn failed_listing_is_not_listed_again() {
     );
 }
 
+/// Regression: a run that lost the session names where its partial files
+/// are, then the re-list after it fails at once; that failure replaced the
+/// notice before anyone could read it.
+#[test]
+fn a_failed_run_keeps_its_notice_over_the_relist_failure() {
+    use crate::sftp::model::{Direction, QueuedTransfer, SftpState};
+    use crate::sftp::{SftpCommand, SftpEvent};
+
+    let mut app = test_app(vec![]);
+    app.active_tab = 1;
+    let (tx, _rx) = std::sync::mpsc::channel::<SftpCommand>();
+    app.sftp_tx = Some(tx);
+    let mut state = SftpState::new("/srv", "/data");
+    state.queue = vec![QueuedTransfer {
+        direction: Direction::Upload,
+        src: "/data/a.bin".into(),
+        dst: "/srv/a.bin".into(),
+        name: "a.bin".into(),
+        is_dir: false,
+    }];
+    app.sftp = Some(state);
+    app.sftp_run_queue();
+    let notice = |app: &App| app.sftp.as_ref().unwrap().notice.clone().unwrap();
+
+    app.apply_sftp_event(SftpEvent::Error(
+        "the upload may remain at /srv/.a.part".into(),
+    ));
+    app.apply_sftp_event(SftpEvent::QueueDone);
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "the upload may remain at /srv/.a.part");
+
+    // Once the user acts, a later listing failure shows again.
+    app.handle_key(key(KeyCode::Down)).unwrap();
+    app.apply_sftp_event(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "session closed");
+
+    // Same for the left pane's worker.
+    app.apply_sftp_event_left(SftpEvent::Error(
+        "the upload may remain at /data/.b.part".into(),
+    ));
+    app.apply_sftp_event_left(SftpEvent::ListFailed("session closed".into()));
+    assert_eq!(notice(&app), "the upload may remain at /data/.b.part");
+}
+
 /// Regression: a queued transfer holds bare paths, so switching the left pane
 /// to another endpoint used to retarget it: a download staged into a second
 /// server ran against the local disk instead.
