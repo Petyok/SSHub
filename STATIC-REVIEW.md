@@ -13,7 +13,7 @@
 
 **Первый проход:** 41 находка (6 P1, 30 P2, 5 P3). **Второй проход:** 26 дополнений (3 P1, 23 P2), см. отдельный раздел ниже.
 
-**Третий проход:** 21 дополнение (2 P1, 17 P2, 2 P3). **Контрпроверка:** 7 дополнений. **Эксплуатационный проход:** 7 дополнений. **Всего:** 102 записи, из них 13 P1. Часть условий требует изолированной проверки; приоритеты важнее количества.
+**Третий проход:** 21 дополнение (2 P1, 17 P2, 2 P3). **Контрпроверка:** 7 дополнений. **Эксплуатационный проход:** 7 дополнений. **Дополнительные сценарии:** 7. **Всего:** 109 записей, из них 14 P1. Часть условий требует изолированной проверки; приоритеты важнее количества.
 
 ### С чего начать, если на этот релиз только три PR
 
@@ -895,3 +895,62 @@ SSHub держит полный снимок AppConfig. Запись загру�
 **Что менять:** сверять endpoint и phase, отдавать приоритет готовой сессии; завершённую показывать отдельно.
 
 [`src/tui/screens/map.rs:196–216`](https://github.com/Petyok/SSHub/blob/7ffee85/src/tui/screens/map.rs#L196-L216), [`src/tui/screens/map.rs:2528–2547`](https://github.com/Petyok/SSHub/blob/7ffee85/src/tui/screens/map.rs#L2528-L2547).
+
+
+## Дополнительные сценарии: устаревшие диалоги, импорт и установка
+
+### EXTRA-P1-1. Обрыв подключения SFTP оставляет файловую форму с недействительным адресатом
+
+Форму создания каталога можно открыть в состоянии подключения. При ошибке основного соединения worker и состояние browser сбрасываются, форма остаётся, а её подтверждение для удалённой панели попадает в аварийную ветку. В отдельном случае сбой подключения левой панели в незанятом состоянии возвращает панель к локальной ФС, и незакрытая форма может сменить адресат. Никакие реальные действия не запускали.
+
+**Что менять:** Разрешать файловые действия только для готового endpoint. Запоминать backend и поколение соединения при открытии формы; при смене маршрута закрывать с ошибкой без операции. Состояния обрыва не должны вести к panic.
+
+[`src/tui/screens/sftp.rs:51–61`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/sftp.rs#L51-L61), [`src/app/sftp.rs:101–118`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L101-L118), [`src/app/sftp.rs:378–414`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L378-L414), [`src/app/sftp.rs:645–678`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L645-L678), [`src/app/sftp.rs:1423–1460`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1423-L1460), [`src/app/sftp.rs:1476–1494`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1476-L1494), [`src/app/sftp.rs:1548–1558`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1548-L1558).
+
+### EXTRA-P2-1. Импорт стороннего клиента может затенить живой SSH-алиас
+
+Preview проверяет коллизии с launcher DB, а фактический список объединяет его с ещё не материализованными alias. Импортированная запись с совпавшим именем может вытеснить ранее видимый OpenSSH-хост, хотя оригинал в конфиге не менялся.
+
+**Что менять:** Строить preview и запись над объединённым пространством имён; конфликт по имени и отличающемуся endpoint показывать до записи, не скрывать старый.
+
+[`src/cli/inventory.rs:123–144`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/inventory.rs#L123-L144), [`src/import/mod.rs:30–36`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/import/mod.rs#L30-L36), [`src/hosts/loader.rs:19–42`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/hosts/loader.rs#L19-L42).
+
+### EXTRA-P2-2. Обновление импортированного alias может откатить правку пользовательских полей
+
+Синхронизация загружает строку ранее отдельным чтением и записывает прежние значения notes, tags и других метаданных вместе с новой конфигурацией. Защита существующего launcher-хоста и обычные последовательные обновления работают; проблема в двух экземплярах.
+
+**Что менять:** Обновлять только принадлежащие импортируемой конфигурации столбцы. Не переустанавливать Favorites и другую пользовательскую информацию из старого снимка.
+
+[`src/store/hosts.rs:451–491`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/hosts.rs#L451-L491), [`src/ssh/import.rs:315–386`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/import.rs#L315-L386).
+
+### EXTRA-P2-3. Редактор может сохранить неработающий бинд `+`
+
+Захваченная клавиша сериализуется как `+`, парсер затем воспринимает её как разделитель. Подтверждение не проверяет round-trip. Альтернативный дефолт `=` остаётся рабочим.
+
+**Что менять:** Поддержать однозначное имя `Plus` и старый формат; не заменять текущий бинд без проверки, что новый разбирается и совпадает с исходным событием.
+
+[`src/keybinds.rs:509–521`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/keybinds.rs#L509-L521), [`src/app/util.rs:766–780`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/util.rs#L766-L780), [`src/app/util.rs:824–863`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/util.rs#L824-L863), [`src/app/keys.rs:1483–1501`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/keys.rs#L1483-L1501).
+
+### EXTRA-P2-4. Автодополнение не должно менять штатную политику доверия Zsh
+
+Установка генерирует блок инициализации для всех completion path, если существующая shell-настройка ещё не инициализировала их. Параметры блока ослабляют штатные проверки. Не утверждаем, что у пользователя есть каталог с плохими правами.
+
+**Что менять:** Регистрировать только собственное автодополнение, оставить штатные проверки Zsh, не подменять уже настроенную инициализацию; учесть ранее установленные блоки.
+
+[`Justfile:85–98`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/Justfile#L85-L98), [первичный источник](https://zsh.sourceforge.io/Doc/Release/Completion-System.html#Use-of-compinit).
+
+### EXTRA-P2-5. Переопределение каталогов не изолирует системную связку ключей
+
+Совместимый режим отделяет файлы и БД, но сохраняет общий логический namespace keyring старой установки. Именованные профили этим не затронуты. Это ограничение особенно важно при тестах с временными путями.
+
+**Что менять:** Использовать подставной keyring в тестах. Если нужны независимые переопределения в продукте, вводить namespace явным режимом с миграцией, не разрывая совместимость.
+
+[`src/profile/mod.rs:238–269`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/profile/mod.rs#L238-L269), [`src/profile/mod.rs:382–403`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/profile/mod.rs#L382-L403), [`src/credentials.rs:71–97`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/credentials.rs#L71-L97), [`src/credentials.rs:277–303`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/credentials.rs#L277-L303).
+
+### EXTRA-P2-6. Работа фонового определения ОС не привязана к актуальной версии хоста
+
+Результат привязан к ID, но не к версии адреса или выбору иконки. При изменении той же строки запоздалое автоопределение может заменить новый ручной выбор. При смене профиля старый receiver заменяется, так что это не межпрофильная запись.
+
+**Что менять:** Привязать результат к поколению/endpoint и обновлять только неизменившееся авто-поле; ограничить и отменять работу при завершении владельца.
+
+[`src/osinfo/detect.rs:22–42`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/osinfo/detect.rs#L22-L42), [`src/osinfo/detect.rs:139–177`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/osinfo/detect.rs#L139-L177), [`src/app/connect.rs:338–355`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/connect.rs#L338-L355).
