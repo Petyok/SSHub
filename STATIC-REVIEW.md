@@ -13,6 +13,8 @@
 
 **Первый проход:** 41 находка (6 P1, 30 P2, 5 P3). **Второй проход:** 26 дополнений (3 P1, 23 P2), см. отдельный раздел ниже.
 
+**Третий проход:** 21 дополнение (2 P1, 17 P2, 2 P3). **Всего:** 88 записей по трём волнам, часть условные; приоритеты важнее количества.
+
 ## P1 · 6
 
 ### P1-01. Двойной клик по хосту может открыть соседний сервер
@@ -569,3 +571,191 @@ Watcher вызывает reload внутри UI-цикла; для импорт�
 **Что менять:** Распознавать точный признак успеха, покрыть парой позитивного и негативного синтетических логов.
 
 [`src/session/mod.rs:963–975`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L963-L975), [`src/session/mod.rs:1466–1476`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L1466-L1476), [`src/lib.rs:449–451`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L449-L451), [внешний источник](https://github.com/openssh/openssh-portable/blob/V_10_5_P1/mux.c#L2053-L2088).
+
+
+## Третья волна: гонки профилей, маршрутизация Map и жизненный цикл SFTP
+
+Отдельно перепроверены выводы о дубликате группы, записи credentials и подтверждении переноса. Условные дефекты требуют изолированной проверки при исправлении; ни одного сетевого испытания здесь не проводили.
+
+### W3-P1-01. Рекурсивное копирование не сохраняет границу дерева назначения при ссылках
+
+Код фильтрует ссылки в исходном дереве, но повторно использованные каталоги назначения не проверяет как самостоятельные объекты. При существующей ссылке на каталог запись может выйти за ожидаемую иерархию. Условный статический результат; перенос не запускался.
+
+**Что менять:** Явно определить безопасную политику для назначения, не следовать ссылкам по умолчанию, проверять границы записи. Не переписывать существующие объекты при неопределённом типе.
+
+[`src/sftp/worker.rs:393–454`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L393-L454), [`src/sftp/worker.rs:467–486`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L467-L486), [`src/sftp/transport.rs:610–644`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/transport.rs#L610-L644).
+
+### W3-P1-02. Выбор профиля из старого списка может скрестить каталог и ID разных профилей
+
+Picker держит снимок записи. Между его отрисовкой и открытием другой экземпляр может заменить запись с тем же отображаемым именем. Открытие сверяет существование каталога, но берёт namespace credentials из старой записи. Это риск неверной связки, не наблюдённое раскрытие.
+
+**Что менять:** Перед открытием перечитать реестр по неизменяемому ID под общей координацией и проверить stamp каталога. При изменении списка заново показать выбор.
+
+[`src/profile/picker.rs:150–157`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/profile/picker.rs#L150-L157), [`src/lib.rs:348–355`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L348-L355), [`src/app/profile_manager.rs:148–176`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/profile_manager.rs#L148-L176), [`src/profile/mod.rs:407–434`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/profile/mod.rs#L407-L434).
+
+### W3-P2-01. Ротация может удалить transcript ещё открытой сессии
+
+Ретенция резервирует только набор путей, отсортированных по mtime; активный writer не исключается. При нескольких сессиях одного хоста более старый открытый файл может оказаться удалённым, а запись в уже открытый файловый дескриптор не будет видна в браузере логов на Unix.
+
+**Что менять:** Не давать сборщику удалять активные сегменты. Тест на двух writers к временным каталогам без SSH.
+
+[`src/session_log.rs:156–165`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session_log.rs#L156-L165), [`src/session_log.rs:210–236`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session_log.rs#L210-L236), [`src/session_log.rs:343–363`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session_log.rs#L343-L363).
+
+### W3-P2-02. На Linux запись transcript может изменить статус выхода CLI
+
+Обёртка `script` не просит util-linux возвращать статус дочернего процесса; SSHub возвращает статус самого recorder. При исправном recorder это маскирует ошибку SSH. К macOS вывод не переносится.
+
+**Что менять:** На поддерживаемых Linux проверить отдельную передачу child status с локальным синтетическим процессом; зафиксировать платформенные различия.
+
+[`src/session_log.rs:284–294`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session_log.rs#L284-L294), [`src/cli/host.rs:206–229`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/host.rs#L206-L229), [`src/cli/host.rs:303–323`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/host.rs#L303-L323), [внешний источник](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/script.c#L1077-L1086).
+
+### W3-P2-03. Ошибка самостоятельной SFTP-операции может отменить несвязанный relay
+
+Worker использует один тип события для ошибок разных операций; UI при любой такой ошибке прерывает текущий relay. Связи между ошибкой и тем действием, которое её вызвало, нет.
+
+**Что менять:** Маркировать события generation соединения, ID операции/очереди и leg; прерывать relay только своим терминальным событием. Проверить interleaving подставных событий.
+
+[`src/sftp/worker.rs:165–200`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L165-L200), [`src/sftp/worker.rs:305–308`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L305-L308), [`src/app/sftp.rs:1505–1509`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1505-L1509), [`src/app/sftp.rs:1636–1639`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1636-L1639).
+
+### W3-P2-04. Обновление списка файлов SFTP может сдвинуть выбор на другой файл
+
+Одинаковый код навигации и обновления сбрасывает фильтр, но сохраняет индекс строки. После обновления той же директории выбранный путь может отличаться, хотя положение курсора прежнее.
+
+**Что менять:** Развести навигацию и refresh; сохранить фильтр и исходный путь при refresh, показать явный fallback, если объект исчез.
+
+[`src/sftp/model.rs:296–351`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/model.rs#L296-L351), [`src/app/sftp.rs:1495–1501`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1495-L1501), [`src/app/sftp.rs:1559–1570`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1559-L1570).
+
+### W3-P2-05. Устаревший результат Test в Map может перехватить следующие действия
+
+Рендер ограничивает вывод теста текущей целью, но обработчики открытия диагностики и выбора identity используют любой оставшийся сбой. Они могут открыть другой хост, когда текущий курсор уже сменился. Установка ключа сама по себе не происходит; дальше есть picker.
+
+**Что менять:** Привязывать вспомогательные действия к тому же видимому TestOwner и target ID, иначе использовать текущий курсор.
+
+[`src/tui/screens/map.rs:81–87`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/map.rs#L81-L87), [`src/app/network_map.rs:1388–1439`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/network_map.rs#L1388-L1439).
+
+### W3-P2-06. Отключение SFTP не сразу останавливает подготовку дерева
+
+Закрытие отдаёт каналы, но worker не считает закрытый канал отменой и проверяет потерю UI позже. Обход каталога начинает создавать папки до первых событий прогресса. Часть папок может появиться уже после команды отключения, без видимого статуса.
+
+**Что менять:** Считать закрытый управляющий канал отменой и проверять его до каждого побочного эффекта. Явно сообщать, что успело завершиться, не обещать откат.
+
+[`src/app/sftp.rs:1421–1447`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1421-L1447), [`src/sftp/worker.rs:260–283`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L260-L283), [`src/sftp/worker.rs:328–356`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L328-L356), [`src/sftp/worker.rs:393–461`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L393-L461), [`src/sftp/worker.rs:496–511`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L496-L511).
+
+### W3-P2-07. Сохранение Include-файла OpenSSH не обновляет список
+
+Резолвер читает Include и globs, но watcher наблюдает только каталог корневого файла и фильтрует именно его имя. Изменение отдельного Include может не вызвать live reload.
+
+**Что менять:** Обновлять набор путей по разобранной конфигурации, наблюдать за каталогами glob, сохранять рабочий снимок при промежуточной ошибке редактирования.
+
+[`src/ssh/resolver.rs:162–183`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/resolver.rs#L162-L183), [`src/watcher.rs:65–75`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/watcher.rs#L65-L75), [`src/watcher.rs:151–164`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/watcher.rs#L151-L164), [`src/lib.rs:603–610`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L603-L610).
+
+### W3-P2-08. В split скролл или отпускание мыши может прийти уже не той вкладке
+
+Цикл клавиш меняет активный индекс, но pane focus пересчитывается только перед следующим кадром. Цикл событий может принять колесо или release тем же пакетом: прямоугольник относится к старой панели, обработчик использует новую сессию.
+
+**Что менять:** Использовать неизменяемый идентификатор pane+session на каждое событие или синхронно обновлять фокус до очередного ввода; учитывать размер кадра.
+
+[`src/app/session.rs:538–571`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/session.rs#L538-L571), [`src/app/session.rs:620–650`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/session.rs#L620-L650), [`src/app/panes.rs:343–370`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/panes.rs#L343-L370), [`src/lib.rs:413–423`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L413-L423), [`src/lib.rs:583–599`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L583-L599).
+
+### W3-P2-09. Диагностика Map может проверить не тот hop с явными user/port
+
+Путь тестирования находит сохранённую запись по alias, а шаг строит из исходных параметров хоста. Переопределения именно этого шага теряются, хотя последующий маршрут пробрасывает их.
+
+**Что менять:** Один разрешитель endpoint и hop для реального запуска и диагностики; проверять каждый отдельный шаг в тесте с фиктивным конфигом.
+
+[`src/app/test_connect.rs:419–444`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/test_connect.rs#L419-L444), [`src/app/test_connect.rs:459–501`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/test_connect.rs#L459-L501), [`src/store/group_defaults.rs:373–395`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/group_defaults.rs#L373-L395).
+
+### W3-P2-10. Команда подключения из Map не несёт выбранного OpenSSH-конфига
+
+Для clipboard копируется диагностический argv до добавления профильного конфига. Непосредственный launch его учитывает, поэтому одинаковый alias в другом конфиге может повести к другой цели.
+
+**Что менять:** Копировать итог фактического сборщика argv для выбранного профиля; если это эскиз, ясно пометить различие.
+
+[`src/app/test_connect.rs:186–200`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/test_connect.rs#L186-L200), [`src/app/test_connect.rs:296–300`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/test_connect.rs#L296-L300), [`src/broadcast/mod.rs:251–264`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/broadcast/mod.rs#L251-L264), [`src/ssh/host.rs:131–154`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/host.rs#L131-L154).
+
+### W3-P2-11. Ошибка загрузки Audit оставляет старые записи под новыми фильтрами
+
+Состояние фильтра меняется раньше фактического чтения; при сбое кэш остаётся прежним без явного признака несоответствия. Пользователь может считать старую выдачу новой.
+
+**Что менять:** Связывать выдачу с её фильтром, оставлять старые данные только с маркером «устарело» и показывать ошибку чтения.
+
+[`src/app/audit.rs:89–116`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/audit.rs#L89-L116), [`src/app/audit.rs:135–150`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/audit.rs#L135-L150), [`src/tui/screens/audit.rs:39–59`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/audit.rs#L39-L59), [`src/tui/screens/audit.rs:81–95`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/audit.rs#L81-L95).
+
+### W3-P2-12. Разные identities с общим путём сертификата могут показывать один чужой статус
+
+Статус рассчитывается с учётом связанного ключа, но кэшируется только по тексту пути сертификата, так что последняя запись побеждает для всех. Изменение ключа в черновике также не обязательно пересчитывает статус.
+
+**Что менять:** Кэшировать результат по identity и ревизии входов, черновик отдельно; не включать секреты в ключ кэша. Повесить пересчёт только на изменённую строку.
+
+[`src/app/identities.rs:36–77`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/identities.rs#L36-L77), [`src/app/identities.rs:238–247`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/identities.rs#L238-L247), [`src/tui/screens/keys.rs:201–206`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/keys.rs#L201-L206), [`src/ssh/cert.rs:410–436`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/cert.rs#L410-L436).
+
+### W3-P2-13. Сбой чтения объекта при рекурсивной передаче может выглядеть как успех
+
+Ветка обработки ссылок пропускает и осознанно неподдерживаемые типы, и реальные ошибки чтения состояния. Если дальше читать нечего, потеря соединения может не дойти до результата операции.
+
+**Что менять:** Отдельно отображать ожидаемые skip и ошибки транспорта. Не помечать завершённым запуск, когда транспорт потерян во время планирования.
+
+[`src/sftp/worker.rs:353–387`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L353-L387), [`src/sftp/worker.rs:406–426`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L406-L426), [`src/sftp/transport.rs:504–510`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/transport.rs#L504-L510).
+
+### W3-P2-14. Переподключение SFTP теряет очередь, которую worker оставил для повтора
+
+После потери соединения transport больше не работает. Worker оставляет не начатые задачи на повтор, но UI не умеет переподключить тот же endpoint с сохранением списка: выход из browser очищает очередь.
+
+**Что менять:** Хранить черновик, привязанный к endpoint, переподключать без потери; повторять только выбранные операции с показом частичного результата.
+
+[`src/sftp/transport.rs:221–246`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/transport.rs#L221-L246), [`src/sftp/worker.rs:303–319`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L303-L319), [`src/sftp/model.rs:627–639`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/model.rs#L627-L639), [`src/app/sftp.rs:250–260`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L250-L260), [`src/app/sftp.rs:1423–1447`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1423-L1447).
+
+### W3-P2-15. Refresh может откатить завершившуюся навигацию SFTP
+
+Пока папка загружается, текущий cwd ещё старый. Обновление, вставленное следом, может запросить старый путь; ответ без проверки поколения позже заменяет новый cwd.
+
+**Что менять:** Отдельно хранить ожидаемую цель, поколения запросов и refresh только совпадающего пути.
+
+[`src/app/sftp.rs:1125–1139`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1125-L1139), [`src/app/sftp.rs:1401–1412`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1401-L1412), [`src/app/sftp.rs:1496–1502`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1496-L1502), [`src/app/sftp.rs:1559–1571`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/sftp.rs#L1559-L1571).
+
+### W3-P2-16. Выделение терминала переживает resize с уже устаревшими координатами
+
+Выделение хранится относительно viewport. После смены размера upstream-сетка сбрасывает scrollback, а drag остаётся привязан к старым рядам и колонкам. При отпускании мыши буфер может содержать другой фрагмент, чем выделяли до resize.
+
+**Что менять:** Отменять или привязывать выделение заново при реальном изменении размера/viewport; преобразовывать позиции широких графем без выхода за границы.
+
+[`src/session/mod.rs:431–473`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L431-L473), [`src/session/mod.rs:1265–1271`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L1265-L1271), [`src/session/parser.rs:631–639`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/parser.rs#L631-L639), [внешний источник](https://github.com/doy/vt100-rust/blob/v0.18.1/src/grid.rs#L81-L95).
+
+### W3-P2-17. Специальный файл может остановить worker обычного SFTP-переноса
+
+План отправки принимает все типы кроме каталогов и потом открывает их как обычные файлы до первой проверки прогресса. На Unix блокирующее чтение специального файла может остановить весь worker.
+
+**Что менять:** Принимать обычные источники; не поддерживаемые типы отмечать как пропуск или действие с явной ошибкой. Проверять выбор типа без обращения к специальным устройствам.
+
+[`src/sftp/worker.rs:467–486`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/worker.rs#L467-L486), [`src/sftp/transport.rs:654–680`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/sftp/transport.rs#L654-L680).
+
+### W3-P3-01. Документация слишком широко обещает сборку из исходников
+
+README отправляет прочие платформы к исходникам, но Windows не покрыт матрицей Linux/macOS и подключённый туннельный код безусловно импортирует Unix API. Это статический blocker для обычного Windows-target, не результат запуска CI на Windows.
+
+**Что менять:** Явно указать поддерживаемые Unix-цели; поддержку Windows обещать только после компиляционного gate и реализации нужных компонентов.
+
+[`README.md:129–139`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/README.md#L129-L139), [`src/tunnel/spawn.rs:260–266`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/spawn.rs#L260-L266), [`src/tunnel/spawn.rs:462–469`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/spawn.rs#L462-L469), [`.github/workflows/release.yml:19–26`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/.github/workflows/release.yml#L19-L26).
+
+### W3-P3-02. Watcher не подхватывает первый SSH-конфиг, созданный после запуска
+
+Наблюдение включается только при существующем файле. Запуск приложения до настройки OpenSSH и дальнейшее создание первого конфига могут требовать перезапуска или повторного выбора профиля.
+
+**Что менять:** Наблюдать за существующим родителем либо поставить наблюдение, когда файл появится; не создавать пользовательские каталоги только ради watcher.
+
+[`src/lib.rs:248–252`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L248-L252), [`src/lib.rs:292–299`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L292-L299), [`src/watcher.rs:54–75`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/watcher.rs#L54-L75), [`tests/e2e/config_reload.rs:41–64`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/tests/e2e/config_reload.rs#L41-L64).
+
+## Регрессии с наилучшей отдачей
+
+Это план проверки, не результаты прогона. Сначала маленькие тесты без сети, затем интеграция в изолированном окружении при реализации исправлений.
+
+| Контракт | Изолированная проверка |
+| --- | --- |
+| Действие соответствует элементу на экране | Два инертных ID хостов/файлов, первый клик меняет прокрутку, второе событие не может послать команду другому ID. Тот же контракт для Map и Keys. |
+| Файловый run не путает стадии | Подставные события разных операций, поколений, leg и ID. Отмена только своего ID, запрет подтянуть ошибку другой команды, явный частичный итог, сохранённый черновик после reconnect. |
+| Перенос и очистка сохраняют идентичность | Два SQLite-соединения к временному профилю и фальшивый keyring: сведения меняются между preview/apply, операция требует повторного согласия; ошибки не уничтожают или не перепривязывают первоначальные данные. |
+| Диагностика и запуск согласны | Маленький временный OpenSSH config, `ssh -G` локально без соединения; сопоставлять не только конечную команду, но каждый пробный hop и экспортированные значения. |
+| PTY остаётся читаемым после выхода | Inert fixtures для двух панелей, синтетические события в одном кадре, mock writer с отказом, прозрачный clipboard sink. Не подключаться к настоящему хосту. |
+| Текст сохраняется независимо от разбиения | Ожидаемая строка против сплитов UTF-8 и двух размеров окна; проверять мягкий перенос и реальные LF отдельно, использовать oracle с ожидаемыми байтами, а не два одинаково раздробленных парсера. |
+
+Противоположные случаи не забыть: существующие тесты намеренно различают безопасный сигнал SSH-auth от произвольного текста Mosh; обычная SFTP-очередь уже не гоняет сбой в цикле; отдельные guards SFTP подавляют часть запоздалых progress/done. Новые пункты описывают другие условия, а не отменяют эти защиты.
