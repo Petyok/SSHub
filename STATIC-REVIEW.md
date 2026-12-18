@@ -11,7 +11,7 @@
 - Подтверждение по коду не означает, что это уже произошло у пользователя. Условные случаи отмечены. Сборка, TUI, реальные SSH/SFTP-подключения и destructive tests не запускались. Для порта проверили семантику отдельно через локальный `ssh -G` без сети, не приложение целиком.
 - Покрытие: терминал/PTY, подключение и effective config, dashboard и пикеры, импорт/профили/SQLite, SFTP/туннели, CLI/установщик/релиз. Разбор делали шесть GPT-6.2 Astra (ultra); часть отправных находок — шесть GPT-6.1 Sol (ultra) до переключения. Это не утверждение, что прочитана каждая строка или покрыты все платформы.
 
-**41 находок:** 6 P1, 30 P2, 5 P3.
+**Первый проход:** 41 находка (6 P1, 30 P2, 5 P3). **Второй проход:** 26 дополнений (3 P1, 23 P2), см. отдельный раздел ниже.
 
 ## P1 · 6
 
@@ -356,3 +356,216 @@ CLI использует разрешённое наследование при 
 5. **Полировка с общей картой действий.** Help, runtime, footer и editor должны согласиться, какая клавиша работает в каком контексте. Оставить завершившиеся терминалы читаемыми и проверять ширину Unicode.
 
 **Следующая проверка:** при разборе P1 начать с поиска контрпримеров и подтверждений в исходниках; отдельные изолированные регрессионные тесты писать в ветках исправлений. Не закрывать дефекты по одному только статическому отчёту.
+
+
+## Вторая волна: транзакции, модалки, фоновые процессы
+
+Дополнительный проход Astra 6.2 Ultra по той же базе. Никаких новых запусков приложения или подключений; пункты со вторым экземпляром/специфическим окружением условны.
+
+### W2-P1-01. Сброс БД при непроверенной очистке keyring не изолирует остатки credentials
+
+Когда keyring недоступен или старую БД не удалось прочитать, операция предупреждает, но всё равно удаляет БД. После этого старые записи хранилища не изолированы от нового профиля с тем же внутренним пространством. Это риск ошибочной привязки существующих credentials, не подтверждённое использование секрета.
+
+**Что менять:** Не считать очистку успешной без подтверждения, либо атомарно менять поколение пространства credentials при создании новой БД. Проверять подставным keyring, не читать реальные секреты.
+
+[`src/lib.rs:105–159`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L105-L159), [`src/profile/mod.rs:382–389`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/profile/mod.rs#L382-L389).
+
+### W2-P1-02. План переноса может примениться к записи, не показанной при подтверждении
+
+План для хоста, identity и группы хранит имя, при применении строится свежий снимок и объект ищется по имени заново. Если другой экземпляр между просмотром и подтверждением заменил одноимённую запись, действие может затронуть другую запись. Перепроверка самого свежего снимка это окно не закрывает.
+
+**Что менять:** Хранить ID и версию исходной записи и ID профиля назначения в подтверждённом плане. При расхождении запрашивать новое подтверждение.
+
+[`src/store/transfer.rs:39–54`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L39-L54), [`src/store/transfer.rs:608–645`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L608-L645), [`src/store/transfer.rs:773–808`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L773-L808), [`src/store/transfer.rs:1525–1546`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1525-L1546).
+
+### W2-P1-03. Ошибка при сохранении группы может закрыть весь SSHub с его сессиями
+
+Уникальное имя гарантируется БД. В форме менеджера дубликат может вернуть ошибку записи, которая не остаётся внутри формы: событие поднимается до рантайма и Drop закрывает встроенные сессии. Это не относится к inline-варианту, который умеет переиспользовать имя.
+
+**Что менять:** Перехватывать ошибку SQLite в форме, возвращать введённый черновик и показывать конфликт. Не полагаться только на предварительный поиск дубликата.
+
+[`src/store/migrate.rs:17–20`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/migrate.rs#L17-L20), [`src/app/groups.rs:264–274`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/groups.rs#L264-L274), [`src/app/groups.rs:302–350`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/groups.rs#L302-L350), [`src/lib.rs:583–597`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L583-L597), [`src/app/mod.rs:1418–1422`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mod.rs#L1418-L1422).
+
+### W2-P2-01. Подтверждение broadcast обрезает команду и скрывает часть целей
+
+Команда, число и название группы помещаются в одну обрезаемую строку. Список вне режима редактирования не прокручивается, тогда как отправка использует полный текст и все отмеченные узлы. Esc в редакторе не отменяет изменения выбора, хотя так подписан.
+
+**Что менять:** Отдельно показывать число целей; прокручивать полную команду и адреса; Esc восстанавливает предыдущий список или называется «Назад». Не менять механику выполнения при исправлении UX.
+
+[`src/tui/screens/broadcast.rs:779–823`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/broadcast.rs#L779-L823), [`src/tui/screens/broadcast.rs:858–871`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/broadcast.rs#L858-L871), [`src/app/broadcast.rs:467–479`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/broadcast.rs#L467-L479), [`src/app/broadcast.rs:513–546`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/broadcast.rs#L513-L546).
+
+### W2-P2-02. Удаление туннеля из другого окна оставляет работающий проброс без строки управления
+
+CLI останавливает отсоединённый туннель, но локальный дочерний процесс другого TUI не его. При синхронизации обычное исчезновение строки сознательно игнорируется для совместимости со старым редактированием. В итоге процесс продолжает жить до остановки владельца, хотя строки уже нет. Та же проблема возможна при переносе из другого профиля: TUI не проверяет отсоединённые туннели этого профиля, CLI — проверяет.
+
+**Что менять:** Показывать сироту и дать остановить её; разделить версионированные изменения определения и удаление, сверять runtime и БД. Привязать runtime к неизменяемому ID экземпляра, а не полагаться на совпадение номера новой строки со старой.
+
+[`src/app/tunnels.rs:829–850`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/tunnels.rs#L829-L850), [`src/cli/tunnel.rs:169–179`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/tunnel.rs#L169-L179), [`src/tui/screens/tunnels.rs:125–131`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/tunnels.rs#L125-L131), [`src/tunnel/mod.rs:624–629`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/mod.rs#L624-L629), [`src/app/profile_transfer.rs:572–587`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/profile_transfer.rs#L572-L587), [`src/store/transfer.rs:1599–1614`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1599-L1614), [`src/cli/transfer.rs:346–364`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/transfer.rs#L346-L364).
+
+### W2-P2-03. Диалог авторизации фоновой сессии может вытеснить другой терминал в split
+
+Проверка фона может открыть общий AuthPrompt, сменив активную сессию. Синхронизация панелей ставит эту сессию вместо видимой в активной панели, если её не было в раскладке. Закрытие диалога не возвращает предыдущую раскладку.
+
+**Что менять:** Копить ожидающие prompts на вкладке и привязывать подтверждение к выбору сессии. Восстанавливать фокус и pane layout при выходе.
+
+[`src/app/auth.rs:23–29`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/auth.rs#L23-L29), [`src/app/auth.rs:70–82`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/auth.rs#L70-L82), [`src/app/auth.rs:128–143`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/auth.rs#L128-L143), [`src/lib.rs:417–423`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L417-L423), [`src/app/panes.rs:336–370`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/panes.rs#L336-L370).
+
+### W2-P2-04. Move удаляет сохранённую историю команд хоста без отдельного предупреждения
+
+История зависит от строки хоста; перенос умеет копировать выбранный audit, но не эту отдельную историю. При удалении оригинала записи истории удаляются вместе с ним.
+
+**Что менять:** Явно указывать объём удаляемой истории перед подтверждением и предложить перенос как отдельную опцию, сохраняя приватность.
+
+[`src/store/migrate.rs:221–229`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/migrate.rs#L221-L229), [`src/store/transfer.rs:1168–1193`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1168-L1193), [`src/store/transfer.rs:1581–1597`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1581-L1597).
+
+### W2-P2-05. Неверный локальный флаг `exec` может быть проигнорирован перед `--`
+
+Проверка неизвестных флагов работает только без разделителя; с разделителем остаток параметров отбрасывается. В частности, нераспознанная запись таймаута может оставить запуск без ожидаемого дедлайна.
+
+**Что менять:** Строго разбирать все аргументы до разделителя, включая количество целевых имён, до запуска команды.
+
+[`src/cli/exec.rs:43–88`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/exec.rs#L43-L88), [`src/cli/parse.rs:41–48`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/parse.rs#L41-L48), [`src/cli/parse.rs:95–100`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/parse.rs#L95-L100).
+
+### W2-P2-06. Старое окно может перезаписать более новую установленную версию
+
+Проверка использует версию запущенного бинарника, а обновление применяет закэшированную цель к текущему файлу. Если другое окно уже установило более свежий релиз, у старого окна нет финальной сверки перед заменой.
+
+**Что менять:** Защитить commit обновления блокировкой экземпляра установки, заново проверять версию на диске непосредственно перед заменой.
+
+[`src/update.rs:29–34`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/update.rs#L29-L34), [`src/app/update.rs:50–65`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/update.rs#L50-L65), [`src/update.rs:327–339`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/update.rs#L327-L339).
+
+### W2-P2-07. Локальная npm-установка может сообщить об обновлении чужого экземпляра
+
+Обёртка выставляет npm-канал независимо от области установки. Обновляющий код вызывает глобальный install, а локальная копия из проекта остаётся прежней.
+
+**Что менять:** Различать local/global/ephemeral, показывать подходящую команду обновления для локальной копии, проверять итоговую версию конкретной установки.
+
+[`npm/wrapper/bin/sshub.js:62–65`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/npm/wrapper/bin/sshub.js#L62-L65), [`src/update.rs:160–215`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/update.rs#L160-L215), [`src/app/update.rs:116–118`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/update.rs#L116-L118).
+
+### W2-P2-08. Туннель может показать готовность до успешного соединения и бесконечно сбрасывать ретраи
+
+Признак стабильности основывается на длительности процесса, а не на готовности проброса. Пороги стабильности и таймаут подключения допускают долго падающие попытки, которые каждый раз сбрасывают счётчик.
+
+**Что менять:** Состояния «запущен» и «готов» должны быть разными. Сбрасывать серию ошибок только при подтверждённой готовности.
+
+[`src/tunnel/mod.rs:299–339`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/mod.rs#L299-L339), [`src/tunnel/mod.rs:367–373`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/mod.rs#L367-L373), [`src/config.rs:148–205`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/config.rs#L148-L205), [`src/tunnel/spawn.rs:130–144`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/spawn.rs#L130-L144).
+
+### W2-P2-09. Вставка в не-текстовое поле может выполнить действие клавиатуры
+
+Bracketed paste разбивается на обычные события клавиш в ряде форм. Когда активно переключаемое поле, пробел меняет значение или выбранный тег вместо вставки текста.
+
+**Что менять:** Вставлять атомарно в конкретное текстовое поле, игнорировать вне него; проверять текущий фокус и тип поля.
+
+[`src/app/mouse.rs:38–62`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mouse.rs#L38-L62), [`src/app/mouse.rs:104–112`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mouse.rs#L104-L112), [`src/app/tags.rs:88–92`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/tags.rs#L88-L92), [`src/app/host_form.rs:473–479`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/host_form.rs#L473-L479).
+
+### W2-P2-10. Сбой записи секрета назначения может стать потерей в Move
+
+Запись в хранилище назначения не перепроверяется чтением с последующим сравнением. Если backend сообщит успех без сохранения, Move может удалить уже рабочую исходную запись. Сам проект в другом импортере обрабатывает такую ошибку backend явно.
+
+**Что менять:** До фиксации Move проверять наличие результата через тот же backend; при сомнении оставить оригинал. Тест только на фальшивом хранилище.
+
+[`src/store/transfer.rs:374–395`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L374-L395), [`src/store/transfer.rs:1226–1237`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1226-L1237), [`src/import/termius_csv.rs:395–414`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/import/termius_csv.rs#L395-L414).
+
+### W2-P2-11. Откат Move не сверяет изменения уже появившегося назначения
+
+Часть данных назначения становится доступна до конца переноса. При сбое поздней очистки компенсация удаляет по ID без ревизии, поэтому одновременная правка уже созданной записи не защищена.
+
+**Что менять:** Скрыть staged записи до завершения или сравнивать ревизии перед компенсацией; конфликт отдать пользователю, а не удалять изменённое.
+
+[`src/store/transfer.rs:1211–1217`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1211-L1217), [`src/store/transfer.rs:1302–1323`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1302-L1323), [`src/store/transfer.rs:1362–1382`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/store/transfer.rs#L1362-L1382).
+
+### W2-P2-12. Cancel broadcast показан на вкладках, где не работает
+
+Footer рисует действие глобально, но обработчик вызывается на Hosts и Map, не на остальных вкладках. Выход из окна также не равен гарантированной отмене уже запущенной работы.
+
+**Что менять:** Одна маршрутизация Cancel до диспетчеризации вкладок с защитой ввода, явный статус «запрошена отмена», аккуратное закрытие активного запуска и завершение локальных дочерних процессов.
+
+[`src/app/keys.rs:295–323`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/keys.rs#L295-L323), [`src/app/keys.rs:342–351`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/keys.rs#L342-L351), [`src/app/network_map.rs:860–870`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/network_map.rs#L860-L870), [`src/tui/mod.rs:1691–1707`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/mod.rs#L1691-L1707), [`src/broadcast/mod.rs:161–169`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/broadcast/mod.rs#L161-L169), [`src/lib.rs:532–535`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L532-L535).
+
+### W2-P2-13. Broadcast подготавливает credentials до подтверждения целей
+
+Выбор группы синхронно разрешает учётные данные её кандидатов, пока пользователь ещё не исключил лишние узлы и не подтвердил запуск. Значит не относящийся к итоговому запуску кандидат тоже может задержать TUI.
+
+**Что менять:** Для preview строить список без секретов; готовить их только для утверждённых целей в фоновой работе с ясной ошибкой.
+
+[`src/app/broadcast.rs:284–383`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/broadcast.rs#L284-L383), [`src/app/util.rs:29–51`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/util.rs#L29-L51), [`src/app/util.rs:125–139`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/util.rs#L125-L139).
+
+### W2-P2-14. TUI пишет `ok` для `exec` сразу после локального запуска процесса
+
+CLI хранит `launched` после spawn и не дописывает исход команды. TUI отображает это значение как зелёное `ok`, даже если команда дальше закончилась с ошибкой или таймаутом.
+
+**Что менять:** Показывать «запущено» как незавершённый статус и регистрировать итог отдельно. Сообщения удалённого stderr сохранять только по осознанному выбору: там может быть лишняя чувствительная информация.
+
+[`src/cli/exec.rs:173–195`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/exec.rs#L173-L195), [`src/cli/exec.rs:215–252`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/exec.rs#L215-L252), [`src/tui/screens/audit.rs:317–319`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/audit.rs#L317-L319), [`src/app/broadcast.rs:687–715`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/broadcast.rs#L687-L715).
+
+### W2-P2-15. Обычный ввод и вставка могут исчезнуть без ошибки в терминале
+
+Обработчик при ошибке записи инвалидирует историю, но не говорит о потерянном вводе. Внутренний писатель допускает переполненную очередь и отсоединение.
+
+**Что менять:** Не повторять ввод вслепую; один видимый, ограниченный по частоте индикатор состояния записи на нужной вкладке.
+
+[`src/app/session.rs:147–160`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/session.rs#L147-L160), [`src/app/mouse.rs:15–21`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mouse.rs#L15-L21), [`src/session/pty.rs:437–453`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/pty.rs#L437-L453).
+
+### W2-P2-16. Лимит попыток MFA считает вопросы одной нормальной авторизации
+
+Для одного процесса не-host-key вопросы делят общий лимит. Многошаговый keyboard-interactive диалог может упереться в лимит, ещё не получив ни одной серверной ошибки.
+
+**Что менять:** Разделить число шагов и попыток, оставить отдельный ограничитель времени и общий лимит на случай зависания. Проверять синтетические вопросы, не подключение.
+
+[`src/session/interactive_auth.rs:126–155`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/interactive_auth.rs#L126-L155), [`src/app/auth.rs:360–379`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/auth.rs#L360-L379).
+
+### W2-P2-17. Пикер группы или identity может применить строку вне видимой части
+
+Отображение всегда берёт первые строки доступной высоты, логика выбора двигается по полному списку. Enter или Space меняет черновик по невидимой строке.
+
+**Что менять:** Связать видимую область с выбранной строкой и рисовать указатель прокрутки; использовать уже применяемый stateful picker.
+
+[`src/tui/screens/field_picker.rs:59–74`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/field_picker.rs#L59-L74), [`src/tui/screens/field_picker.rs:104–111`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/field_picker.rs#L104-L111), [`src/app/field_picker.rs:98–117`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/field_picker.rs#L98-L117), [`src/app/field_picker.rs:137–163`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/field_picker.rs#L137-L163).
+
+### W2-P2-18. Во время прокрутки клик по карточке Keys может выбрать другую identity
+
+Рендер использует фактическое плавное смещение, а mouse hit-test — расчёт конечной строки. Пока анимация не дошла до цели, прямоугольник и ID расходятся.
+
+**Что менять:** Последний отрисованный кадр должен отдавать clipped hit-зоны со стабильными ID; пробелы между карточками не активны.
+
+[`src/tui/screens/keys.rs:168–202`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/screens/keys.rs#L168-L202), [`src/app/mouse.rs:308–344`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mouse.rs#L308-L344).
+
+### W2-P2-19. Зум логов может пропустить Enter до скрытого хоста
+
+При полноэкранных Auth/SSH logs список хостов скрыт. Mouse events там ограничены, но Enter вне двух специальных панелей может пройти в общий хостовый обработчик. Delete не удаляет сразу, но открывает неуместное подтверждение.
+
+**Что менять:** Обрабатывать хостовые действия только в контексте соответствующей видимой панели; добавить проверку Modal/zoom + Enter.
+
+[`src/tui/mod.rs:2356–2369`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tui/mod.rs#L2356-L2369), [`src/app/mouse.rs:134–146`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/mouse.rs#L134-L146), [`src/app/keys.rs:383–389`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/keys.rs#L383-L389), [`src/app/keys.rs:449–456`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/keys.rs#L449-L456).
+
+### W2-P2-20. Сохранение большого SSH-конфига синхронно перебирает алиасы на UI-потоке
+
+Watcher вызывает reload внутри UI-цикла; для импортированных и прочих legacy alias по одному запускается resolver с ожиданием процесса. Это путь с затратами, растущими с числом алиасов, без измеренного времени фриза.
+
+**Что менять:** Перенести вычисление снимка в worker, отменять устаревшее при повторном сохранении; сделать измерение на синтетическом inventory.
+
+[`src/lib.rs:602–610`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L602-L610), [`src/hosts/loader.rs:17–42`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/hosts/loader.rs#L17-L42), [`src/ssh/import.rs:23–39`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/import.rs#L23-L39), [`src/ssh/resolver.rs:65–76`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/ssh/resolver.rs#L65-L76).
+
+### W2-P2-21. На macOS локальные рецепты install/uninstall используют несовместимые флаги
+
+Рецепт установки использует GNU-вариант `install -D`, хотя реализация Apple понимает `-D` иначе. Рецепт удаления использует GNU-вариант редактирования `sed` на месте. В результате документация предлагает неподходящий путь на поддерживаемой платформе.
+
+**Что менять:** Перейти на `mkdir -p`, переносимый `install -m`, безопасную правку конфигов через временный файл; проверить штатный macOS на изолированном HOME.
+
+[`Justfile:384–415`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/Justfile#L384-L415), [`README.md:208`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/README.md#L208), [внешний источник](https://github.com/apple-oss-distributions/file_cmds/blob/main/install/install.1).
+
+### W2-P2-22. Нативный CLI создаёт пробросы с неприменимым портом назначения
+
+В CLI пустое или некорректное поле падает в `0`, которое сохраняется для L/R и уходит в аргументы OpenSSH. В TUI есть другая проверка и другая политика значения по умолчанию. Порт прослушивания — отдельное поле; эта находка только о порте назначения.
+
+**Что менять:** Валидировать тип и диапазон до записи с общей политикой CLI и TUI; аккуратно форматировать IPv6-адреса.
+
+[`src/cli/tunnel.rs:138–165`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/cli/tunnel.rs#L138-L165), [`src/app/tunnels.rs:575–591`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/app/tunnels.rs#L575-L591), [`src/tunnel/spawn.rs:56–72`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/tunnel/spawn.rs#L56-L72).
+
+### W2-P2-23. Автоматика подключения может принять ошибку SSH-мультиплексора за успех
+
+Проверка готовности ищет общий идентификатор функции в отладочном потоке, хотя им маркируются и ошибки. Это может рано скрыть ход подключения и начать операции, рассчитанные на готовую сессию.
+
+**Что менять:** Распознавать точный признак успеха, покрыть парой позитивного и негативного синтетических логов.
+
+[`src/session/mod.rs:963–975`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L963-L975), [`src/session/mod.rs:1466–1476`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/session/mod.rs#L1466-L1476), [`src/lib.rs:449–451`](https://github.com/Petyok/SSHub/blob/7ffee857d8e759cde28cbce69900a91995b63a90/src/lib.rs#L449-L451), [внешний источник](https://github.com/openssh/openssh-portable/blob/V_10_5_P1/mux.c#L2053-L2088).
